@@ -59,7 +59,7 @@ import dev.netherlink.app.ui.Ui;
  * 扫描 PC 配对窗口中的二维码。返回 RESULT_OK + EXTRA_RESULT（配对 URI）；用户选择手动输入时返回 RESULT_MANUAL。
  * 相机用平台的 Camera2，解码器见 QrDecoderLoader（不引入 AndroidX，不把 zxing 放进主 dex）。
  */
-public final class ScannerActivity extends Activity {
+public final class ScannerActivity extends dev.netherlink.app.NlActivity {
     public static final String EXTRA_RESULT = "pairing_uri";
     public static final int RESULT_MANUAL = RESULT_FIRST_USER + 1;
     /** 仅 debug：解码指定图片文件代替相机（模拟器上验证解码与 URI 处理）。 */

@@ -277,6 +277,33 @@ public final class Ui {
         return frame;
     }
 
+    // ---- 分段选择 ------------------------------------------------------------
+
+    /** 分段选择器：胶囊形底槽，选中项用色调容器高亮。onSelect 在点击未选中项时回调。 */
+    public LinearLayout segmented(String[] options, int selected, java.util.function.IntConsumer onSelect) {
+        LinearLayout track = row();
+        track.setBackground(rounded(palette.surfaceHigh, 100));
+        track.setPadding(dp(4), dp(4), dp(4), dp(4));
+        for (int index = 0; index < options.length; index++) {
+            final int option = index;
+            boolean active = index == selected;
+            TextView item = text(options[index], 14, active ? palette.onAccentContainer : palette.textSecondary, active);
+            item.setGravity(Gravity.CENTER);
+            item.setMinHeight(dp(40));
+            item.setPadding(dp(8), 0, dp(8), 0);
+            item.setBackground(active ? rounded(palette.accentContainer, 100) : pressable(0, 100));
+            item.setClickable(true);
+            item.setFocusable(true);
+            item.setOnClickListener(v -> {
+                if (option != selected && onSelect != null) {
+                    onSelect.accept(option);
+                }
+            });
+            track.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        return track;
+    }
+
     // ---- 列表行 --------------------------------------------------------------
 
     /** 图标 + 标题/说明 + 末尾控件。onClick 非空时整行可点并显示箭头（trailing 为空时）。 */

@@ -25,7 +25,7 @@ import dev.netherlink.app.ui.Ui;
  * 首次向导（design.md §6.1）：把"一次性准备"集中走完 —— 确认 dev 版、允许后台运行、连接电脑。
  * 之后每个会话都不需要人。也可以从主页单独进入某一步（EXTRA_STEP），走完即返回。
  */
-public final class OnboardingActivity extends Activity implements AgentClient.Observer {
+public final class OnboardingActivity extends NlActivity implements AgentClient.Observer {
     static final String EXTRA_STEP = "step";
     /** 从主页扫码后进入：直接用这个配对 URI 连接。 */
     static final String EXTRA_PAIRING_URI = "pairing_uri";

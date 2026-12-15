@@ -12,6 +12,7 @@
 | 6 | Safaia 除日志（协议 4）外是否有执行或重载类消息 → 执行通道选 A 还是 B | **通过 → 选 A** | protocol 22/23 原生支持客户端/服务端执行代码，输出与 traceback 经 protocol 4 回传；不需要自建 `nl_probe` |
 | 7 | （限时）PC 直连不稳定的原因 | 待验证 | 工具：`nl_spike_safaia_capture` + Wireshark + ping |
 | 8 | 原地加载已安装的 `com.netease.mctest`：能否拿到代码和资源；从另一个包的 `nativeLibraryDir` 加载 `libminecraftpe.so` 是否被 linker namespace 拦截 | **通过（模拟器）** | 用 DexClassLoader 加薄子类，不需要 `createPackageContext`；引擎能启动，停在网易 SDK 初始化，见下方记录 |
+| 13 | 息屏或用户在用别的应用时，游戏能否继续运行（虚拟屏） | **不可行** | 应用创建的虚拟屏是不可信显示，启动 Activity 需要系统级权限，见下方记录 |
 
 ## 桌面静态分析（2026-12-16，dev 3.10.100.301421）
 
@@ -31,6 +32,23 @@
 4. 回到待命页即可看到最近一次的记录（可选中复制）；也可以用 USB 文件传输从上面的会话目录取出。
 
 ## 记录
+
+### #13 游戏在虚拟屏上运行（息屏或用户在用别的应用时 AI 仍可操作）：不可行（2026-12-16，模拟器 Android 15）
+
+- 目标：agent 创建私有离屏虚拟屏（`DisplayManager.createVirtualDisplay`，输出到自己的 `ImageReader`），把游戏启动到这块屏上，使游戏不受手机真实屏幕和前台应用的影响，同时直接拿到渲染画面。
+- 结果：
+  - 虚拟屏创建成功（display=2，1280×720）；
+  - 用 `ActivityOptions.setLaunchDisplayId` 启动游戏时被系统拒绝：`Permission Denial: starting Intent ... with launchDisplayId=2`；
+  - 给游戏 Activity 加上 `allowEmbedded="true"` 后仍然被拒。
+- 原因：
+  - 应用创建的虚拟屏一律是"不可信显示"（创建者能读取其中的全部画面）；
+  - 在不可信显示上启动 Activity，除了 `allowEmbedded`，调用方还必须持有 `ACTIVITY_EMBEDDING` 权限（signature|privileged），或者该 uid 已有 Activity 在这块屏上（这本身就需要先启动一次）；
+  - 可信显示需要 `ADD_TRUSTED_DISPLAY`；`VirtualDeviceManager` 需要 `CREATE_VIRTUAL_DEVICE` 或系统伴侣角色。普通应用都拿不到。
+- 结论：普通应用无法让游戏脱离真实屏幕运行。验证代码已撤除。
+- 相关约束：
+  - 游戏只有在真实屏幕上可见时才运行；
+  - 真正息屏或切到后台后，渲染表面被回收、引擎暂停；
+  - 只调暗屏幕不能防止 OLED 烧屏，不作为方案。
 
 ### #12 进程生命周期、保活与正式界面：通过（2026-12-16，模拟器）
 

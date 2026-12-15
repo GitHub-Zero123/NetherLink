@@ -21,7 +21,7 @@ import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
 
 /** 诊断信息：当前游戏会话的时间线、后台服务与链路的细节，可复制完整状态用于排查。 */
-public final class DiagnosticsActivity extends Activity implements AgentClient.Observer {
+public final class DiagnosticsActivity extends NlActivity implements AgentClient.Observer {
     private Ui ui;
     private AgentClient client;
     private JSONObject state;

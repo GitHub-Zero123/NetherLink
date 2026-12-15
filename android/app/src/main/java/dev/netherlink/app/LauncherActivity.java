@@ -31,7 +31,7 @@ import dev.netherlink.runtime.DevRuntime;
  * 打开 App 绝不自动启动游戏：游戏的启动与关闭由 AI（经 agent）发起，这里的按钮只用于手动排查。
  * 保持在前台时，从这里启动游戏属于前台启动，不受 Android 10+ 后台启动限制；屏幕常亮。
  */
-public final class LauncherActivity extends Activity implements AgentClient.Observer {
+public final class LauncherActivity extends NlActivity implements AgentClient.Observer {
     /**
      * 仅 debug 构建：供开发机上的自动化（模拟器 + adb）直接触发一次启动。
      * am start -n dev.netherlink/.app.LauncherActivity -a dev.netherlink.debug.LAUNCH --ez confirm true --es params "..."
@@ -155,8 +155,8 @@ public final class LauncherActivity extends Activity implements AgentClient.Obse
         titles.addView(ui.caption("让电脑上的 AI 驱动这部手机上的游戏"), ui.top(Ui.fill(), 6));
         header.addView(titles, Ui.weight());
         header.addView(ui.iconButton(R.drawable.ic_scan, "扫码连接电脑", v -> openScanner()));
-        header.addView(ui.iconButton(R.drawable.ic_activity, "诊断信息",
-                v -> startActivity(new Intent(this, DiagnosticsActivity.class))));
+        header.addView(ui.iconButton(R.drawable.ic_settings, "设置",
+                v -> startActivity(new Intent(this, SettingsActivity.class))));
         root.addView(header);
 
         pcCard = ui.card();

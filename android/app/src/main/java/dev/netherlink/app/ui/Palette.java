@@ -6,8 +6,9 @@ import android.graphics.Color;
 import android.os.Build;
 
 /**
- * 界面配色。Android 12+ 使用系统动态取色（壁纸取色），与 PC 配对窗口跟随 Windows 主题色是同一个思路；
- * 更早的系统使用固定的中性配色加蓝色强调色。状态色（成功、警告、错误）固定，保证含义稳定。
+ * 界面配色。Android 12+ 默认使用系统动态取色（壁纸取色），与 PC 配对窗口跟随 Windows 主题色是同一个思路；
+ * 用户在外观设置中选择"经典蓝"或系统不支持取色时，使用固定的中性配色加蓝色强调色。
+ * 状态色（成功、警告、错误）固定，保证含义稳定。
  */
 public final class Palette {
     public final boolean dark;
@@ -35,7 +36,7 @@ public final class Palette {
     private Palette(Context context) {
         dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (dev.netherlink.app.Appearance.useDynamicColor(context)) {
             background = sys(context, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
             surface = sys(context, dark ? android.R.color.system_neutral1_800 : android.R.color.system_neutral1_10);
             surfaceHigh = sys(context, dark ? android.R.color.system_neutral2_700 : android.R.color.system_neutral2_50);
