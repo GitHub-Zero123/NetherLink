@@ -19,7 +19,7 @@ import java.util.List;
 
 /**
  * 离线进世界：跳过网易 SDK 初始化与登录后，在引擎就绪时经 Python 桥依次执行
- * 探测 → 隐藏启动器界面 → 创建/进入离线世界 → 确认已进入世界。
+ * 探测 → 安装运行时 → 创建/进入离线世界 → 确认已进入世界（不隐藏启动器界面：退出世界后应回到正常菜单）。
  *
  * 由 NlGameActivity.tick()（引擎每帧回调）驱动；同一时刻只有一个请求在途，
  * 每个请求与结果都写入启动证据。
@@ -129,7 +129,6 @@ final class OfflineLauncher {
                     "{'tick': __import__('_netherlink').RUNTIME.tick_source, 'server': __import__('_netherlink').RUNTIME.server_source}"),
                     3, false, false));
         }
-        launcher.steps.add(new Step("hide_launcher", eval(HIDE_LAUNCHER_EXPRESSION), 3, true, false));
         // play_world 不可重复提交：只尝试一次
         launcher.steps.add(new Step("start_world", rpc("__builtin__", "execfile",
                 new JSONArray().put(script.getAbsolutePath()).put(globals)), 1, false, false));
@@ -297,11 +296,6 @@ final class OfflineLauncher {
                 .put("use_instance", false)
                 .toString();
     }
-
-    /** 隐藏启动器场景（失败不影响后续步骤）。 */
-    private static final String HIDE_LAUNCHER_EXPRESSION =
-            "(lambda scene: (scene.setVisible(False), True)[1] if scene is not None and scene.getName() == 'launcher_scene' else False)"
-            + "(getattr(__import__('sys').modules.get('launcher.launcher'), 'base_scene', None))";
 
     private static final String IN_WORLD_EXPRESSION =
             "__import__('clientlevel').get_level_id() not in (None, -1, '-1')";

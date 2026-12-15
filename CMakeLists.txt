@@ -51,6 +51,7 @@ endif()
 add_subdirectory(src/common)
 add_subdirectory(src/proto)
 add_subdirectory(src/link)
+add_subdirectory(src/agent/core)
 
 if(NETHERLINK_SIDE STREQUAL "host")
     add_subdirectory(src/host/cli)

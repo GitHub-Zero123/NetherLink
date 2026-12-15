@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <!-- dev 版推送 SDK 会校验 ${applicationId}.permission.ngpush；与 dev 版声明保持一致 -->
     <permission
@@ -67,6 +68,12 @@
                 android:name="android.app.lib_name"
                 android:value="minecraftpe" />
         </activity>
+
+        <!-- :agent 进程：游戏内运行时接入点（M1 起还有 PC 链路），并负责启动游戏 -->
+        <service
+            android:name="dev.netherlink.agent.AgentService"
+            android:exported="false"
+            android:process=":agent" />
 
         <!-- dev 版 CocosWebView 需要的 ${applicationId}.provider，见 HostFileProvider -->
         <provider

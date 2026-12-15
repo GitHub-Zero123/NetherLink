@@ -32,6 +32,18 @@
 
 ## 记录
 
+### #10 agent 前台服务接入运行时：通过（2026-12-16，模拟器）
+
+- 结构：`AgentService`（`:agent` 进程，前台服务）加载 `libnetherlink_agent.so`。原生 io 线程上运行 `RuntimeHub`（`src/agent/core`，与平台无关，Windows 上有单元测试）。
+  - `RuntimeHub` 在本机回环的临时端口上监听；每次启动游戏前，`GameLauncher` 调用 `openRuntimeSession()` 生成新令牌，连同端口交给 `:game`；
+  - 运行时的 hello 必须带正确令牌，否则连接被拒；新会话会替换旧连接；超时与断线都以明确的错误结束请求。
+- 启动游戏由 `AgentService.ACTION_LAUNCH_GAME` 完成（待命页只转发）。用户确认记录改为文件存储，避免多进程下 SharedPreferences 的缓存问题。
+- PC 链路就绪前的本机入口：`AgentService.ACTION_REQUEST`（不导出），开发工具为 `tools/dev/agent_request.py`。
+- 结果：
+  - agent 启动并监听（端口 51283）→ 开会话并启动游戏 → 运行时连接、认证 → 离线进世界；
+  - `ping`、客户端 dict、服务端 list 加 `stdout`、`1/0` 的结构化异常，全部经 agent 正确返回。
+- 同时去掉了离线启动中的 `hide_launcher` 步骤：它把启动器界面藏起来，导致进世界前、以及退出世界后一直黑屏。去掉后，退出世界会回到正常的启动画面。
+
 ### #9 注入式游戏内运行时 `_netherlink`：通过（2026-12-16，模拟器）
 
 - 动机：Safaia 的 22/23 只有日志输出，没有结构化返回值，靠解析日志做结果回传不可靠。

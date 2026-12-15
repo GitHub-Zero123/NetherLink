@@ -1,12 +1,10 @@
 package dev.netherlink.app;
 
 import android.app.Activity;
-import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
-import android.os.Process;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
@@ -20,15 +18,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.text.SimpleDateFormat;
 import java.util.Arrays;
-import java.util.Date;
-import java.util.List;
-import java.util.Locale;
 
 import dev.netherlink.BuildConfig;
+import dev.netherlink.agent.AgentService;
+import dev.netherlink.agent.GameLauncher;
 import dev.netherlink.agent.NativeAgent;
-import dev.netherlink.game.GameContract;
 import dev.netherlink.runtime.DevRuntime;
 
 /**
@@ -36,7 +31,6 @@ import dev.netherlink.runtime.DevRuntime;
  * 保持在前台时，从这里启动游戏属于前台启动，不受 Android 10+ 后台启动限制。
  */
 public final class LauncherActivity extends Activity {
-    private static final String GAME_PROCESS_SUFFIX = ":game";
     private static final int MAX_LOG_CHARS = 60_000;
 
     /**
@@ -54,14 +48,14 @@ public final class LauncherActivity extends Activity {
     private DevRuntime.Info runtime;
     private String debugWorldId;
     private String debugScript;
-    private int debugRuntimePort;
-    private String debugRuntimeToken;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(buildLayout());
+        // agent 常驻在 :agent 进程：游戏内运行时由它接入，游戏也由它启动
+        AgentService.start(this, new Intent(AgentService.ACTION_START));
         handleDebugIntent(getIntent());
     }
 
@@ -87,8 +81,6 @@ public final class LauncherActivity extends Activity {
         paramsInput.setText(params == null ? "" : params);
         debugWorldId = intent.getStringExtra("world");
         debugScript = intent.getStringExtra("script");
-        debugRuntimePort = intent.getIntExtra("runtime_port", 0);
-        debugRuntimeToken = intent.getStringExtra("runtime_token");
         launchGame();
     }
 
@@ -137,7 +129,7 @@ public final class LauncherActivity extends Activity {
         Button killButton = new Button(this);
         killButton.setText("结束游戏进程");
         killButton.setOnClickListener(v -> {
-            killGameProcess();
+            GameLauncher.killGameProcess(this);
             refresh();
         });
         actions.addView(killButton);
@@ -227,64 +219,20 @@ public final class LauncherActivity extends Activity {
     }
 
     private void launchGame() {
-        // 重新解析，避免使用过期路径或未确认的运行时
+        // 重新解析，避免使用过期路径或未确认的运行时；真正的检查与启动在 AgentService（:agent 进程）中完成
         refresh();
         if (runtime == null || !runtime.supported || !DevRuntime.isConfirmed(this, runtime)) {
             return;
         }
-        // 每次都在全新的游戏进程里启动：同一进程内不能用第二个类加载器重复加载引擎库。
-        killGameProcess();
-
-        File sessions = getExternalFilesDir("sessions");
-        String sessionId = "s-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File sessionDir = new File(sessions, sessionId);
-        if (!sessionDir.mkdirs()) {
-            sessionView.setText("无法创建会话目录 " + sessionDir);
-            return;
+        Intent intent = new Intent(AgentService.ACTION_LAUNCH_GAME)
+                .putExtra(AgentService.EXTRA_ENGINE_PARAMS, paramsInput.getText().toString());
+        if (debugWorldId != null) {
+            intent.putExtra(AgentService.EXTRA_WORLD_ID, debugWorldId);
         }
-
-        Bundle env = new Bundle();
-        env.putString("NL_SESSION_ID", sessionId);
-        env.putString("NL_ENV_PROBE", "netherlink-env-ok"); // 验证第 3 项：游戏内 os.getenv 能否读到
-
-        Intent intent = new Intent()
-                .setClassName(this, GameContract.DECLARED_ACTIVITY)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                .putExtra(GameContract.EXTRA_SESSION_DIR, sessionDir.getAbsolutePath())
-                .putExtra(GameContract.EXTRA_RUNTIME_APK, runtime.sourceDir)
-                .putExtra(GameContract.EXTRA_RUNTIME_SPLITS, runtime.splitSourceDirs)
-                .putExtra(GameContract.EXTRA_RUNTIME_LIB_DIR, runtime.nativeLibraryDir)
-                .putExtra(GameContract.EXTRA_RUNTIME_VERSION_CODE, runtime.versionCode)
-                .putExtra(GameContract.EXTRA_RUNTIME_THEME, runtime.gameActivityTheme)
-                .putExtra(GameContract.EXTRA_WORLD_ID, debugWorldId != null ? debugWorldId : GameContract.DEFAULT_WORLD_ID)
-                .putExtra(GameContract.EXTRA_WORLD_NAME, GameContract.DEFAULT_WORLD_NAME)
-                .putExtra(GameContract.EXTRA_ENV, env);
-        if (BuildConfig.DEBUG && debugRuntimePort > 0 && debugRuntimeToken != null) {
-            intent.putExtra(GameContract.EXTRA_RUNTIME_PORT, debugRuntimePort);
-            intent.putExtra(GameContract.EXTRA_RUNTIME_TOKEN, debugRuntimeToken);
+        if (debugScript != null) {
+            intent.putExtra(AgentService.EXTRA_DEBUG_SCRIPT, debugScript);
         }
-        if (BuildConfig.DEBUG && debugScript != null) {
-            intent.putExtra(GameContract.EXTRA_DEBUG_SCRIPT, debugScript);
-        }
-        String params = paramsInput.getText().toString().trim();
-        if (!params.isEmpty()) {
-            intent.putExtra(GameContract.EXTRA_ENGINE_PARAMS, params);
-        }
-        startActivity(intent);
-    }
-
-    private void killGameProcess() {
-        ActivityManager manager = getSystemService(ActivityManager.class);
-        List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
-        if (processes == null) {
-            return;
-        }
-        String target = getPackageName() + GAME_PROCESS_SUFFIX;
-        for (ActivityManager.RunningAppProcessInfo process : processes) {
-            if (target.equals(process.processName)) {
-                Process.killProcess(process.pid);
-            }
-        }
+        AgentService.start(this, intent);
     }
 
     private String readLatestSession() {

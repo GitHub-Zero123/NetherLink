@@ -53,8 +53,6 @@ def main():
     parser.add_argument("--until-text", default='"event": "done"')
     parser.add_argument("--serial", default=None)
     parser.add_argument("--no-shot", action="store_true")
-    parser.add_argument("--runtime-port", type=int, default=0, help="游戏内运行时连接的本机端口")
-    parser.add_argument("--runtime-token", default=None)
     parser.add_argument("--script", default=None,
                         help="本地 Python 2 脚本：推送到设备，进世界后在游戏内 execfile，结果拉回运行目录")
     args = parser.parse_args()
@@ -85,8 +83,6 @@ def main():
         start += ["--es", "params", args.params]
     if device_script:
         start += ["--es", "script", device_script]
-    if args.runtime_port and args.runtime_token:
-        start += ["--ei", "runtime_port", str(args.runtime_port), "--es", "runtime_token", args.runtime_token]
     adb(start, args.serial)
 
     deadline = time.time() + args.wait

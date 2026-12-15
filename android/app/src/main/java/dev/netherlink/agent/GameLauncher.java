@@ -1,0 +1,139 @@
+package dev.netherlink.agent;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.Process;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+import dev.netherlink.game.GameContract;
+import dev.netherlink.runtime.DevRuntime;
+
+/**
+ * 启动游戏：解析已安装的 dev 版、检查用户确认、为游戏内运行时开新会话（端口 + 令牌），然后启动 :game。
+ * 在 :agent 进程中由 AgentService 调用。每次都在全新的游戏进程里启动：同一进程内引擎库不能被第二个类加载器加载。
+ */
+public final class GameLauncher {
+    private static final String GAME_PROCESS_SUFFIX = ":game";
+
+    /** 启动请求。字段都可为空，空值使用默认。 */
+    public static final class Request {
+        public String worldId;
+        public String worldName;
+        public String engineParams;
+        public String debugScript;
+
+        public static Request fromIntent(Intent intent) {
+            Request request = new Request();
+            if (intent != null) {
+                request.worldId = intent.getStringExtra(AgentService.EXTRA_WORLD_ID);
+                request.worldName = intent.getStringExtra(AgentService.EXTRA_WORLD_NAME);
+                request.engineParams = intent.getStringExtra(AgentService.EXTRA_ENGINE_PARAMS);
+                request.debugScript = intent.getStringExtra(AgentService.EXTRA_DEBUG_SCRIPT);
+            }
+            return request;
+        }
+    }
+
+    private GameLauncher() {}
+
+    /** 返回 {"ok":true,"session":...,"session_dir":...} 或 {"ok":false,"error":{code,message}}。 */
+    public static JSONObject launch(Context context, Request request) {
+        try {
+            DevRuntime.Info runtime;
+            try {
+                runtime = DevRuntime.detect(context);
+            } catch (DevRuntime.NotInstalledException e) {
+                return failure("runtime_not_installed", e.getMessage());
+            }
+            if (!runtime.supported) {
+                return failure("runtime_version_unsupported", "dev 版 " + runtime.versionName + " 尚未适配");
+            }
+            if (!runtime.engineLibraryPresent) {
+                return failure("runtime_not_installed", "未找到 libminecraftpe.so：" + runtime.nativeLibraryDir);
+            }
+            if (!DevRuntime.isConfirmed(context, runtime)) {
+                return failure("needs_user_action", "需要先在 NetherLink 中确认使用这个 dev 版（版本或签名已变化时也需要重新确认）");
+            }
+            int port = NativeAgent.start();
+            if (port <= 0) {
+                return failure("internal_error", "agent 运行时接入点未能启动");
+            }
+
+            killGameProcess(context);
+
+            String sessionId = "s-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+            File sessionDir = new File(context.getExternalFilesDir("sessions"), sessionId);
+            if (!sessionDir.mkdirs()) {
+                return failure("internal_error", "无法创建会话目录 " + sessionDir);
+            }
+            String token = NativeAgent.openRuntimeSession();
+
+            Bundle env = new Bundle();
+            env.putString("NL_SESSION_ID", sessionId);
+
+            Intent intent = new Intent()
+                    .setClassName(context, GameContract.DECLARED_ACTIVITY)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(GameContract.EXTRA_SESSION_DIR, sessionDir.getAbsolutePath())
+                    .putExtra(GameContract.EXTRA_RUNTIME_APK, runtime.sourceDir)
+                    .putExtra(GameContract.EXTRA_RUNTIME_SPLITS, runtime.splitSourceDirs)
+                    .putExtra(GameContract.EXTRA_RUNTIME_LIB_DIR, runtime.nativeLibraryDir)
+                    .putExtra(GameContract.EXTRA_RUNTIME_VERSION_CODE, runtime.versionCode)
+                    .putExtra(GameContract.EXTRA_RUNTIME_THEME, runtime.gameActivityTheme)
+                    .putExtra(GameContract.EXTRA_WORLD_ID, request.worldId != null ? request.worldId : GameContract.DEFAULT_WORLD_ID)
+                    .putExtra(GameContract.EXTRA_WORLD_NAME, request.worldName != null ? request.worldName : GameContract.DEFAULT_WORLD_NAME)
+                    .putExtra(GameContract.EXTRA_RUNTIME_PORT, port)
+                    .putExtra(GameContract.EXTRA_RUNTIME_TOKEN, token)
+                    .putExtra(GameContract.EXTRA_ENV, env);
+            if (request.debugScript != null) {
+                intent.putExtra(GameContract.EXTRA_DEBUG_SCRIPT, request.debugScript);
+            }
+            if (request.engineParams != null && !request.engineParams.trim().isEmpty()) {
+                intent.putExtra(GameContract.EXTRA_ENGINE_PARAMS, request.engineParams.trim());
+            }
+            context.startActivity(intent);
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("session", sessionId)
+                    .put("session_dir", sessionDir.getAbsolutePath())
+                    .put("runtime_port", port);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        } catch (RuntimeException e) {
+            return failure("internal_error", String.valueOf(e));
+        }
+    }
+
+    public static void killGameProcess(Context context) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+        if (processes == null) {
+            return;
+        }
+        String target = context.getPackageName() + GAME_PROCESS_SUFFIX;
+        for (ActivityManager.RunningAppProcessInfo process : processes) {
+            if (target.equals(process.processName)) {
+                Process.killProcess(process.pid);
+            }
+        }
+    }
+
+    private static JSONObject failure(String code, String message) {
+        try {
+            return new JSONObject().put("ok", false)
+                    .put("error", new JSONObject().put("code", code).put("message", message));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}

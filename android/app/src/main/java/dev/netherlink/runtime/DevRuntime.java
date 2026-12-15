@@ -2,7 +2,6 @@ package dev.netherlink.runtime;
 
 import android.content.ComponentName;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -10,6 +9,10 @@ import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
@@ -26,9 +29,11 @@ public final class DevRuntime {
             840301421L, // 3.10.100.301421
     };
 
-    private static final String PREFS = "runtime";
-    private static final String KEY_VERSION_CODE = "confirmed_version_code";
-    private static final String KEY_SIGNER = "confirmed_signer_sha256";
+    /**
+     * 用户确认记录。用文件而不是 SharedPreferences：待命页（主进程）写入、AgentService（:agent 进程）读取，
+     * SharedPreferences 在多进程间会缓存旧值。内容："<versionCode>\n<signerSha256>"。
+     */
+    private static final String CONFIRMATION_FILE = "runtime-confirmation.txt";
 
     public static final class Info {
         public String packageName;
@@ -96,21 +101,35 @@ public final class DevRuntime {
 
     /** 版本与签名都和上次确认一致才算已确认；任何一项变化都需要用户重新确认。 */
     public static boolean isConfirmed(Context context, Info info) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return prefs.getLong(KEY_VERSION_CODE, -1) == info.versionCode
-                && info.signerSha256 != null
-                && info.signerSha256.equals(prefs.getString(KEY_SIGNER, null));
+        File file = new File(context.getFilesDir(), CONFIRMATION_FILE);
+        if (info.signerSha256 == null || !file.isFile()) {
+            return false;
+        }
+        try {
+            String[] lines = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n");
+            return lines.length >= 2 && lines[0].trim().equals(Long.toString(info.versionCode))
+                    && lines[1].trim().equals(info.signerSha256);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     public static void confirm(Context context, Info info) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_VERSION_CODE, info.versionCode)
-                .putString(KEY_SIGNER, info.signerSha256)
-                .apply();
+        File file = new File(context.getFilesDir(), CONFIRMATION_FILE);
+        File temporary = new File(file.getPath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(temporary)) {
+            out.write((info.versionCode + "\n" + info.signerSha256 + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot record runtime confirmation", e);
+        }
+        if (!temporary.renameTo(file)) {
+            throw new IllegalStateException("cannot record runtime confirmation");
+        }
     }
 
     public static void revoke(Context context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+        //noinspection ResultOfMethodCallIgnored
+        new File(context.getFilesDir(), CONFIRMATION_FILE).delete();
     }
 
     private static String signerDigest(SigningInfo signing) {

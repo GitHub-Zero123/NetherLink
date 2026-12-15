@@ -1,6 +1,9 @@
 package dev.netherlink.agent;
 
-/** libnetherlink_agent.so 的 Java 入口。只在主进程 / :agent 进程使用，游戏进程不加载。 */
+/**
+ * libnetherlink_agent.so 的 Java 入口。只在 :agent 进程（以及显示版本信息的主进程）加载，游戏进程不加载。
+ * 除 version/abi 外，所有方法都会把工作投递到原生 io 线程；request 会阻塞到有结果为止，不要在主线程调用。
+ */
 public final class NativeAgent {
     static {
         System.loadLibrary("netherlink_agent");
@@ -12,4 +15,16 @@ public final class NativeAgent {
 
     /** 本进程实际运行的 ABI（模拟器上用于确认宿主是否以 arm64 启动）。 */
     public static native String abi();
+
+    /** 幂等：启动 io 线程与运行时接入点，返回本机回环端口；失败返回 0。 */
+    public static native int start();
+
+    /** 为下一次启动游戏生成会话令牌；旧连接随之关闭。未启动时返回 null。 */
+    public static native String openRuntimeSession();
+
+    /** 运行时接入点状态（JSON）。 */
+    public static native String status();
+
+    /** 把请求原样转发给游戏内运行时，返回 {"ok":true,"result":...} 或 {"ok":false,"error":{...}}。 */
+    public static native String request(String method, String paramsJson, int timeoutMs);
 }

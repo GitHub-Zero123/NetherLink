@@ -18,3 +18,6 @@ if(TARGET nl_cli)
     netherlink_add_test(cli_tests cli_tests.cpp)
     target_link_libraries(cli_tests PRIVATE NetherLink::cli)
 endif()
+
+netherlink_add_test(runtime_hub_tests runtime_hub_tests.cpp)
+target_link_libraries(runtime_hub_tests PRIVATE NetherLink::agent_core)

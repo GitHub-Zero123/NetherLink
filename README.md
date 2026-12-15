@@ -14,7 +14,9 @@
 | `nl_link`：端点 URI、传输接口、注册表、远程中转占位（返回 `transport_not_available`） | 完成；TCP 传输在 M1 |
 | `nlk`：命令表、`--json` 输出契约、退出码、`version` / `schema` / `guide` / `help` | 完成；其余命令声明为 planned |
 | `nl_spike_safaia_capture`：Safaia 抓包验证工具（Windows / Android） | 完成，见 [tools/spike](tools/spike/README.md) |
-| 安卓宿主 App：待命页、运行时检测与确认、`:game` 原地加载 dev 版（薄子类）、启动证据记录 | 完成，待真机验证；`:agent` 在 M1 |
+| 安卓宿主 App：待命页、运行时检测与确认、`:game` 原地加载 dev 版（薄子类）、跳过网易 SDK 离线进世界、启动证据记录 | 完成（模拟器），待真机验证 |
+| 游戏内运行时 `_netherlink`：结构化双端 `py.exec`，跨世界存活 | 完成（模拟器） |
+| `:agent` 前台服务 + `RuntimeHub`：接入运行时、负责启动游戏 | 完成（模拟器）；PC 链路是下一步 |
 
 ## 构建
 
