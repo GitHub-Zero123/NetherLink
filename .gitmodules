@@ -1,0 +1,3 @@
+[submodule "external/MCDevLink"]
+	path = external/MCDevLink
+	url = https://github.com/GitHub-Zero123/MCDevLink.git

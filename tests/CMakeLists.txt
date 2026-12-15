@@ -1,0 +1,20 @@
+function(netherlink_add_test name)
+    add_executable(${name} ${ARGN})
+    netherlink_target_defaults(${name})
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME netherlink.${name} COMMAND ${name})
+endfunction()
+
+netherlink_add_test(common_tests common_tests.cpp)
+target_link_libraries(common_tests PRIVATE NetherLink::common)
+
+netherlink_add_test(proto_tests proto_tests.cpp)
+target_link_libraries(proto_tests PRIVATE NetherLink::proto)
+
+netherlink_add_test(link_tests link_tests.cpp)
+target_link_libraries(link_tests PRIVATE NetherLink::link)
+
+if(TARGET nl_cli)
+    netherlink_add_test(cli_tests cli_tests.cpp)
+    target_link_libraries(cli_tests PRIVATE NetherLink::cli)
+endif()

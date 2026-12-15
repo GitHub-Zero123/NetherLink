@@ -1,0 +1,191 @@
+#include "netherlink/cli/app.hpp"
+#include "test_support.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct RunResult {
+    int         exitCode = 0;
+    std::string out;
+    std::string err;
+};
+
+RunResult runCli(std::vector<std::string> args, std::map<std::string, std::string> env = {}) {
+    std::ostringstream          out;
+    std::ostringstream          err;
+    const nl::cli::Environment environment{[env](const std::string_view name) -> std::optional<std::string> {
+        const auto found = env.find(std::string(name));
+        return found == env.end() ? std::nullopt : std::optional<std::string>(found->second);
+    }};
+    const int code = nl::cli::run(args, out, err, environment);
+    return {code, out.str(), err.str()};
+}
+
+// JSON 模式下 stdout 必须恰好是一个 JSON 对象（加一个换行），stderr 必须为空。
+nlohmann::json singleJson(const RunResult& result) {
+    CHECK(result.err.empty());
+    CHECK(!result.out.empty() && result.out.back() == '\n');
+    CHECK(result.out.find('\n') == result.out.size() - 1);
+    auto parsed = nlohmann::json::parse(result.out, nullptr, false);
+    CHECK(parsed.is_object());
+    return parsed;
+}
+
+void versionJson() {
+    const auto result = runCli({"version", "--json"});
+    CHECK(result.exitCode == 0);
+    const auto json = singleJson(result);
+    CHECK(json["ok"] == true);
+    CHECK(json["command"] == "version");
+    CHECK(json["data"]["protocol_version"] == 1);
+    CHECK(json.contains("elapsed_ms"));
+
+    // 环境变量开启 JSON；全局 --version 改写为 version 命令
+    const auto viaEnv = runCli({"--version"}, {{"NLK_JSON", "1"}});
+    CHECK(singleJson(viaEnv)["command"] == "version");
+}
+
+void humanModeSeparatesStreams() {
+    const auto ok = runCli({"version"});
+    CHECK(ok.exitCode == 0);
+    CHECK(ok.out.rfind("nlk ", 0) == 0);
+    CHECK(ok.err.empty());
+
+    const auto bad = runCli({"bogus"});
+    CHECK(bad.exitCode == 2);
+    CHECK(bad.out.empty());
+    CHECK(bad.err.find("error[invalid_argument]") != std::string::npos);
+}
+
+void usageErrorsAreJsonWhenRequested() {
+    const auto unknownCommand = singleJson(runCli({"--json", "bogus"}));
+    CHECK(unknownCommand["ok"] == false);
+    CHECK(unknownCommand["error"]["code"] == "invalid_argument");
+
+    const auto badChoice = runCli({"launch", "--wait", "forever", "--json"});
+    CHECK(badChoice.exitCode == 2);
+    CHECK(singleJson(badChoice)["error"]["code"] == "invalid_argument");
+
+    const auto missingValue = runCli({"--json", "exec", "--side"});
+    CHECK(missingValue.exitCode == 2);
+
+    const auto duplicate = runCli({"--json", "exec", "--side", "client", "--side", "server"});
+    CHECK(duplicate.exitCode == 2);
+
+    const auto missingPositional = runCli({"--json", "reload"});
+    CHECK(missingPositional.exitCode == 2);
+
+    const auto badPositional = runCli({"--json", "reload", "everything"});
+    CHECK(badPositional.exitCode == 2);
+
+    const auto flagWithValue = runCli({"--json", "stop", "--no-save=yes"});
+    CHECK(flagWithValue.exitCode == 2);
+}
+
+void plannedCommandsReportNotImplemented() {
+    // 参数合法时，计划中的命令返回 not_implemented（退出码 1），不是用法错误
+    const auto result = runCli({"--json", "exec", "--side", "server", "-c", "1+1"});
+    CHECK(result.exitCode == 1);
+    const auto json = singleJson(result);
+    CHECK(json["error"]["code"] == "not_implemented");
+    CHECK(json["command"] == "exec");
+}
+
+void schemaDescribesEverything() {
+    const auto result = runCli({"schema", "--json"});
+    CHECK(result.exitCode == 0);
+    const auto schema = singleJson(result)["data"];
+    CHECK(schema["tool"] == "nlk");
+    CHECK(schema["schema_version"] == 1);
+
+    std::map<std::string, bool> available;
+    for (const auto& command : schema["commands"]) {
+        available[command["name"].get<std::string>()] = command["available"].get<bool>();
+    }
+    CHECK(available.at("version"));
+    CHECK(available.at("schema"));
+    CHECK(available.at("guide"));
+    CHECK(!available.at("launch"));
+    CHECK(!available.at("exec"));
+    CHECK(available.count("logs") == 1);
+
+    bool hasUserActionCode = false;
+    for (const auto& exit : schema["exit_codes"]) {
+        hasUserActionCode = hasUserActionCode || exit["code"] == 10;
+    }
+    CHECK(hasUserActionCode);
+
+    for (const auto& error : schema["error_codes"]) {
+        if (error["code"] == "device_offline") {
+            CHECK(error["exit_code"] == 3);
+        }
+        if (error["code"] == "needs_user_action") {
+            CHECK(error["exit_code"] == 10);
+        }
+    }
+}
+
+void helpAndGuide() {
+    const auto overview = runCli({});
+    CHECK(overview.exitCode == 0);
+    CHECK(overview.out.find("Commands:") != std::string::npos);
+
+    const auto commandHelp = runCli({"exec", "--help"});
+    CHECK(commandHelp.exitCode == 0);
+    CHECK(commandHelp.out.find("Usage: nlk exec") != std::string::npos);
+    CHECK(commandHelp.out.find("--side <side>") != std::string::npos);
+
+    const auto helpJson = singleJson(runCli({"help", "logs", "--json"}));
+    CHECK(helpJson["data"]["command"]["name"] == "logs");
+
+    const auto guide = singleJson(runCli({"guide", "--json"}));
+    CHECK(guide["data"]["format"] == "markdown");
+    CHECK(guide["data"]["text"].get<std::string>().find("nlk schema --json") != std::string::npos);
+}
+
+void exitCodeMapping() {
+    using nl::ErrorCode;
+    CHECK(nl::cli::exitCodeFor(ErrorCode::invalid_argument) == 2);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::device_offline) == 3);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::transport_not_available) == 3);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::game_not_running) == 4);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::timeout) == 5);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::python_exception) == 6);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::needs_user_action) == 10);
+    CHECK(nl::cli::exitCodeFor(ErrorCode::not_implemented) == 1);
+}
+
+void doubleDashStopsOptions() {
+    // "--" 之后的 "--json" 是位置参数，不是开关
+    const auto literal = nl::cli::parseArgs(std::vector<std::string>{"exec", "--", "--json"});
+    CHECK(literal.ok());
+    CHECK(literal.value().positionals == std::vector<std::string>{"--json"});
+    CHECK(!literal.value().has("json"));
+
+    const auto stdinSource = nl::cli::parseArgs(std::vector<std::string>{"exec", "-"});
+    CHECK(stdinSource.ok());
+    CHECK(stdinSource.value().positionals == std::vector<std::string>{"-"});
+
+    // exec 只接受一个位置参数
+    CHECK(!nl::cli::parseArgs(std::vector<std::string>{"exec", "-", "extra"}).ok());
+}
+
+} // namespace
+
+int main() {
+    versionJson();
+    humanModeSeparatesStreams();
+    usageErrorsAreJsonWhenRequested();
+    plannedCommandsReportNotImplemented();
+    schemaDescribesEverything();
+    helpAndGuide();
+    exitCodeMapping();
+    doubleDashStopsOptions();
+    return nl::test::finish("cli_tests");
+}

@@ -1,0 +1,46 @@
+# NetherLink：给 AI Agent 的使用说明
+
+`nlk` 让 PC 上的你驱动安卓手机上运行的游戏：唤起游戏、同步 Mod、在客户端或服务端执行 Python、读日志、截图。
+源码和工作环境都在 PC 上；手机只负责运行游戏。
+
+## 先确认能做什么
+
+- `nlk schema --json` 列出所有命令、参数、退出码和错误码。`available: false` 的命令在当前构建中还不能用，不要调用。
+- `nlk help <命令>` 查看单个命令的用法。
+
+## 调用约定
+
+1. **始终加 `--json`**（或设置环境变量 `NLK_JSON=1`）。stdout 只会有一个 JSON 对象：
+   - 成功：`{"ok":true,"command":"...","data":{...},"elapsed_ms":N}`
+   - 失败：`{"ok":false,"command":"...","error":{"code":"...","message":"...","hint":"...","retryable":false,"needs_user_action":false},"elapsed_ms":N}`
+   - 带 `--follow` 的命令每行输出一个 JSON 对象（NDJSON）。
+2. **先看退出码再看内容**：
+
+   | 退出码 | 含义 | 你应该怎么做 |
+   | --- | --- | --- |
+   | 0 | 成功 | 继续 |
+   | 1 | 其他失败 | 读 `error.code` 和 `error.hint` |
+   | 2 | 用法错误 | 修正参数，不要原样重试 |
+   | 3 | 设备不在线或链路不可用 | 运行 `nlk doctor`，必要时请用户检查手机 |
+   | 4 | 游戏未运行或状态不对 | 先 `nlk launch` 或 `nlk status` |
+   | 5 | 超时 | 可以适当放宽 `--timeout` 后重试一次 |
+   | 6 | 你执行的 Python 抛了异常 | 结果和 traceback 在 `data` 里，修代码 |
+   | 10 | 需要用户介入 | **停止重试**，把 `error.message` 转告用户，等用户确认后再继续 |
+
+3. **大内容走文件**：截图、完整日志写到磁盘，JSON 里只给路径，用你自己的文件工具读取。
+4. **不会有交互提示**。所有等待都有 `--timeout`；用 `--wait`、`--until` 代替自己写轮询。
+5. **有副作用的命令可以带 `--request-id <id>`**。网络中断后用同一个 id 重试，会拿到原结果而不会重复执行。
+
+## 推荐工作流
+
+```text
+nlk launch --world test --wait world --json                         # 唤起游戏并进入世界
+nlk sync ./mods/MyMod --json                                        # 同步改动，自动选择重载方式
+nlk exec --side server -f tests/spawn_case.py --json                # 触发预留的测试入口
+nlk logs --grep "[NL_TEST]" --until "\"ok\":" --timeout 30 --json   # 等待结构化测试结果
+nlk shot -o .netherlink/tmp/after.png --scale 0.5 --json            # 只在需要视觉确认时截图
+```
+
+- 在 Mod 里预留测试入口，用一行 `[NL_TEST] {"case":"...","ok":true,...}` 输出结果。比看截图、模拟点击可靠得多。
+- `nlk sync` 的结果如果写明 `requires: world_restart`，说明改动需要重进世界，这一步不会自动执行。
+- 会话日志、截图、执行记录都保存在项目的 `.netherlink/sessions/<id>/` 下，可以直接 grep。
