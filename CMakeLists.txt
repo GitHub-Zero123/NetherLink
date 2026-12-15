@@ -56,6 +56,7 @@ add_subdirectory(src/agent/core)
 
 if(NETHERLINK_SIDE STREQUAL "host")
     add_subdirectory(src/host/core)
+    add_subdirectory(src/host/ui)
     add_subdirectory(src/host/cli)
 else()
     add_subdirectory(src/agent)

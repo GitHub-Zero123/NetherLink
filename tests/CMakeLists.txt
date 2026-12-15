@@ -26,3 +26,8 @@ endif()
 
 netherlink_add_test(runtime_hub_tests runtime_hub_tests.cpp)
 target_link_libraries(runtime_hub_tests PRIVATE NetherLink::agent_core)
+
+if(TARGET nl_host_ui)
+    netherlink_add_test(qr_tests qr_tests.cpp)
+    target_link_libraries(qr_tests PRIVATE NetherLink::host_ui)
+endif()

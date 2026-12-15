@@ -56,14 +56,28 @@ public final class LauncherActivity extends Activity {
         setContentView(buildLayout());
         // agent 常驻在 :agent 进程：游戏内运行时由它接入，游戏也由它启动
         AgentService.start(this, new Intent(AgentService.ACTION_START));
-        handleDebugIntent(getIntent());
+        // 打开 App 绝不自动启动游戏：游戏的启动与关闭只由 AI（经 agent）发起。
+        // 开发用的启动意图只在首次创建时处理一次；从最近任务恢复、带保存状态重建（进程回收、旋转）时
+        // 系统会重放任务的基础意图，这些情况一律忽略。
+        boolean fromHistory = (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (state == null && !fromHistory) {
+            handleDebugIntent(getIntent());
+        }
+        consumeIntent();
+    }
+
+    /** 处理过的意图替换为普通的启动意图，之后的重建不会再看到它。 */
+    private void consumeIntent() {
+        setIntent(new Intent(Intent.ACTION_MAIN).setClass(this, LauncherActivity.class));
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        setIntent(intent);
-        handleDebugIntent(intent);
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleDebugIntent(intent);
+        }
+        consumeIntent();
     }
 
     private void handleDebugIntent(Intent intent) {
