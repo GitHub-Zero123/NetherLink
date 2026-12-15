@@ -266,7 +266,7 @@ dev 版更新后路径会变，所以每次启动都重新解析，不缓存绝�
 
 **Safaia（日志通道）**：agent 内运行 `MCDevLink::Protocol::SafaiaService`，**配置与实测稳定时保持一致**（默认 `bindEndpoint=127.0.0.1:0`，`discoveryTargets` 为空，即枚举本机所有 IPv4）。日志写入带序号的环形缓冲，作为 `logs` 事件推给 PC；PC 重连后从上次确认的序号续传，溢出时报告丢失条数。
 
-**执行通道**：用哪种方式取决于 spike 第 6 项的结果。
+**执行通道（已定：注入式游戏内运行时 `_netherlink`，见 spike-results #9）**：引擎就绪、进入任何世界之前，经 `nativeJsCall` 把运行时装进全局 Python 虚拟机，不需要 Mod。它经本机回环连接 agent（令牌认证），提供结构化的 `py.exec`。客户端任务由原生 `notify` 的 `on_tick_update` 驱动，服务端任务由全局事件总线上的永久处理器 `OnScriptTickServer` 驱动，二者都跨世界存活。Safaia 的 `run_client`/`run_server`（protocol 22/23，只有日志输出、没有结构化结果）只作兜底。下面原来的 A/B 两个选项只作为背景保留。
 
 - **A. Safaia 自带执行或重载消息**：直接使用，不需要额外组件。
 - **B. 不支持时，使用 NetherLink 自己的调试包 `nl_probe`**（Python 2，网易 ModSDK 写法，与 MCDK 无关）：

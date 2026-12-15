@@ -1,0 +1,28 @@
+# 游戏内运行时（_netherlink）结构化执行验证
+ping
+# 1) 进世界之前：客户端执行（此时服务端还不存在）
+client 1 + 1
+server 1 + 1
+# 2) 等待离线世界加载完成
+wait_world 180
+client import mod.client.extraClientApi as c\n_result = {"level": c.GetLevelId(), "player": c.GetLocalPlayerId()}
+server import mod.server.extraServerApi as s\n_result = {"level": s.GetLevelId(), "players": s.GetPlayerList()}
+client print("hello from client")\n_result = [1, 2.5, u"中文", None, {"k": (1, 2)}]
+server x = 41\n_result = x + 1
+server _result = x + 100
+client raise ValueError(u"NL_EXPECTED_ERROR 中文")
+client object()
+# 3) 退出世界回到主界面，验证运行时与命名空间仍然存在
+client __import__('minecraft').instance.quit_local_game()
+wait_menu 120
+ping
+client _result = "still alive after world exit"
+server 1
+# 等待世界完成保存与卸载（关卡 ID 变空后立刻 play_world 会返回 False）
+sleep 15
+# 4) 经运行时重新进入世界，验证服务端永久处理器（OnScriptTickServer）在重载后仍然生效
+client import world, application, engine_notify_handler\napplication.instance.InitOfflinePlayer(0, 'NetherLink')\nengine_notify_handler.instance.set_offline_start('1')\n_result = world.play_world('netherlink_test', 'NetherLink Test', [], [], {'user_name': 'NetherLink', 'user_id': '0'}, None, {'multiplayer_game_type': 0}, None)
+wait_world 180
+server import mod.server.extraServerApi as s\n_result = {"level": s.GetLevelId(), "x_survived": x}
+client _result = "client ok after re-entering world"
+ping

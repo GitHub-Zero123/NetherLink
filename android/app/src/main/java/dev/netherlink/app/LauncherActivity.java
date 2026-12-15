@@ -53,6 +53,9 @@ public final class LauncherActivity extends Activity {
     private TextView sessionView;
     private DevRuntime.Info runtime;
     private String debugWorldId;
+    private String debugScript;
+    private int debugRuntimePort;
+    private String debugRuntimeToken;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -83,6 +86,9 @@ public final class LauncherActivity extends Activity {
         String params = intent.getStringExtra("params");
         paramsInput.setText(params == null ? "" : params);
         debugWorldId = intent.getStringExtra("world");
+        debugScript = intent.getStringExtra("script");
+        debugRuntimePort = intent.getIntExtra("runtime_port", 0);
+        debugRuntimeToken = intent.getStringExtra("runtime_token");
         launchGame();
     }
 
@@ -253,6 +259,13 @@ public final class LauncherActivity extends Activity {
                 .putExtra(GameContract.EXTRA_WORLD_ID, debugWorldId != null ? debugWorldId : GameContract.DEFAULT_WORLD_ID)
                 .putExtra(GameContract.EXTRA_WORLD_NAME, GameContract.DEFAULT_WORLD_NAME)
                 .putExtra(GameContract.EXTRA_ENV, env);
+        if (BuildConfig.DEBUG && debugRuntimePort > 0 && debugRuntimeToken != null) {
+            intent.putExtra(GameContract.EXTRA_RUNTIME_PORT, debugRuntimePort);
+            intent.putExtra(GameContract.EXTRA_RUNTIME_TOKEN, debugRuntimeToken);
+        }
+        if (BuildConfig.DEBUG && debugScript != null) {
+            intent.putExtra(GameContract.EXTRA_DEBUG_SCRIPT, debugScript);
+        }
         String params = paramsInput.getText().toString().trim();
         if (!params.isEmpty()) {
             intent.putExtra(GameContract.EXTRA_ENGINE_PARAMS, params);

@@ -18,3 +18,7 @@ compile_commands.json
 # spike 抓包输出
 /tools/spike/**/captures/
 safaia-capture-*.jsonl
+
+# Python 缓存
+__pycache__/
+*.pyc

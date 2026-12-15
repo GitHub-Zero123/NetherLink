@@ -21,6 +21,11 @@ public final class GameContract {
     public static final String EXTRA_WORLD_NAME = "dev.netherlink.extra.WORLD_NAME";
     public static final String DEFAULT_WORLD_ID = "netherlink_test";
     public static final String DEFAULT_WORLD_NAME = "NetherLink Test";
+    /** 仅 debug：进世界后 execfile 的脚本路径（全局变量 OUT 为结果文件路径 = 脚本路径 + ".json"）。 */
+    public static final String EXTRA_DEBUG_SCRIPT = "dev.netherlink.extra.DEBUG_SCRIPT";
+    /** 游戏内运行时（_netherlink）连接的本机回环端口与会话令牌；端口为 0 表示不安装。M1 起由 agent 提供。 */
+    public static final String EXTRA_RUNTIME_PORT = "dev.netherlink.extra.RUNTIME_PORT";
+    public static final String EXTRA_RUNTIME_TOKEN = "dev.netherlink.extra.RUNTIME_TOKEN";
     /** Bundle<String,String>：在加载 libminecraftpe.so 之前通过 Os.setenv 写入进程环境。 */
     public static final String EXTRA_ENV = "dev.netherlink.extra.ENV";
 

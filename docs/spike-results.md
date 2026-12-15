@@ -9,7 +9,7 @@
 | 3 | 加载 libmc.so 前 `Os.setenv`，游戏内 Python 2 的 `os.getenv` 能否读到 | 待验证 | |
 | 4 | 待命页在前台时启动 `:game` 是否不受限；`setShowWhenLocked` 锁屏表现 | 待验证 | |
 | 5 | PixelCopy 在 `:game` 中抓 dev 版 Surface 的效果 | 待验证 | |
-| 6 | Safaia 除日志（协议 4）外是否有执行或重载类消息 → 执行通道选 A 还是 B | 有线索 | 发现 protocol 7 的命令/结果消息（`cmd: world`），还需摸清支持的 `cmd` |
+| 6 | Safaia 除日志（协议 4）外是否有执行或重载类消息 → 执行通道选 A 还是 B | **通过 → 选 A** | protocol 22/23 原生支持客户端/服务端执行代码，输出与 traceback 经 protocol 4 回传；不需要自建 `nl_probe` |
 | 7 | （限时）PC 直连不稳定的原因 | 待验证 | 工具：`nl_spike_safaia_capture` + Wireshark + ping |
 | 8 | 原地加载已安装的 `com.netease.mctest`：能否拿到代码和资源；从另一个包的 `nativeLibraryDir` 加载 `libminecraftpe.so` 是否被 linker namespace 拦截 | **通过（模拟器）** | 用 DexClassLoader 加薄子类，不需要 `createPackageContext`；引擎能启动，停在网易 SDK 初始化，见下方记录 |
 
@@ -31,6 +31,65 @@
 4. 回到待命页即可看到最近一次的记录（可选中复制）；也可以用 USB 文件传输从上面的会话目录取出。
 
 ## 记录
+
+### #9 注入式游戏内运行时 `_netherlink`：通过（2026-12-16，模拟器）
+
+- 动机：Safaia 的 22/23 只有日志输出，没有结构化返回值，靠解析日志做结果回传不可靠。
+- 做法：引擎就绪后、进入任何世界之前，用 `nativeJsCall` `execfile` 安装 `android/app/src/main/resources/netherlink/nl_runtime.py`，把 `sys.modules['_netherlink']` 装进全局 Python 虚拟机。它不是 Mod，不进入任何行为包。
+  - 连接：模块主动连接本机回环端口，hello 消息里校验会话令牌，断线自动重连。分帧与 `nl_proto` 相同（u32 BE + JSON-RPC 2.0）。方法：`py.exec{side, code}`、`runtime.ping`。
+  - 调度：依据子代理对 ModSDK 3.10.100.299889 源码的分析——ModSDK 的 system（包括 safaia）随世界创建和销毁，是 per-world 的；全局存在的是原生 notify 和全局事件总线。
+    - 客户端：`notify.register_handle('on_tick_update', …)`，原生、全局，没有世界时也触发，从不注销；
+    - 服务端：安装时注册 `common.eventUtil.instance.ListenForEngineServer('OnScriptTickServer', …)`，作为永久处理器挂在全局事件总线上，卸载世界时不会清除；
+    - 兜底：宿主经 `nativeJsCall` 周期性调用 `pump()`，或 Safaia 的 `RunInServer`。
+  - socket 线程只负责入队，不调用游戏 API，也不阻塞。游戏状态只在客户端 tick 中采集。世界卸载时，服务端队列里的任务立即以 `game_world_not_ready` 失败。不从非游戏线程调用 `AddTimer`（`TimerManager` 是无锁的 heapq）。
+  - 执行语义参考 MCDevTool：JSON 安全的值转换，先按表达式求值、再按语句执行并读取 `_result`。改进：客户端和服务端各有独立的命名空间；捕获 stdout/stderr（上限 256 KiB）；连 `BaseException` 也捕获。结果包含 `ok / value / repr / type / stdout / stderr / exception{type,message,traceback} / duration_ms / queued_ms`。
+- 测试：设备侧测试对端 `nl_spike_runtime_server`，命令脚本为 `tools/dev/probes/runtime_commands.txt`。
+- 结果（全部通过，failures 0）：
+
+  | 场景 | 结果 |
+  | --- | --- |
+  | 安装 | `tick_source = notify`，`server_source = event_bus`，宿主不再 pump |
+  | 进世界前 | 客户端 `1 + 1` → `2`（往返约 36ms）；服务端明确报 `game_world_not_ready` |
+  | 世界中 | 双端 ModSDK API 正常；服务端命名空间持续存在（`x = 41` → `42`，再 `x + 100` → `141`）；中文、tuple、不可序列化对象、`print`、异常都结构化返回 |
+  | 退出世界 | 运行时仍在线，客户端照常执行，服务端正确拒绝 |
+  | 经运行时重新进世界 | 需要等世界保存、卸载完成（约 15 秒；关卡 ID 变空后立刻调用 `play_world` 会返回 False）。重进后服务端永久处理器仍然生效，`x_survived = 41`（命名空间跨世界保留） |
+  | 连接 | 全程只连接过 1 次，没有断开 |
+
+- 性能：模拟器在 ARM 翻译下只有约 15 tick/秒，世界中的排队延迟为 200–900ms；真机预计会明显更低。
+- 结论：**执行通道改为注入式运行时**，Safaia 的 22/23 只作为没有运行时时的兜底。另外发现 dev 版自带 `agent/`（网易的 LLM agent socket 运行时，端口 14520，只在 modpc/modtest 下注册，随世界启停）：设计可作参考，端口需要避开。
+
+### #6 Safaia 原生代码执行：通过（2026-12-16，模拟器）
+
+- 方法：离线进世界后，在游戏内用 Python 桥执行开发探针 `tools/dev/probes/`，导出 Safaia 模块结构和协议常量；然后用 `nl_spike_safaia_capture` 按 `tools/dev/probes/safaia_run_commands.txt` 实际发送帧。
+- Safaia 模块：`safaia.editor_safaia_client.mcs_safaia.MCSSafaia`（连接、命令分发、`_format_script`），`safaia.editor_safaia_common.protocol`（常量），`safaia.editor_safaia_client.file_server`（文件服务），`client.system.safaiaSysClient`（`Run`、`RunInServer`、`OnRunScriptResult`），`server.system.safaiaSysServer`（`OnRunScript`）。这些函数的字节码用 `dis` 反汇编失败，说明操作码映射被改过。
+- 协议常量（`MCProtocol`）：
+
+  | 名称 | 号 | 名称 | 号 |
+  | --- | --- | --- | --- |
+  | connect | 1 | ftp | 6 |
+  | heart | 2 | cmd | 7 |
+  | config | 3 | file_transfer | 16 |
+  | message（日志） | 4 | **run_client** | **22** |
+  | directory | 5 | **run_server** | **23** |
+  | leave | 32 | connect_success / connect_block | 48 / 49 |
+
+  - `CMD`（protocol 7 的 `cmd` 字段）：`world`、`addon_info`、`config_world`、`cppconfig_path`、`current_level_info`、`on_play_world`、`on_world_prepared`、`upload`、`download`、`rename`、`remove`、`unzip_sync_zip`、`sync_pack_md5`、`sync_data_end`、`uidebuger_call`。
+  - `FileProtocol`：cmd=1、upload=2、download=3。`ConstPort`：客户端监听 26613–26622，客户端文件服务 23388，服务端文件服务 23377，服务端监听 27754。`Mode`：client=0，server=1。
+- 实测：
+
+  | 发送 | 结果 |
+  | --- | --- |
+  | 22 `print("NL_CLIENT_OK …")` | 客户端执行，输出经 protocol 4 回传 |
+  | 23 `print("NL_SERVER_OK …")` | 服务端执行（`[Server][Run] ready to run script in server`），输出回传 |
+  | 22/23 `GetLevelId()` | 双端都返回 `netherlink_test` |
+  | 22 `raise ValueError(...)` | 完整 traceback 经日志回传 |
+
+  共 42 条日志帧，断开 0 次。
+- 行为细节：Safaia 用 `# coding=utf-8\ndef __instant__code__():\n\t<逐行缩进>\n__instant__code__()` 包装代码，并打印 `script begin/end` 横幅。**没有结构化的返回值**，只有 stdout 和 traceback。
+- 对设计的影响：
+  - **执行通道选 A（Safaia 原生）**，不需要自建 `nl_probe`，也不需要 `Os.setenv` 注入（第 3 项因此不再必要）。
+  - `game.exec` 的结构化结果由 agent 生成包装代码：给每次请求分配 ID，捕获 `value / stdout / exception`，最后打印一行 `[NL_RESULT <id>] {json}`。agent 在日志流中按 ID 关联这一行，并把它从用户可见的日志里剥离。
+  - Safaia 自带文件服务（上传、下载、解压、MD5），可以作为 Mod 同步落地到游戏侧的候选方案。不过 agent 与游戏同 uid，也可以直接写游戏的数据目录，这一点到 M3 再定。
 
 ### #1 离线直接进入指定世界：通过（2026-12-16，模拟器，方案 A）
 

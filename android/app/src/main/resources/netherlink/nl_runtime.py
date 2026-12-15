@@ -1,0 +1,451 @@
+# coding: utf-8
+"""NetherLink 游戏内运行时（Python 2，dev 版游戏自带的解释器）。
+
+由宿主在引擎就绪、进入任何世界之前，经 nativeJsCall execfile 一次性安装到 sys.modules['_netherlink']。
+Python 虚拟机在进程内全局存在，模块不随世界的加载与卸载而回收；它不是 Mod，不进入任何行为包。
+
+通信：模块作为客户端连接 agent 的本机回环端口（NL_RUNTIME_CONFIG.port），首条消息携带会话令牌。
+分帧：u32 大端长度 + UTF-8 JSON；消息为 JSON-RPC 2.0（与 NetherLink 的 nl_proto 一致）。
+
+线程模型（依据 ModSDK 3.10.100 源码与实测）：
+- socket 线程只负责收发和入队，从不调用游戏 API，也不会因为某个请求而阻塞；
+- 客户端任务由原生全局事件 notify 'on_tick_update' 在客户端主线程消费。该事件在启动器阶段（没有世界）就在触发，
+  且从不注销；注册失败时退回由宿主经 nativeJsCall 周期性调用 pump()；
+- 服务端任务由安装时注册的永久处理器 eventUtil.ListenForEngineServer('OnScriptTickServer') 在服务端线程消费。
+  永久处理器挂在全局事件总线上，卸载世界时不会被清除，加载新世界后自动生效；不依赖 safaia 系统。
+  注册失败时退回 Safaia 的 RunInServer；
+- 游戏状态（是否在世界中）只在客户端 tick 中采集并缓存；socket 线程只读缓存；
+- 世界卸载时，服务端队列中尚未执行的任务立即以 game_world_not_ready 失败，绝不留到下一个世界执行；
+- 不从非游戏线程调用 AddTimer（TimerManager 是无锁的 heapq）。
+"""
+import collections
+import json
+import socket
+import struct
+import sys
+import threading
+import time
+import traceback
+import types
+
+VERSION = 1
+_MAX_FRAME = 16 * 1024 * 1024
+_MAX_CAPTURE = 256 * 1024
+_MAX_TASKS_PER_PUMP = 16
+
+try:
+    _TEXT = unicode
+    _LONG = long
+except NameError:  # pragma: no cover - 只运行在 Python 2
+    _TEXT = str
+    _LONG = int
+
+
+# ---------------------------------------------------------------------------
+# 执行语义（参考 MCDevTool IPCSystem 的值转换与 eval/exec 处理，修正其共享 globals 的问题）
+
+def _safe_repr(value):
+    try:
+        return repr(value)
+    except Exception:
+        return '<repr failed>'
+
+
+def _type_name(value):
+    try:
+        return type(value).__name__
+    except Exception:
+        return 'unknown'
+
+
+def _json_safe(value, depth=0):
+    if depth > 8:
+        return {'__type__': _type_name(value), '__repr__': _safe_repr(value)}
+    if value is None or isinstance(value, (bool, int, _LONG, float)):
+        return value
+    if isinstance(value, _TEXT):
+        return value
+    if isinstance(value, str):
+        try:
+            return value.decode('utf-8')
+        except UnicodeDecodeError:
+            return {'__type__': 'bytes', '__repr__': _safe_repr(value)}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if not isinstance(key, _TEXT):
+                key = _safe_repr(key) if not isinstance(key, str) else key.decode('utf-8', 'replace')
+            result[key] = _json_safe(item, depth + 1)
+        return result
+    return {'__type__': _type_name(value), '__repr__': _safe_repr(value)}
+
+
+def _code_text(code):
+    if isinstance(code, _TEXT):
+        return code
+    try:
+        return code.decode('utf-8')
+    except Exception:
+        return code
+
+
+def _compile(code, mode, filename):
+    try:
+        return compile(code, filename, mode)
+    except SyntaxError as error:
+        # 带编码声明的源码不能以 unicode 编译，退回 UTF-8 字节串
+        if 'encoding declaration' not in str(error) or not isinstance(code, _TEXT):
+            raise
+        return compile(code.encode('utf-8'), filename, mode)
+
+
+class _Capture(object):
+    def __init__(self):
+        self.parts = []
+        self.size = 0
+        self.truncated = False
+
+    def write(self, text):
+        if not isinstance(text, _TEXT):
+            text = str(text).decode('utf-8', 'replace')
+        if self.size >= _MAX_CAPTURE:
+            self.truncated = True
+            return
+        remaining = _MAX_CAPTURE - self.size
+        if len(text) > remaining:
+            text = text[:remaining]
+            self.truncated = True
+        self.parts.append(text)
+        self.size += len(text)
+
+    def flush(self):
+        pass
+
+    def value(self):
+        return u''.join(self.parts)
+
+
+def _execute(code, namespace, side, request_id):
+    """在当前线程执行代码，返回结构化结果。先尝试按表达式求值，失败再按语句执行并读取 _result。"""
+    code = _code_text(code)
+    filename = '<netherlink:%s:%s>' % (side, request_id)
+    stdout, stderr = _Capture(), _Capture()
+    previous = sys.stdout, sys.stderr
+    started = time.time()
+    value, exception = None, None
+    try:
+        sys.stdout, sys.stderr = stdout, stderr
+        try:
+            compiled = _compile(code, 'eval', filename)
+        except SyntaxError:
+            compiled = _compile(code, 'exec', filename)
+            namespace.pop('_result', None)
+            exec compiled in namespace
+            value = namespace.pop('_result', None)
+        else:
+            value = eval(compiled, namespace)
+    except BaseException as error:  # 包括 SystemExit / KeyboardInterrupt：绝不能让测试代码结束游戏线程
+        exception = {
+            'type': _type_name(error),
+            'message': _safe_repr(error.args[0]) if len(getattr(error, 'args', ())) == 1 else _safe_repr(error),
+            'traceback': traceback.format_exc(),
+        }
+    finally:
+        sys.stdout, sys.stderr = previous
+    return {
+        'side': side,
+        'ok': exception is None,
+        'value': _json_safe(value),
+        'repr': _safe_repr(value),
+        'type': _type_name(value),
+        'stdout': stdout.value(),
+        'stderr': stderr.value(),
+        'output_truncated': stdout.truncated or stderr.truncated,
+        'exception': exception,
+        'duration_ms': int((time.time() - started) * 1000),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 运行时
+
+class _Task(object):
+    __slots__ = ('request_id', 'side', 'code', 'received_at')
+
+    def __init__(self, request_id, side, code):
+        self.request_id = request_id
+        self.side = side
+        self.code = code
+        self.received_at = time.time()
+
+
+class _TickBinder(object):
+    """原生 notify 与事件总线按方法名回调，处理器必须是长期存活对象上的具名方法。"""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    def on_tick_update(self):
+        try:
+            self.runtime.pump()
+        except Exception:
+            pass  # 绝不让异常打断引擎的 tick
+
+    def on_server_tick(self, *args):
+        try:
+            self.runtime.pump_server()
+        except Exception:
+            pass
+
+
+class Runtime(object):
+    def __init__(self, config):
+        self.port = int(config['port'])
+        self.token = config['token']
+        self.session = config.get('session')
+        self.namespaces = {
+            'client': {'__name__': '__netherlink_client__'},
+            'server': {'__name__': '__netherlink_server__'},
+        }
+        self._client_tasks = collections.deque()
+        self._queue_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._sock = None
+        self._stopped = False
+        self._server_tasks = collections.deque()  # 由客户端 tick 转入，服务端 tick 消费
+        self._server_pending = {}  # 仅退回 RunInServer 时使用：request_id -> _Task
+        self.stats = {'connects': 0, 'received': 0, 'completed': 0, 'pumps': 0, 'server_pumps': 0}
+        self.tick_source = None    # 'notify' | 'host'
+        self.server_source = None  # 'event_bus' | 'run_in_server'
+        self._binder = _TickBinder(self)  # 原生回调按方法名查找绑定对象，必须保持引用
+        self.state = {'level_id': None, 'sampled_at': None}  # 只由 pump（游戏主线程）写入
+        self._thread = threading.Thread(target=self._connection_loop, name='netherlink-runtime')
+        self._thread.daemon = True
+        self._thread.start()
+
+    # --- socket 线程 ---------------------------------------------------------
+
+    def _connection_loop(self):
+        delay = 0.5
+        while not self._stopped:
+            sock = None
+            try:
+                sock = socket.create_connection(('127.0.0.1', self.port), timeout=5.0)
+                sock.settimeout(None)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._sock = sock
+                self.stats['connects'] += 1
+                delay = 0.5
+                self._notify('runtime.hello', {
+                    'token': self.token, 'version': VERSION, 'session': self.session,
+                    'python': sys.version, 'connects': self.stats['connects'],
+                })
+                self._read_loop(sock)
+            except Exception:
+                pass
+            finally:
+                self._sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+    def _read_loop(self, sock):
+        while not self._stopped:
+            header = self._recv_exact(sock, 4)
+            if header is None:
+                return
+            length = struct.unpack('>I', header)[0]
+            if length == 0 or length > _MAX_FRAME:
+                return
+            payload = self._recv_exact(sock, length)
+            if payload is None:
+                return
+            try:
+                message = json.loads(payload.decode('utf-8'))
+            except Exception:
+                return
+            self._on_message(message)
+
+    @staticmethod
+    def _recv_exact(sock, length):
+        chunks, received = [], 0
+        while received < length:
+            chunk = sock.recv(length - received)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            received += len(chunk)
+        return ''.join(chunks)
+
+    def _on_message(self, message):
+        request_id = message.get('id')
+        method = message.get('method')
+        params = message.get('params') or {}
+        if request_id is None or not method:
+            return  # 运行时不接收通知
+        self.stats['received'] += 1
+        if method == 'runtime.ping':
+            state = dict(self.state)
+            self._reply(request_id, result={'pong': True, 'stats': dict(self.stats), 'in_world': state['level_id'] is not None,
+                                            'level_id': state['level_id'], 'sampled_at': state['sampled_at'],
+                                            'server_queue': len(self._server_tasks),
+                                            'tick_source': self.tick_source, 'server_source': self.server_source})
+        elif method == 'py.exec':
+            side = params.get('side', 'client')
+            code = params.get('code')
+            if side not in ('client', 'server') or not isinstance(code, basestring):
+                self._reply(request_id, error=(-32602, 'py.exec requires side client|server and code', 'invalid_argument'))
+                return
+            with self._queue_lock:
+                self._client_tasks.append(_Task(request_id, side, code))  # 服务端任务也先在主线程 pump 中投递
+        else:
+            self._reply(request_id, error=(-32601, 'unknown method %s' % method, 'not_implemented'))
+
+    def _notify(self, method, params):
+        self._send({'jsonrpc': '2.0', 'method': method, 'params': params})
+
+    def _reply(self, request_id, result=None, error=None):
+        message = {'jsonrpc': '2.0', 'id': request_id}
+        if error is not None:
+            code, text, symbol = error
+            message['error'] = {'code': code, 'message': text, 'data': {'code': symbol}}
+        else:
+            message['result'] = result
+        self._send(message)
+
+    def _send(self, message):
+        sock = self._sock
+        if sock is None:
+            return False
+        try:
+            data = json.dumps(message, ensure_ascii=False)
+            if isinstance(data, _TEXT):
+                data = data.encode('utf-8')
+            with self._send_lock:
+                sock.sendall(struct.pack('>I', len(data)) + data)
+            return True
+        except Exception:
+            return False
+
+    # --- 游戏线程 -------------------------------------------------------------
+
+    def pump(self):
+        """由宿主在游戏的 Python 主线程上周期性调用。返回本次处理的任务数。"""
+        self.stats['pumps'] += 1
+        self.state = {'level_id': self._level_id(), 'sampled_at': time.time()}
+        if self.state['level_id'] is None:
+            self._fail_server_queue('world unloaded before the server task ran')
+        processed = 0
+        while processed < _MAX_TASKS_PER_PUMP:
+            with self._queue_lock:
+                if not self._client_tasks:
+                    break
+                task = self._client_tasks.popleft()
+            processed += 1
+            if task.side == 'client':
+                self._complete(task, _execute(task.code, self.namespaces['client'], 'client', task.request_id))
+            else:
+                self._dispatch_server(task)
+        return processed
+
+    def _complete(self, task, result):
+        result['queued_ms'] = int((time.time() - task.received_at) * 1000) - result['duration_ms']
+        self.stats['completed'] += 1
+        self._reply(task.request_id, result=result)
+
+    @staticmethod
+    def _level_id():
+        """只能在游戏主线程调用。clientlevel 是引擎模块，离线进世界流程已验证其可靠。"""
+        try:
+            level = __import__('clientlevel').get_level_id()
+            return level if level not in (None, -1, '-1', '') else None
+        except Exception:
+            return None
+
+    def _dispatch_server(self, task):
+        """在客户端 tick 中调用：把服务端任务交给服务端线程。"""
+        if self.state['level_id'] is None:
+            self._reply(task.request_id, error=(-32000, 'server side is not running (no world loaded)', 'game_world_not_ready'))
+            return
+        if self.server_source == 'event_bus':
+            with self._queue_lock:
+                self._server_tasks.append(task)
+            return
+        self._server_pending[task.request_id] = task
+        try:
+            import mod.client.extraClientApi as client_api
+            system = client_api.GetSystem('Minecraft', 'safaia')  # 每次重新获取：系统对象随世界重建
+            if system is None:
+                raise RuntimeError('safaia client system is not available')
+            system.RunInServer("__import__('_netherlink').RUNTIME._run_server_task(%r)" % (task.request_id,))
+        except Exception:
+            self._server_pending.pop(task.request_id, None)
+            self._reply(task.request_id, error=(-32000, 'cannot schedule on server: ' + traceback.format_exc(),
+                                                 'internal_error'))
+
+    def pump_server(self):
+        """由 OnScriptTickServer 在服务端线程调用。"""
+        self.stats['server_pumps'] += 1
+        for _ in range(_MAX_TASKS_PER_PUMP):
+            with self._queue_lock:
+                if not self._server_tasks:
+                    return
+                task = self._server_tasks.popleft()
+            self._complete(task, _execute(task.code, self.namespaces['server'], 'server', task.request_id))
+
+    def _fail_server_queue(self, reason):
+        with self._queue_lock:
+            dropped = list(self._server_tasks)
+            self._server_tasks.clear()
+        for task in dropped:
+            self._reply(task.request_id, error=(-32000, reason, 'game_world_not_ready'))
+
+    def register_ticks(self):
+        """安装时在客户端主线程调用一次。返回实际采用的调度来源。"""
+        try:
+            notify = __import__('notify')
+            notify.register_handle('on_tick_update', self._binder, self._binder.on_tick_update)
+            self.tick_source = 'notify'
+        except Exception:
+            self.tick_source = 'host'
+        try:
+            event_util = __import__('common.eventUtil', fromlist=['instance'])
+            event_util.instance.ListenForEngineServer('OnScriptTickServer', self._binder, self._binder.on_server_tick)
+            self.server_source = 'event_bus'
+        except Exception:
+            self.server_source = 'run_in_server'
+        return {'tick_source': self.tick_source, 'server_source': self.server_source}
+
+    def _run_server_task(self, request_id):
+        pending = self._server_pending.pop(request_id, None)
+        if pending is not None:
+            self._complete(pending, _execute(pending.code, self.namespaces['server'], 'server', request_id))
+
+
+# ---------------------------------------------------------------------------
+# 安装：同一进程只安装一次
+
+def _install(config):
+    existing = sys.modules.get('_netherlink')
+    if existing is not None and getattr(existing, 'RUNTIME', None) is not None:
+        return {'installed': False, 'reason': 'already installed', 'version': existing.VERSION}
+    module = types.ModuleType('_netherlink')
+    module.VERSION = VERSION
+    module.RUNTIME = Runtime(config)
+    module.pump = module.RUNTIME.pump
+    module.execute = _execute
+    sys.modules['_netherlink'] = module
+    sources = module.RUNTIME.register_ticks()
+    module.TICK_SOURCE = sources['tick_source']
+    result = {'installed': True, 'version': VERSION}
+    result.update(sources)
+    return result
+
+
+NL_INSTALL_RESULT = _install(NL_RUNTIME_CONFIG)

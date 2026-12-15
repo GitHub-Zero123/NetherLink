@@ -96,10 +96,15 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
             String worldId = getIntent().getStringExtra(GameContract.EXTRA_WORLD_ID);
             String worldName = getIntent().getStringExtra(GameContract.EXTRA_WORLD_NAME);
             launcher = OfflineLauncher.create(new File(runtimeLibDir, "libminecraftpe.so").getAbsolutePath(),
-                    getFilesDir(), new File(sessionDir),
+                    new File[]{getExternalFilesDir(null), getFilesDir()}, new File(sessionDir),
                     worldId != null ? worldId : GameContract.DEFAULT_WORLD_ID,
-                    worldName != null ? worldName : GameContract.DEFAULT_WORLD_NAME);
-            Bootstrap.record("offline_launcher_ready", Bootstrap.detail("data_root", getFilesDir().getAbsolutePath()));
+                    worldName != null ? worldName : GameContract.DEFAULT_WORLD_NAME,
+                    getIntent().getStringExtra(GameContract.EXTRA_DEBUG_SCRIPT),
+                    getIntent().getIntExtra(GameContract.EXTRA_RUNTIME_PORT, 0),
+                    getIntent().getStringExtra(GameContract.EXTRA_RUNTIME_TOKEN));
+            Bootstrap.record("offline_launcher_ready", Bootstrap.detail(
+                    "external_root", String.valueOf(getExternalFilesDir(null)), "internal_root", getFilesDir().getAbsolutePath(),
+                    "debug_script", String.valueOf(getIntent().getStringExtra(GameContract.EXTRA_DEBUG_SCRIPT))));
         } catch (Exception error) {
             Bootstrap.record("offline_launcher_failed", Bootstrap.error(error));
         }

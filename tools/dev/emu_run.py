@@ -47,9 +47,16 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--params", default=None)
-    parser.add_argument("--wait", type=int, default=45)
+    parser.add_argument("--wait", type=int, default=45, help="最长等待秒数（配合 --until 时为超时上限）")
+    parser.add_argument("--until", default=None,
+                        help="设备上的文件路径：其中出现 --until-text 时立即结束等待，不必等满 --wait")
+    parser.add_argument("--until-text", default='"event": "done"')
     parser.add_argument("--serial", default=None)
     parser.add_argument("--no-shot", action="store_true")
+    parser.add_argument("--runtime-port", type=int, default=0, help="游戏内运行时连接的本机端口")
+    parser.add_argument("--runtime-token", default=None)
+    parser.add_argument("--script", default=None,
+                        help="本地 Python 2 脚本：推送到设备，进世界后在游戏内 execfile，结果拉回运行目录")
     args = parser.parse_args()
 
     if args.build:
@@ -61,16 +68,42 @@ def main():
     out = os.path.join(ROOT, "local", "runs", stamp)
     os.makedirs(out, exist_ok=True)
 
+    device_script = None
+    if args.script:
+        device_dir = "/sdcard/Android/data/%s/files/debug" % PACKAGE
+        device_script = device_dir + "/" + os.path.basename(args.script)
+        adb(["shell", "mkdir", "-p", device_dir], args.serial)
+        adb(["shell", "rm", "-f", device_script + ".json"], args.serial, check=False)
+        adb(["push", args.script, device_script], args.serial)
+
+    # 每次从干净状态开始：结束上次留下的启动器与游戏进程，避免意图被投递给旧实例
+    adb(["shell", "am", "force-stop", PACKAGE], args.serial)
     adb(["logcat", "-c"], args.serial)
     start = ["shell", "am", "start", "-n", PACKAGE + "/.app.LauncherActivity",
              "-a", "dev.netherlink.debug.LAUNCH", "--ez", "confirm", "true"]
     if args.params:
         start += ["--es", "params", args.params]
+    if device_script:
+        start += ["--es", "script", device_script]
+    if args.runtime_port and args.runtime_token:
+        start += ["--ei", "runtime_port", str(args.runtime_port), "--es", "runtime_token", args.runtime_token]
     adb(start, args.serial)
 
-    time.sleep(args.wait)
+    deadline = time.time() + args.wait
+    while time.time() < deadline:
+        time.sleep(3)
+        if args.until:
+            check = subprocess.run([ADB] + (["-s", args.serial] if args.serial else []) +
+                                   ["shell", "grep", "-q", "-F", args.until_text, args.until], capture_output=True)
+            if check.returncode == 0:
+                print("until: matched after %ds" % int(args.wait - (deadline - time.time())))
+                break
 
     pid = adb(["shell", "pidof", PACKAGE + ":game"], args.serial, check=False).decode().strip()
+    if device_script:
+        result = adb(["shell", "cat", device_script + ".json"], args.serial, check=False)
+        with open(os.path.join(out, os.path.basename(args.script) + ".json"), "wb") as f:
+            f.write(result)
     logcat = adb(["logcat", "-d", "-v", "threadtime"], args.serial)
     with open(os.path.join(out, "logcat.txt"), "wb") as f:
         f.write(logcat)

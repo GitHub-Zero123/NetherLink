@@ -1,0 +1,6 @@
+send 22 print("NL_CLIENT_OK side=client")
+send 23 print("NL_SERVER_OK side=server")
+send 22 import mod.client.extraClientApi as c; print("NL_CLIENT_LEVEL %s" % c.GetLevelId())
+send 23 import mod.server.extraServerApi as s; print("NL_SERVER_LEVEL %s" % s.GetLevelId())
+send 22 raise ValueError("NL_EXPECTED_ERROR")
+quit
