@@ -1,4 +1,4 @@
-# NetherLink 设计方案（草案 v2）
+# NetherLink 设计方案（草案 v2.1）
 
 > 游戏在安卓手机上运行，PC 上的 AI Agent（Claude Code、Codex 等）通过 `nlk` 命令行驱动它：唤起游戏、同步 Mod、在客户端或服务端执行 Python、拉取日志、截图。
 > NetherLink 是**桥**，不是安卓上的工作台：源码、构建、日志归档和 AI 都在 PC 上。
@@ -10,7 +10,8 @@
 | v0 | 以 ADB 为主干（已放弃） |
 | v1 | 不使用 ADB；第一版只做局域网；远程中转只预留入口 |
 | v1.1 | 实测 PC 直连手机游戏不稳定、手机本机连接稳定 → 游戏协议全部在手机端终结 |
-| **v2** | **与 MCDK 解耦，是同级项目**；**以 CLI 为主力接口（`nlk.exe`），不以 MCP 为中心** |
+| v2 | 与 MCDK 解耦，是同级项目；以 CLI 为主力接口（`nlk.exe`），不以 MCP 为中心 |
+| **v2.1** | **调用短、关联长**：AI 每次调用都是短进程，PC 与手机的关联由 daemon 长期持有；**首次连接由 AI 发起，人只在手机上点一下**，之后每个会话零人工；CLI 约定对齐 MCDK（`wait`、日志游标、`call`） |
 
 ## 1. 定位
 
@@ -22,7 +23,7 @@
 
 - **mcpywrap-android**：自建宿主加载游戏原生库；会话状态以实际证据为准，不靠计时器；`request_id` 幂等，中断后不重放；`needs_user_action`；单独的 `:game` 进程；前台服务和厂商限制的处理经验；`host_debug` 的执行语义（表达式求值、`_result`、输出截断）。
 - **MCDevLink**（submodule）：Safaia 协议后端，只在手机端使用。
-- **MCDevTool**：只参考 CMake 组织方式和 C++20 代码风格。
+- **MCDevTool**：CMake 组织方式、C++20 代码风格，以及 MCDK CLI 面向 agent 的命令设计（`run --reuse`、`wait --after`、`logs --since/--wait-for`、`call --args`、用法错误时提示最接近的名字）。
 
 ## 2. 已定决策
 
@@ -30,7 +31,9 @@
 2. 不使用 ADB；第一版只做局域网。
 3. 远程中转（手机和 PC 不在同一网络）只预留框架和入口，不做实现。
 4. 游戏协议只在手机本机处理，跨设备链路上只传 NetherLink 自己的命令和事件。依据：实测 PC 直连手机游戏不稳定，手机本机连接稳定。
-5. **CLI 优先**：`nlk.exe` 是主力接口，按"给 AI agent 用的现代 CLI"来设计。MCP 不在第一版范围内（§4.7）。
+5. **CLI 优先**：`nlk.exe` 是主力接口，按"给 AI agent 用的现代 CLI"来设计。MCP 不在第一版范围内（§4.9）。
+6. **调用短，关联长**：AI 对 `nlk` 的每次调用都是有时限的短进程；PC 与手机的关联由 daemon 长期持有，手机主动拨入（§4.1、§4.7）。
+7. **人工只出现在一次性准备里**：首次连接由 AI 发起，人只在手机上点一下确认；之后每个会话都不需要人。需要人时一律返回退出码 10 和具体步骤（§6）。
 
 ## 3. 总体架构
 
@@ -39,18 +42,20 @@ PC（Windows / MSVC）
 ┌───────────────────────────────────────────────────────────────┐
 │ Claude Code / Codex / 终端 / CI 脚本                            │
 │     │ 普通进程调用：参数 + stdout JSON + 退出码                  │
-│ nlk.exe（每次调用都是短命进程）                                  │
+│ nlk.exe（每次调用都是有时限的短进程）                            │
 │     │ 命名管道 \\.\pipe\netherlink-<用户>（只允许当前用户访问）   │
-│ nlk daemon（常驻，按需自动拉起）                                  │
-│   ├─ 设备链路：配对、发现、重连、续接                             │
-│   ├─ 日志镜像：持续写入 <project>/.netherlink/sessions/<id>/      │
+│ nlk daemon（常驻，按需自动拉起；有配对设备时不退出）            │
+│   ├─ 配对窗口（桌面弹窗：确认码、二维码）                         │
+│   ├─ 设备链路（长连接）：发现、重连、续接                         │
+│   ├─ 设备状态机（由手机推送的事件维护）、日志镜像                 │
 │   ├─ SyncEngine、截图落盘、操作表（request_id → 结果）           │
 │   └─ Link: Mux ◄ Secure(Noise) ◄ Transport                     │
 └──────────────────────────┬────────────────────────────────────┘
                            │ 局域网 TCP（v1），设备主动拨号；未来可换中转
 ┌──────────────────────────▼────────────────────────────────────┐
 │ Android：NetherLink App                                         │
-│  :agent  前台服务  libnetherlink_agent.so（C++20）               │
+│  :agent  前台服务（开机自启）libnetherlink_agent.so（C++20）     │
+│    ├─ 就绪条件上报（§7）                                         │
 │    ├─ Link（与 PC 同一份代码）                                   │
 │    ├─ GameBridge：MCDevLink Safaia ＋ 执行通道（§8），只在本机    │
 │    ├─ 日志环形缓冲（带序号，供断线续传）                          │
@@ -59,91 +64,138 @@ PC（Windows / MSVC）
 └───────────────────────────────────────────────────────────────┘
 ```
 
-**为什么要有常驻 daemon**：CLI 每次调用都是一个新进程，但设备链路、日志镜像、断线续接需要一直在线。做法和 `adb server`、`docker` 一样：`nlk` 发现 daemon 不在时自动在后台拉起，然后把命令交给 daemon 执行。用户和 agent 都不需要手动管理它。
+**为什么要有常驻 daemon：调用短，关联长。** AI 对 `nlk` 的每次调用都是一个有时限的短进程，但 PC 与手机的关联必须一直在线：手机要能随时拨入，游戏状态和日志要持续推送和记录，断线要能续接。做法和 `adb server`、`docker` 一样：`nlk` 发现 daemon 不在时自动在后台拉起，然后把命令交给 daemon 执行。用户和 agent 都不需要手动管理它。详见 §4.7。
 
 ## 4. CLI 设计（主力接口）
 
-### 4.1 面向 agent 的约定
+### 4.1 原则：调用短，关联长
+
+- **AI 的每次调用都是短的**：`nlk` 是一次性进程，阻塞有上限，输出一个 JSON 就退出。agent 的 shell 工具本来就是这么用命令的。
+- **PC 和手机的关联是长的**：由 daemon 持有，一直在线（§4.7）。手机侧的事件（游戏阶段、日志）持续推到 daemon，`nlk` 读的是 daemon 已经知道的状态。
+- **目标体感对齐 MCDK**：MCDK 由 AI 自己拉起游戏进程，进程天然在 AI 手里。这里用长连接代替"进程在手里"：只要关联在线，`nlk launch` 对 AI 来说就等同于 `mcdk run`，之后的 `exec`、`logs`、`reload` 都不需要人。
+- **人工只出现在一次性准备里**（§6.1）。首次连接也由 AI 发起，人只在手机上点一下（§6.2）。会话中遇到只有人能解决的情况，一律返回退出码 10 和具体步骤，不会静默卡住。
+
+### 4.2 面向 agent 的约定
 
 | 约定 | 内容 |
 | --- | --- |
-| 输出 | `--json`（或环境变量 `NLK_JSON=1`）时，stdout **只输出一个 JSON 对象**；流式命令输出 NDJSON（每行一条）。给人看的提示一律写到 stderr，两者不混用 |
-| 大数据 | 截图、完整日志、同步报告写成文件，JSON 里只返回路径。agent 用自己的文件工具去读 |
-| 退出码 | 固定含义（§4.4），agent 可以只看退出码做分支判断 |
-| 非交互 | 不弹出任何提示，不读取 stdin（除非显式传 `-`）。所有等待都带 `--timeout` |
-| 幂等 | 有副作用的命令可以传 `--request-id`；用同一个 ID 重试时返回原结果，不会重复执行 |
-| 等待 | `--wait <条件>` 把"做完并等到某个状态"合成一条命令，agent 不需要自己写轮询 |
-| 自描述 | `nlk guide` 输出给 agent 看的使用说明；`nlk schema --json` 输出命令、参数和输出结构的机器可读描述 |
+| 输出 | stdout **只输出一个 JSON 对象**。stdout 不是终端时（agent 的 shell 都是这样）自动使用 JSON；在终端里显示给人看的格式，`--json` 强制 JSON。给人看的提示一律写到 stderr。不提供流式输出 |
+| 时限 | 每个命令都阻塞到完成或超时，所有等待都可以用 `--timeout` 调整。**默认超时不超过 90 秒**（Claude Code 的 Bash 默认 120 秒超时）。等待类命令超时不代表操作失败：返回当前状态和接着等的命令（`error.then`） |
+| 等待 | `nlk wait` 和各命令的 `--wait` 由 daemon 收到的事件驱动，不轮询。`world_epoch` 每进入一次世界加一，`--after <epoch>` 用来确认重载后已重新进入 |
+| 幂等 | 有副作用的命令可以传 `--request-id`。agent 的工具超时可能先杀掉 `nlk`，但 daemon 会把请求做完并记入操作表；用同一个 ID 重试时返回原结果，不会重复执行 |
+| 日志 | 按序号游标增量读取：`--since N`，结果给出下一次用的 `next`。`--wait-for <正则>` 在时限内等到匹配就返回，可以直接当测试断言；不给 `--since` 时只看命令开始之后的行 |
+| 通用调用 | `nlk call <方法>` 直接调用 agent 的 RPC 方法。帮助和参数校验由 agent 公布的方法定义生成；方法名或参数名写错时，在发出之前就报用法错误，并给出最接近的名字 |
+| 代码输入 | `exec` 首推 `-f <文件>`，避免在 PowerShell 里转义 Python；其次是 `-`（读 stdin）；`-c` 只用于单行 |
+| 大数据 | 截图、完整日志、同步报告、`call --output` 写成文件，JSON 里只给路径。agent 用自己的文件工具去读 |
+| 用户介入 | 退出码 10，`error.user_steps` 列出人要做的每一步，`error.then` 给出人做完后继续的命令。agent 把步骤转告用户，然后执行 `then`，不自行重试 |
+| 退出码 | 固定含义（§4.6），agent 可以只看退出码做分支判断 |
+| 非交互 | 不弹出任何提示，不读取 stdin（除非显式传 `-`） |
+| 自描述 | `nlk guide` 输出给 agent 看的使用说明；`nlk schema` 输出命令、参数和输出结构的机器可读描述 |
 | 上下文 | 像 git 一样，从当前目录向上查找 `.netherlink/` 确定项目；设备用 `-d <名称或ID>` 选择，只有一台在线时可以省略 |
 
-### 4.2 命令
+### 4.3 命令
 
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `nlk pair` | 输出配对 URI 和终端二维码，等待手机完成配对 | `--name`、`--timeout` |
-| `nlk devices` | 已配对设备及在线状态、链路质量 | |
-| `nlk doctor` | 检查防火墙、网络、App 版本、dev 库、后台启动条件等 | `-d` |
-| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--fresh`、`--wait process\|world\|none`、`--timeout` |
+| `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--name`、`--qr <png>`（备用路径） |
+| `nlk devices` | 已配对设备、在线状态、链路质量、就绪条件 | `remove <设备>` |
+| `nlk doctor` | 逐项检查就绪条件（§7），一次性报出所有缺项和对应的 `user_steps` | `-d` |
+| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--fresh`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90） |
+| `nlk wait` | 等到某个状态：`device`（有设备在线）、`process`、`world`、`exited` | `--after <epoch>`、`--timeout` |
+| `nlk status` | 设备、链路、游戏阶段、`world_epoch`、时间线、就绪条件。只读 daemon 的状态，不往手机发请求 | |
 | `nlk stop` | 保存退出 | `--no-save`、`--timeout` |
-| `nlk status` | 当前会话的时间线证据 | |
-| `nlk sync [dir]` | 增量同步 Mod，自动判断重载方式 | `--reload auto\|none\|python\|addons`、`--dry-run` |
-| `nlk exec` | 在客户端或服务端执行 Python | `--side client\|server`、`-c <代码>` / `-f <文件>` / `-`、`--timeout` |
-| `nlk reload` | 重载 | `python\|addons\|world` |
-| `nlk logs` | 查询或跟随日志；**可以在匹配到指定内容时直接返回，作为测试断言** | `--source game\|engine\|all`、`--grep`、`--since`、`--tail`、`--follow`、`--until <正则>`、`--timeout` |
+| `nlk exec` | 在客户端或服务端执行 Python，结果分开给出 `value`、`stdout`、`exception` | `--side client\|server`、`-f <文件>` / `-` / `-c <代码>`、`--timeout` |
+| `nlk call <方法>` | 通用入口，直接调用 agent 的 RPC 方法 | `--args <JSON>`、`--args-file`、`--output`、`--timeout` |
+| `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--source game\|engine\|all`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout` |
 | `nlk shot` | 截图并保存到文件 | `-o`、`--scale`、`--format png\|jpg` |
+| `nlk reload` | 重载；`world` 返回新的 `world_epoch` | `python\|addons\|world` |
+| `nlk sync [dir]` | 增量同步 Mod，自动判断重载方式 | `--reload auto\|none\|python\|addons`、`--dry-run` |
 | `nlk test` | 运行约定格式的测试入口并汇总结果（M3） | `--repeat`、`--until` |
 | `nlk daemon` | `start\|stop\|status`，一般不需要手动调用 | |
-| `nlk guide` / `nlk schema` | 自描述 | `--json` |
+| `nlk guide` / `schema` / `help` / `version` | 自描述 | |
 
-典型的 agent 工作流：
+### 4.4 典型流程
 
 ```powershell
-nlk sync .\mods\MyMod --json
-nlk exec --side server -f tests\spawn_case.py --json
-nlk logs --grep "[NL_TEST]" --until "\"case\":\"spawn\"" --timeout 30 --json
-nlk shot -o .netherlink\tmp\after.png --scale 0.5 --json
+nlk launch --reuse                       # 已配对时直接启动；未配对时退出码 10，按 user_steps 请用户点一下
+nlk logs --limit 1                       # 记下游标 next=N
+nlk sync .\mods\MyMod
+nlk exec --side server -f tests\spawn_case.py
+nlk logs --since N --wait-for "\[NL_TEST\] (PASS|FAIL)" --timeout 30
+nlk reload world                         # 返回 world_epoch，例如 3
+nlk wait world --after 3
+nlk shot -o .netherlink\tmp\after.png --scale 0.5
 ```
 
-### 4.3 JSON 输出格式
+与 MCDK 的对应关系：
+
+| MCDK | nlk | 差别 |
+| --- | --- | --- |
+| `run --detach --reuse` | `launch --reuse` | 不需要 `--detach`：游戏本来就在手机上，`nlk` 等到目标状态或超时即返回 |
+| `wait --state ready --after N` | `wait world --after <epoch>` | 由事件驱动 |
+| `logs --since N --wait-for RE` | 相同 | 日志由 daemon 持续镜像，读的是本地数据 |
+| `call <工具> --args` | `call <方法> --args` | 方法定义由手机上的 agent 公布 |
+| `ps` | `status` / `devices` | 多一层设备 |
+| `stop` | `stop` | |
+
+### 4.5 JSON 输出格式
 
 ```json
-{"ok": true, "data": {"...": "..."}, "session": "s-20261216-01", "device": "pixel-lab", "elapsed_ms": 412}
+{"ok": true, "command": "exec", "data": {"...": "..."}, "device": "a1b2c3", "session": "s-20261216-01", "elapsed_ms": 412}
 ```
 
 ```json
-{"ok": false,
- "error": {"code": "game_not_running", "message": "No active game session on pixel-lab",
-           "hint": "Run `nlk launch` first", "retryable": false, "needs_user_action": false}}
+{"ok": false, "command": "launch",
+ "error": {"code": "needs_user_action", "message": "No paired phone",
+           "user_steps": ["在手机上打开 NetherLink", "在“可连接的电脑”中点 DESKTOP-01（确认码 4821）"],
+           "then": "nlk wait device --timeout 120",
+           "retryable": false, "needs_user_action": true},
+ "elapsed_ms": 35}
 ```
 
-`nlk exec` 要把**基础设施失败**和**用户代码抛出异常**分开：链路断开、游戏没运行属于前者；代码抛出异常时外层仍是 `ok:true`，结果在 `data.result.error` 中，同时附带 traceback，退出码为 6。
+```json
+{"ok": false, "command": "launch",
+ "data": {"state": "loading_world", "world_epoch": 2},
+ "error": {"code": "timeout", "message": "The world is still loading", "then": "nlk wait world --after 2", "retryable": true},
+ "elapsed_ms": 90012}
+```
 
-### 4.4 退出码
+`nlk exec` 要把**基础设施失败**和**用户代码抛出异常**分开：链路断开、游戏没运行属于前者；代码抛出异常时外层仍是 `ok:true`，结果在 `data.exception` 中（附带 traceback），退出码为 6。
+
+### 4.6 退出码
 
 | 码 | 含义 |
 | --- | --- |
 | 0 | 成功 |
 | 1 | 其他错误 |
-| 2 | 用法错误 |
+| 2 | 用法错误（命令、参数、方法名或方法参数写错） |
 | 3 | 设备不在线或链路不可用 |
 | 4 | 游戏未运行或状态不满足 |
-| 5 | 超时（包括 `--until` 没有等到匹配） |
+| 5 | 超时（包括 `--wait-for` 没有等到匹配）；`error.then` 给出接着等的命令 |
 | 6 | 执行的 Python 抛出异常 |
-| 10 | 需要用户介入（锁屏、后台启动受限、需要配对等），agent 应停止重试 |
+| 10 | 需要用户介入（未配对、手机端未运行、就绪条件缺失等），按 `user_steps` 转告用户后执行 `then`，不要自行重试 |
 
-### 4.5 daemon
+### 4.7 daemon：长连接在 PC 侧的持有者
 
-- 命名管道设置 ACL，只允许当前用户访问；协议与设备链路的 control 层相同（`u32 BE 长度 + JSON-RPC 2.0`）。
-- CLI 与 daemon 的版本不一致时，daemon 自动退出并由新版本重新拉起。
-- 没有设备在线、也没有 CLI 调用超过 30 分钟后，daemon 自行退出。
-- 支持多个 agent 并发调用：同一设备的会话类操作（launch/stop/sync）串行执行，`exec`、`logs`、`shot` 可以并发。
+- **持有**：
+  - `DeviceHub`（设备拨入的长连接）；
+  - 每台设备的状态机：在线情况、游戏阶段、`world_epoch`、就绪条件。由手机推送的事件维护，所以 `status` 和 `wait` 不需要往手机跑来回；
+  - 日志镜像：持续写入 `%LOCALAPPDATA%\NetherLink\devices\<设备ID>\sessions\<会话ID>\`，没有 `nlk` 在运行时也照常记录；
+  - 操作表（`request_id` → 结果）；
+  - 配对窗口与信标（§6）。
+- **生命周期**：
+  - `nlk` 发现 daemon 不在时自动在后台拉起；CLI 与 daemon 版本不一致时，旧 daemon 退出，由新版本重新拉起。
+  - **有已配对设备时不因空闲退出**，长连接一直在线；没有已配对设备、且 30 分钟没有调用时才退出。`nlk daemon stop` 显式结束。
+  - daemon 被重新拉起后，需要设备的命令最多等 15 秒让设备重新拨入（手机端重连退避上限为 10 秒），超时返回退出码 3。
+- **与 `nlk` 之间**：命名管道 `\\.\pipe\netherlink-<用户>`，ACL 只允许当前用户访问；协议与设备链路的 control 层相同（`u32 BE 长度 + JSON-RPC 2.0`）。每次 `nlk` 调用一个短连接，一问一答。
+- **并发**：支持多个 agent 同时调用。同一设备的会话类操作（`launch`、`stop`、`sync`、`reload`）串行执行，`exec`、`call`、`logs`、`shot` 可以并发。
 - daemon 的启动、退出和错误写入 `%LOCALAPPDATA%\NetherLink\daemon.log`，`nlk doctor` 会读取它。
 
-### 4.6 给 agent 的说明
+### 4.8 给 agent 的说明
 
-仓库提供 `docs/agents.md`，`nlk guide` 输出相同内容。可以直接放进项目的 `CLAUDE.md` / `AGENTS.md`，也可以做成 skill。内容只讲工作流和约定（§4.1），不重复命令参数，参数以 `nlk schema` 为准。
+仓库提供 `docs/agents.md`，`nlk guide` 输出相同内容。可以直接放进项目的 `CLAUDE.md` / `AGENTS.md`，也可以做成 skill。内容只讲工作流和约定（§4.2），不重复命令参数，参数以 `nlk schema` 为准。
 
-### 4.7 关于 MCP
+### 4.9 关于 MCP
 
 第一版不做。CLI 已经覆盖全部能力，而且 agent 可以直接组合命令、用文件工具读结果、在 shell 里写循环。如果以后确实需要 MCP，就写一个很薄的适配层，把 `nlk schema` 里的命令一对一映射成 tool，不在 MCP 里实现任何逻辑。
 
@@ -196,7 +248,7 @@ public:
     virtual ~ITransport() = default;
     virtual bool accepts(const Endpoint&) const = 0;
     virtual void asyncDial(const Endpoint&, DialHandler) = 0;     // 设备侧；中转模式下 PC 也走这里
-    virtual void asyncListen(const Endpoint&, AcceptHandler) = 0; // PC 局域网侧
+    virtual Result<Endpoint> listen(const Endpoint&, StreamHandler) = 0; // PC 局域网侧，返回实际端点
 };
 
 // 按 URI scheme 注册；未注册的 scheme 返回 transport_not_available，不会悄悄改用其他方式
@@ -205,29 +257,71 @@ class TransportRegistry;
 }
 ```
 
-## 6. 配对、发现与多网卡
+## 6. 首次连接、配对与发现
 
-- PC 和设备各自生成长期 X25519 密钥对。PC 私钥用 DPAPI 保护；设备私钥用 Android Keystore 包装后存在私有存储中。
-- `nlk pair` 输出配对 URI 和二维码：
+MCDK 由 AI 自己拉起游戏进程，没有"连接"这一步；安卓上第一次建立信任必须有人参与。设计目标是**人工只发生一次、只在手机上点一下，并且由 AI 发起**，之后每个会话都不需要人。
 
-  ```text
-  netherlink://pair?v=1&pk=<PC公钥b32>&ep=nl+tcp://192.168.1.10:47100&ot=<一次性令牌>
-  ```
+### 6.1 人工动作只放在一次性准备里
 
-  `ep` 可以出现多次，**未来的中转地址也写在这里**。App 扫码或粘贴后完成 Noise XX 握手并出示令牌，双方固定对方公钥，之后自动重连。
-- **信标逐网卡发送**：Windows 上发往 `255.255.255.255` 的广播通常只从一张网卡出去，因此 daemon 枚举每张活动网卡，分别向各自子网的定向广播地址发送信标 `{pc_id, port, addr}`。设备只理会已配对 PC 的信标；收不到信标时（例如 AP 隔离）按记录的 `ep` 直连。
+| 档 | 频率 | 内容 |
+| --- | --- | --- |
+| 一次性 | 每台手机、每台电脑各一次 | 安装 NetherLink App 并打开；确认 dev 版（§7）；配对：在手机上点一下（§6.2）；授予"显示在其他应用上层"（后台启动游戏）；加入自启动白名单和电池优化豁免；PC 首次监听时允许 Windows 防火墙（专用网络） |
+| 环境 | 测试机摆好后通常不再变 | 插电；开发者选项中打开"充电时保持唤醒"；测试机不设锁屏；与 PC 在同一个局域网 |
+| 每次会话 | **0** | 手机重启后由开机广播自动启动 agent 并重连；PC 重启后由 `nlk` 自动拉起 daemon；游戏的启动、重启、退出全部由 AI 完成 |
+
+手机首次打开 App 时用一个向导把"一次性"的几项一次走完：确认 dev 版、配对、权限，以及厂商的自启动和电池设置（能跳转就直接跳到对应的设置页）。缺项不会阻塞配对，之后由 `nlk doctor` 和就绪条件（§7）继续报告。
+
+### 6.2 首次连接由 AI 发起
+
+```text
+AI   nlk launch（或 nlk pair）
+     → 没有已配对设备：自动拉起 daemon，打开配对窗口（5 分钟），
+       在每张网卡上广播配对信标，PC 桌面弹出配对窗口；
+       nlk 立即返回退出码 10：
+       user_steps = ["在手机上打开 NetherLink",
+                     "在“可连接的电脑”中点 DESKTOP-01（确认码 4821，与电脑上弹出的窗口一致）"]
+       then       = "nlk wait device --timeout 120"
+AI → 人  转述两步
+人   打开 App，点确认码一致的那台电脑
+     → 手机拨号，Noise XX 握手，双方固定对方公钥，配对窗口关闭
+AI   nlk wait device → 返回已配对设备的名称和型号
+AI   nlk launch      → 之后与 MCDK 的体感一致
+```
+
+- **配对信标**：`{pc_id, pc_name, pc_pk, port, addrs, nonce}`，配对窗口内每秒发送一次。确认码由 `pc_pk` 和 `nonce` 派生（4 位），手机在 PC 名称旁显示同一个码。人点的是确认码一致的那一项，所以局域网里伪造的 PC 会被认出来；随后的 Noise XX 握手验证 PC 确实持有 `pc_pk` 对应的私钥，冒名者无法完成握手。
+- **手机端**：配对页在前台时持有 `MulticastLock` 接收广播；点击后向信标中的地址并发拨号（§6.3）。
+- **PC 端的防护**：一个配对窗口只接受一台设备，配对完成后立即关闭；`nlk wait device` 返回设备名称和型号，由 AI 转告用户；配错了可以用 `nlk devices remove` 撤销。剩余风险是同一局域网里有人恰好在这几分钟内抢先配对，在开发工具的使用场景下可以接受，并在文档中写明。
+- **备用路径：扫码**（手机收不到广播时使用，例如 AP 隔离或路由器过滤广播）：
+  - 配对 URI：`netherlink://pair?v=1&pk=<PC公钥b32>&ep=nl+tcp://192.168.1.10:47100&ot=<一次性令牌>`。`ep` 可以出现多次，**未来的中转地址也写在这里**。手机连上后先完成 Noise XX，再出示 `ot`。因为令牌只出现在二维码里，这条路径连"抢先配对"也能防住。
+  - **二维码怎么展示给人**：`nlk` 的输出只给 AI 看，所以由 daemon 在 PC 桌面上弹出**配对窗口**。daemon 是 `nlk` 从用户的桌面会话拉起的，可以直接创建窗口。
+    - 实现：Win32 + GDI 画一个置顶的小窗口，不引入 UI 框架；二维码编码用单文件库（nayuki qrcodegen，MIT）。
+    - 内容：电脑名、确认码、二维码、剩余时间、取消按钮。
+    - 配对成功、超时或取消时自动关闭。
+    - 主路径也会弹出这个窗口：人在电脑屏幕上就能看到确认码，不依赖 AI 转述。
+  - 没有可用桌面时（SSH、CI、服务会话），不弹窗，改为写出 PNG；`user_steps` 中给出 PNG 路径和配对 URI。`nlk pair --qr <png>` 可以显式指定输出位置。
+  - **手机怎么扫**：
+    - App 注册 `netherlink://pair` 深链接，系统相机或任何扫码工具扫到后都能直接打开 App；
+    - App 内也提供"扫码"按钮，用 zxing-core 加 Camera2 实现，点击时才申请相机权限，不引入 AndroidX；
+    - 两者都不方便时，可以手动输入窗口中显示的地址和短令牌。
+- **开发期**：模拟器和开发机仍可用 adb 向 `AgentService` 发 `CONNECT_PC{endpoint, token}`（第 2 步的过渡令牌握手），只用于开发 NetherLink 本身，不是产品路径。
+
+### 6.3 发现、重连与多网卡
+
+- **密钥**：PC 和设备各自生成长期 X25519 密钥对。PC 私钥用 DPAPI 保护；设备私钥用 Android Keystore 包装后存在私有存储中。配对记录在 PC 侧按用户保存（`%LOCALAPPDATA%\NetherLink\`，同一台手机可以服务多个项目），在手机侧保存在 App 私有目录。
+- **信标逐网卡发送**：Windows 上发往 `255.255.255.255` 的广播通常只从一张网卡出去，因此 daemon 枚举每张活动网卡，分别向各自子网的定向广播地址发送信标 `{pc_id, port, addrs}`。设备只理会已配对 PC 的信标；收不到信标时（例如 AP 隔离），按记录的端点直连。
 - **候选地址并发拨号**：设备对所有候选地址同时发起连接，以最先完成 Noise 握手的为准，其余立即关闭。不靠猜测哪张网卡是"正确的"。
 - **身份与地址解耦**：认证只看公钥，不看 IP。地址变化后重连属于正常续接，不需要重新配对。
+- **重连**：设备断线后按指数退避重连，上限 10 秒，保证 daemon 重新拉起后很快恢复关联（§4.7）。
 - **设备固定走 Wi‑Fi**：用 `Network.bindSocket` 绑定到 Wi‑Fi 网络，避免系统在 Wi‑Fi 质量差时切到蜂窝网络。有活动会话时持有 `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)`。
-- Windows 防火墙需要放行 daemon 在专用网络上的监听，由 `nlk doctor` 检查并提示。
+- **Windows 防火墙**：daemon 第一次监听时，Windows 会弹出放行提示，这是 PC 侧唯一的一次人工动作（§6.1）。`nlk doctor` 检查规则是否存在，缺失时在 `user_steps` 里给出操作步骤。
 
 ## 7. 设备端：NetherLink App
 
 | 进程 | 职责 | 语言 |
 | --- | --- | --- |
-| `:agent` | 前台服务；链路；GameBridge；文件仓库；本进程 logcat；`ApplicationExitInfo` | Kotlin 外壳 + `libnetherlink_agent.so`（C++20，大部分逻辑在这里） |
+| `:agent` | 前台服务（开机自启）；链路；GameBridge；文件仓库；本进程 logcat；`ApplicationExitInfo`；就绪条件上报 | Java 外壳 + `libnetherlink_agent.so`（C++20，大部分逻辑在这里） |
 | `:game` | 读取启动配置 → `Os.setenv(NL_*)` → 加载 dev libmc.so；PixelCopy；退出证据 | Java（参考 mcpywrap 的 game-host，不做 Python 注入） |
-| 主界面 | 配对、待命页、权限检查 | Kotlin，几个页面即可 |
+| 主界面 | 首次向导（确认 dev 版、配对、权限）、可连接的电脑列表、扫码、待命页、就绪条件 | Java，几个页面即可 |
 
 `:game` 崩溃不会影响 `:agent`，agent 能把崩溃证据报回 PC。
 
@@ -265,12 +359,25 @@ class TransportRegistry;
 
 dev 版更新后路径会变，所以每次启动都重新解析，不缓存绝对路径。不复制 2 GiB 资源，也不需要存储权限。
 
-**后台启动**（没有 ADB 后最主要的难点）：Android 10+ 禁止 App 从后台启动界面。
+### 就绪条件：保证 AI 随时能拉起游戏
 
-1. **待命模式（默认）**：待命页保持前台常亮，此时启动 `:game` 属于前台启动；游戏退出后回到待命页。
-2. 如果用户授予了 `SYSTEM_ALERT_WINDOW`，在后台也可以启动。`doctor` 同时检查小米 AppOp 10021 这类厂商限制。
-3. 两者都不满足时返回退出码 10（需要用户介入），agent 停止重试。
-4. 游戏 Activity 设置 `setShowWhenLocked` 和 `setTurnScreenOn`，agent 持有唤醒锁，锁屏时也能显示游戏（需要实测各厂商）。
+没有 ADB 之后，最主要的难点是：Android 10+ 禁止 App 从后台启动界面；厂商系统还会清理后台、限制自启动。下面这些条件全部满足时，AI 才能像在 MCDK 里一样随时启动游戏。
+
+agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再推送。`nlk status`、`nlk devices` 和 `nlk doctor` 都会显示这些状态。`nlk launch` 会先检查，缺项时返回退出码 10，`user_steps` 中只列出缺少的那几项。
+
+| 条件 | 为什么需要 | 怎么判断 | 缺少时请用户做什么 |
+| --- | --- | --- | --- |
+| agent 在运行 | 长连接的手机端 | 设备是否在线（daemon 直接知道） | 打开 NetherLink |
+| 开机自启 | 手机重启后自动恢复关联 | `BOOT_COMPLETED` 接收器是否触发过；厂商的自启动开关大多无法检测，标为 `unknown` | 在系统设置中允许 NetherLink 自启动 |
+| 电池优化豁免 | 防止后台被杀、网络被限制 | `PowerManager.isIgnoringBatteryOptimizations` | 在设置中把 NetherLink 设为"不优化"（App 内直接跳转） |
+| 后台启动游戏 | AI 随时拉起游戏 | `Settings.canDrawOverlays`，或待命页正在前台；同时检查小米 AppOp 10021 这类厂商限制 | 授予"显示在其他应用上层" |
+| 屏幕可用 | 游戏只在可见时渲染和 tick | `PowerManager.isInteractive`、`KeyguardManager.isKeyguardLocked` | 解锁手机；建议关闭锁屏，并打开"充电时保持唤醒" |
+| dev 版已确认 | 版本固定（见上文"加载方式"第 3 条） | 确认记录与当前版本、签名一致 | 在 App 中确认 dev 版 |
+
+补充：
+
+1. **待命页**：没有悬浮窗权限时，待命页保持前台并常亮，此时启动 `:game` 属于前台启动；游戏退出后回到待命页。授予权限后不依赖待命页。
+2. **锁屏**：游戏 Activity 设置 `setShowWhenLocked` 和 `setTurnScreenOn`，agent 持有唤醒锁。锁屏时能否正常显示需要逐个厂商实测（§12 第 4 项），所以推荐的环境仍然是不设锁屏。
 
 ## 8. GameBridge：在手机端终结游戏协议
 
@@ -344,6 +451,8 @@ PC 是唯一的数据源，设备上的内容可以随时丢弃并重建。
 6. **Safaia 在 dev 版除日志（协议 4）外是否有执行或重载类消息**（用 MCDevLink 的 `setFrameHandler` 抓包），决定 §8 执行通道选 A 还是 B。
 7. （限时排查，不阻塞）PC 直连手机不稳定的原因，见 §12.1。
 8. **原地加载已安装的 dev 版**（§7）：`createPackageContext` 加 `CONTEXT_INCLUDE_CODE` 能否拿到可用的 ClassLoader 和资源；从另一个包的 `nativeLibraryDir` 用 `System.load` 加载 `libminecraftpe.so` 是否被 linker namespace 拦截。两者都不行的话，退回"首次运行时提取到私有目录"。
+9. **零人工的前提**（§6.1、§7 就绪条件），逐个厂商实测：开机广播能否拉起 agent 前台服务；授予悬浮窗权限后，能否从后台启动 `:game`；电池优化豁免后，前台服务和长连接能否保持数小时不断。
+10. **配对信标能否到达手机**：常见路由器和手机热点下，App 在前台持有 `MulticastLock` 时能否收到 PC 的定向广播；收不到时，扫码等备用路径（§6.2）能否完成配对。
 
 结果记录到 `docs/spike-results.md`。
 
@@ -401,9 +510,9 @@ NetherLink/
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
 | **M0 Spike** | §12 的验证项、CMake 骨架、最小 `:game` 宿主 | 确定进世界方案、后台启动方案、执行通道 A/B |
-| **M1 链路与 CLI 骨架** | `nl_link`、配对与发现、agent 前台服务、daemon 自动拉起、`nlk pair / devices / doctor`、JSON 与退出码约定；§11 的预留点一次落地 | PC 和手机自动重连；断开 Wi‑Fi 后能续接 |
-| **M2 调试闭环** | `launch / stop / status / exec / logs / shot`、GameBridge、日志续传与落盘 | 双端执行代码拿到结构化结果；拔掉 PC 网线 30 秒再接回，游戏会话不断、日志不丢 |
-| **M3 同步与测试** | `sync`、重载分类、`logs --until`、`nlk test`、`docs/agents.md` | Claude Code 或 Codex 只靠 `nlk` 完成"改代码 → 同步 → 热更 → 测试 → 读日志 → 截图" |
+| **M1 关联与 CLI 骨架** | 分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机首次向导与开机自启；④ `nlk` 命令接入：`launch / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
+| **M2 调试闭环** | `logs`（游标、`--wait-for`）、`shot`、`stop`、`reload` 与 `world_epoch`、GameBridge 日志、日志续传与落盘 | 双端执行代码拿到结构化结果；拔掉 PC 网线 30 秒再接回，游戏会话不断、日志不丢 |
+| **M3 同步与测试** | `sync`、重载分类、`nlk test`、`docs/agents.md` | Claude Code 或 Codex 只靠 `nlk` 完成"改代码 → 同步 → 热更 → 测试 → 读日志 → 截图"，过程中不需要人碰手机 |
 | **未来** | RelayTransport、nl-relayd、Linux 版 nlk；需要时再加 MCP 薄适配 | — |
 
 ## 15. 明确不做
@@ -412,5 +521,6 @@ NetherLink/
 - 依赖或修改 MCDK；
 - 让任何游戏协议跨设备传输（包括直连和字节隧道）；
 - 手机在局域网上开放未加密或未认证的端口；
+- 要求人在每次会话中操作手机或电脑：人工只出现在一次性准备里（§6.1）；
 - 第一版的远程中转实现和 MCP；
 - 以模拟玩家点击作为主要测试手段。
