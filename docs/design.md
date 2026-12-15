@@ -158,6 +158,16 @@ L1 传输      ITransport：TcpTransport（v1） │ RelayTransport（预留，�
 
 - L3 帧格式：`[u32 len][u8 type][u32 channel][payload]`，type 为 `OPEN / DATA / WINDOW / CLOSE / PING`；每个通道默认 256 KiB 信用窗口，大文件同步不会阻塞执行和日志。
 - 链路心跳间隔 5 秒，15 秒无响应才判定断开（容忍 Wi‑Fi 省电造成的延迟尖峰）。断开后指数退避重连，并按会话 ID 续接。
+- **握手**：设备拨入后，第一条消息是设备发出的请求 `link.hello{protocol, token, device{id,name}, agent_version}`，PC 回复 `{protocol, pc{id,name}}`。令牌不符时返回 `device_not_paired`，设备停止重试；协议版本不符时返回 `protocol_error`。Noise 落地后，握手改在加密会话内进行，消息格式不变。
+- **已实现（M1 第 2 步，见 spike-results #11）**：
+  - L1 TCP、L3 mux（目前只开放 control 通道）、L4 对称 JSON-RPC（`RpcPeer`）、握手；
+  - 设备侧 `PcLink`（指数退避重连）；
+  - PC 侧 `DeviceHub`（按设备 ID 登记，同一 ID 的新连接替换旧连接）。
+  - 尚未实现：L2 Noise 与配对，这一步先用过渡令牌；信用窗口与 logs/bulk 通道随 M2 的对应服务加入；按会话 ID 续接。
+- agent 提供的 control 方法：
+  - `agent.status`；
+  - `game.exec{side, code, timeout_ms}`：原样返回运行时 `py.exec` 的结果，Python 异常放在 `result.exception` 中，不作为 RPC 错误；
+  - `game.ping`。
 
 ```cpp
 namespace nl::link {
@@ -364,6 +374,7 @@ NetherLink/
     link/        nl_link              # 双端共用：transport/{tcp, relay(预留)}、noise、mux、rpc
     proto/       nl_proto             # 双端共用：服务消息定义、清单/diff、测试向量
     host/                             # 仅 PC
+      core/      nl_host_core         # DeviceHub：设备接入点（监听、握手、按设备分发请求）
       daemon/    nl_daemon            # 设备管理、操作表、日志镜像、命名管道服务端
       sync/      nl_sync
       cli/       nlk.exe              # 参数解析、输出格式、退出码、自动拉起 daemon
@@ -372,6 +383,7 @@ NetherLink/
   android/                            # Gradle 工程（:agent / :game / 主界面），externalNativeBuild 指向根 CMake
   probe/nl_probe/                     # 执行通道 B 的游戏内调试包（Python 2），打包进 APK
   docs/agents.md                      # 给 AI agent 的说明，nlk guide 输出同样内容
+  tools/dev/                          # 开发 NetherLink 本身的工具：emu_run.py、nl_link_console 等
   tools/nl-relayd/README.md           # 预留
   tests/  docs/
 ```

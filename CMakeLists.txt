@@ -9,6 +9,7 @@ project(
 
 option(NETHERLINK_BUILD_TESTS "Build NetherLink unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(NETHERLINK_BUILD_SPIKES "Build M0 spike tools" ${PROJECT_IS_TOP_LEVEL})
+option(NETHERLINK_BUILD_DEV_TOOLS "Build tools for developing NetherLink itself" ${PROJECT_IS_TOP_LEVEL})
 option(NETHERLINK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in NetherLink targets" OFF)
 
 # 与 MCDevTool 一致：顶层构建时使用静态 CRT。MCDevLink 不设置 CRT，会继承这里的选择。
@@ -54,6 +55,7 @@ add_subdirectory(src/link)
 add_subdirectory(src/agent/core)
 
 if(NETHERLINK_SIDE STREQUAL "host")
+    add_subdirectory(src/host/core)
     add_subdirectory(src/host/cli)
 else()
     add_subdirectory(src/agent)
@@ -62,6 +64,10 @@ endif()
 
 if(NETHERLINK_BUILD_SPIKES)
     add_subdirectory(tools/spike)
+endif()
+
+if(NETHERLINK_BUILD_DEV_TOOLS AND NETHERLINK_SIDE STREQUAL "host")
+    add_subdirectory(tools/dev)
 endif()
 
 if(NETHERLINK_BUILD_TESTS)

@@ -2,6 +2,8 @@
 #include "netherlink/link/transport_registry.hpp"
 #include "test_support.hpp"
 
+#include <asio/io_context.hpp>
+
 #include <optional>
 
 namespace {
@@ -46,7 +48,8 @@ void endpoints() {
 }
 
 void reservedRelay() {
-    auto registry = nl::link::makeDefaultTransportRegistry();
+    asio::io_context io;
+    auto             registry = nl::link::makeDefaultTransportRegistry(io);
 
     // 中转端点能找到占位实现，但任何操作都返回 transport_not_available
     const auto relayEndpoint = parseEndpoint("nl+relay://relay.example.com/room").value();
@@ -66,10 +69,16 @@ void reservedRelay() {
     CHECK(!listened.ok());
     CHECK(listened.error().code == ErrorCode::transport_not_available);
 
-    // M0 尚未注册 TCP：明确报错，不悄悄换用其他传输
+    // TCP 由默认注册表提供
     const auto tcp = registry.find(parseEndpoint("nl+tcp://127.0.0.1:47100").value());
-    CHECK(!tcp.ok());
-    CHECK(tcp.error().code == ErrorCode::transport_not_available);
+    CHECK(tcp.ok());
+    CHECK(tcp.value()->name() == "tcp");
+
+    // 没有任何传输时明确报错，不悄悄换用其他传输
+    nl::link::TransportRegistry empty;
+    const auto                  missing = empty.find(parseEndpoint("nl+tcp://127.0.0.1:47100").value());
+    CHECK(!missing.ok());
+    CHECK(missing.error().code == ErrorCode::transport_not_available);
 
     // 同名传输不能重复注册
     CHECK(!registry.add(nl::link::makeReservedRelayTransport()).ok());

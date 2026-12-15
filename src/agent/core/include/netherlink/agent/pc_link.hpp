@@ -1,0 +1,50 @@
+#pragma once
+
+#include "netherlink/link/endpoint.hpp"
+#include "netherlink/link/mux_session.hpp"
+#include "netherlink/link/rpc_peer.hpp"
+#include "netherlink/link/transport_registry.hpp"
+
+#include <asio/io_context.hpp>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <memory>
+#include <string>
+
+namespace nl::agent {
+
+// 设备到 PC 的链路：设备主动拨号（手机不在局域网上开放端口），握手 link.hello 后把 methods 提供给 PC。
+//
+// 状态：connecting → handshaking → online；断开后进入 backoff，按指数退避（minBackoff..maxBackoff）重连。
+// PC 拒绝令牌（device_not_paired）时进入 rejected 并停止重试，需要重新配对。
+//
+// 线程：所有方法在驱动 io 的线程上调用；registry 与 methods 的生命周期须覆盖本对象。
+struct PcLinkOptions {
+    link::Endpoint            endpoint;
+    std::string               token;
+    std::string               deviceId;
+    std::string               deviceName;
+    std::string               agentVersion;
+    std::chrono::milliseconds minBackoff{1'000};
+    std::chrono::milliseconds maxBackoff{30'000};
+    std::chrono::milliseconds helloTimeout{10'000};
+    link::MuxSessionOptions   mux;
+};
+
+class PcLink {
+public:
+    static std::shared_ptr<PcLink> create(
+        asio::io_context& io, link::TransportRegistry& registry, PcLinkOptions options,
+        std::shared_ptr<const link::RpcMethodTable> methods
+    );
+    virtual ~PcLink() = default;
+
+    virtual void start() = 0;
+    virtual void stop()  = 0;
+
+    // {state, endpoint, attempts, last_error, pc, connected_ms, transport, rtt_ms}
+    [[nodiscard]] virtual nlohmann::json status() const = 0;
+};
+
+} // namespace nl::agent

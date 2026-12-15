@@ -1,0 +1,336 @@
+#include "netherlink/host/device_hub.hpp"
+
+#include "netherlink/link/rpc_link.hpp"
+
+#include <asio.hpp>
+
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace nl::host {
+
+namespace {
+
+using json  = nlohmann::json;
+using Clock = std::chrono::steady_clock;
+
+constexpr std::chrono::milliseconds kRejectLinger{500}; // 回复拒绝原因后再关闭，让错误响应先送达
+constexpr std::size_t               kMaxDeviceIdLength = 128;
+
+bool isValidDeviceId(const std::string& id) {
+    return !id.empty() && id.size() <= kMaxDeviceIdLength && std::all_of(id.begin(), id.end(), [](const char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+    });
+}
+
+std::string stringField(const json& object, const char* key) {
+    if (!object.is_object()) {
+        return {};
+    }
+    const auto found = object.find(key);
+    return found != object.end() && found->is_string() ? found->get<std::string>() : std::string{};
+}
+
+struct Connection {
+    explicit Connection(asio::io_context& io) : timer(io) {}
+
+    std::uint64_t      serial = 0;
+    link::RpcLink      link;
+    asio::steady_timer timer; // 握手超时；拒绝后的延迟关闭
+    bool               authenticated = false;
+    bool               rejected      = false;
+    std::string        id;
+    std::string        name;
+    std::string        agentVersion;
+    Clock::time_point  since{};
+};
+
+class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
+public:
+    DeviceHubImpl(asio::io_context& io, link::TransportRegistry& registry, DeviceHubOptions options)
+        : io_(io), registry_(registry), options_(std::move(options)) {}
+
+    ~DeviceHubImpl() override {
+        if (transport_ != nullptr) {
+            transport_->stopListening();
+        }
+    }
+
+    Result<link::Endpoint> start() override {
+        if (transport_ != nullptr) {
+            return makeError(ErrorCode::invalid_argument, "The device hub is already listening");
+        }
+        if (options_.token.empty()) {
+            return makeError(ErrorCode::invalid_argument, "A link token is required");
+        }
+        auto transport = registry_.find(options_.listen);
+        if (!transport) {
+            return std::move(transport).error();
+        }
+        auto listened = transport.value()->listen(
+            options_.listen,
+            [weak = weak_from_this()](Result<std::unique_ptr<link::IByteStream>> stream) {
+                if (auto self = weak.lock(); self && stream) {
+                    self->onAccepted(std::move(stream).value());
+                }
+            }
+        );
+        if (!listened) {
+            return std::move(listened).error();
+        }
+        transport_ = transport.value();
+        endpoint_  = listened.value();
+        return endpoint_;
+    }
+
+    void stop() override {
+        if (transport_ != nullptr) {
+            transport_->stopListening();
+            transport_ = nullptr;
+        }
+        auto connections = std::move(connections_);
+        connections_.clear();
+        online_.clear();
+        for (auto& [serial, connection] : connections) {
+            connection->timer.cancel();
+            connection->link.close(makeError(ErrorCode::device_offline, "The PC stopped listening for devices"));
+        }
+    }
+
+    void request(
+        const std::string_view device, std::string method, json params, const std::chrono::milliseconds timeout,
+        link::RpcReply reply
+    ) override {
+        auto target = resolve(device);
+        if (!target) {
+            reply(std::move(target).error());
+            return;
+        }
+        target.value()->link.rpc->call(std::move(method), std::move(params), timeout, std::move(reply));
+    }
+
+    void setOnDeviceOnline(std::function<void(const json&)> handler) override { onOnline_ = std::move(handler); }
+
+    [[nodiscard]] json devices() const override {
+        json list = json::array();
+        for (const auto& [id, serial] : online_) {
+            if (const auto found = connections_.find(serial); found != connections_.end()) {
+                list.push_back(describe(*found->second));
+            }
+        }
+        return list;
+    }
+
+    [[nodiscard]] json status() const override {
+        return {
+            {"listening", transport_ != nullptr},
+            {"endpoint", transport_ != nullptr ? json(link::toUri(endpoint_)) : json(nullptr)},
+            {"devices", devices()},
+            {"accepted_connections", accepted_},
+            {"rejected_connections", rejected_},
+        };
+    }
+
+private:
+    static json describe(const Connection& connection) {
+        const auto stats = connection.link.mux->stats();
+        return {
+            {"id", connection.id},
+            {"name", connection.name},
+            {"agent_version", connection.agentVersion},
+            {"remote", connection.link.mux->info().remoteAddress},
+            {"connected_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - connection.since).count()},
+            {"rtt_ms", stats.rtt ? json(stats.rtt->count()) : json(nullptr)},
+        };
+    }
+
+    Result<std::shared_ptr<Connection>> resolve(const std::string_view device) const {
+        if (online_.empty()) {
+            return makeError(
+                ErrorCode::device_offline, "No device is connected",
+                "Open NetherLink on the phone and connect it to this PC"
+            );
+        }
+        std::vector<std::shared_ptr<Connection>> matches;
+        for (const auto& [id, serial] : online_) {
+            const auto& connection = connections_.at(serial);
+            if (device.empty() || connection->id == device) {
+                matches.push_back(connection);
+            }
+        }
+        if (!device.empty() && matches.empty()) {
+            for (const auto& [id, serial] : online_) {
+                if (const auto& connection = connections_.at(serial); connection->name == device) {
+                    matches.push_back(connection);
+                }
+            }
+        }
+        if (matches.empty()) {
+            return makeError(ErrorCode::device_offline, "Device '" + std::string(device) + "' is not connected");
+        }
+        if (matches.size() > 1) {
+            return makeError(
+                ErrorCode::invalid_argument, std::to_string(matches.size()) + " devices match; choose one by id",
+                "Pass -d <device id>"
+            );
+        }
+        return matches.front();
+    }
+
+    void onAccepted(std::unique_ptr<link::IByteStream> stream) {
+        ++accepted_;
+        auto connection    = std::make_shared<Connection>(io_);
+        connection->serial = ++serial_;
+        const auto serial  = connection->serial;
+
+        auto methods = std::make_shared<link::RpcMethodTable>();
+        (*methods)[std::string(link::kHelloMethod)] = [weak = weak_from_this(), serial](const json& params, const link::RpcReply& reply) {
+            if (auto self = weak.lock()) {
+                self->onHello(serial, params, reply);
+            }
+        };
+        connection->link = link::openRpcLink(
+            io_, std::move(stream), std::move(methods),
+            [weak = weak_from_this(), serial](const Error&) {
+                if (auto self = weak.lock()) {
+                    self->onClosed(serial);
+                }
+            },
+            options_.mux
+        );
+        connection->timer.expires_after(options_.helloTimeout);
+        connection->timer.async_wait([weak = weak_from_this(), serial](const asio::error_code& error) {
+            auto self = weak.lock();
+            if (error || !self) {
+                return;
+            }
+            if (const auto found = self->connections_.find(serial); found != self->connections_.end()
+                && !found->second->authenticated) {
+                ++self->rejected_;
+                found->second->link.close(makeError(ErrorCode::protocol_error, "The device did not say hello in time"));
+            }
+        });
+        connections_.emplace(serial, std::move(connection));
+    }
+
+    void onHello(const std::uint64_t serial, const json& params, const link::RpcReply& reply) {
+        const auto found = connections_.find(serial);
+        if (found == connections_.end()) {
+            return;
+        }
+        auto& connection = *found->second;
+        if (connection.authenticated) {
+            reply(makeError(ErrorCode::protocol_error, "link.hello was already completed on this connection"));
+            return;
+        }
+        if (connection.rejected) {
+            return;
+        }
+        const auto protocol = params.find("protocol");
+        if (protocol == params.end() || !protocol->is_number_integer()
+            || protocol->get<std::int64_t>() != link::kLinkProtocolVersion) {
+            reject(connection, reply, makeError(
+                ErrorCode::protocol_error,
+                "Link protocol " + (protocol == params.end() ? std::string("<missing>") : protocol->dump())
+                    + " is not supported (PC speaks " + std::to_string(link::kLinkProtocolVersion) + ")",
+                "Update NetherLink on the phone and the PC to the same version"
+            ));
+            return;
+        }
+        const auto token = stringField(params, "token");
+        if (!link::constantTimeEquals(token, options_.token)) {
+            reject(connection, reply, makeError(
+                ErrorCode::device_not_paired, "The link token was not accepted", "Pair the phone with this PC again"
+            ));
+            return;
+        }
+        const auto device = params.contains("device") ? params.at("device") : json::object();
+        auto       id     = stringField(device, "id");
+        if (!isValidDeviceId(id)) {
+            reject(connection, reply, makeError(ErrorCode::invalid_argument, "device.id is missing or malformed"));
+            return;
+        }
+
+        connection.authenticated = true;
+        connection.timer.cancel();
+        connection.id           = std::move(id);
+        connection.name         = stringField(device, "name");
+        if (connection.name.empty()) {
+            connection.name = connection.id;
+        }
+        connection.agentVersion = stringField(params, "agent_version");
+        connection.since        = Clock::now();
+
+        if (const auto previous = online_.find(connection.id); previous != online_.end() && previous->second != serial) {
+            if (const auto old = connections_.find(previous->second); old != connections_.end()) {
+                old->second->link.close(makeError(
+                    ErrorCode::device_offline, "The device reconnected", "The request may or may not have run"
+                ));
+            }
+        }
+        online_[connection.id] = serial;
+        reply(json{
+            {"protocol", link::kLinkProtocolVersion},
+            {"pc", {{"id", options_.pcId}, {"name", options_.pcName}}},
+        });
+        if (onOnline_) {
+            onOnline_(describe(connection));
+        }
+    }
+
+    void reject(Connection& connection, const link::RpcReply& reply, Error error) {
+        ++rejected_;
+        connection.rejected = true;
+        reply(error);
+        connection.timer.expires_after(kRejectLinger);
+        connection.timer.async_wait([weak = weak_from_this(), serial = connection.serial, error](const asio::error_code& waitError) {
+            auto self = weak.lock();
+            if (waitError || !self) {
+                return;
+            }
+            if (const auto found = self->connections_.find(serial); found != self->connections_.end()) {
+                found->second->link.close(error);
+            }
+        });
+    }
+
+    void onClosed(const std::uint64_t serial) {
+        const auto found = connections_.find(serial);
+        if (found == connections_.end()) {
+            return;
+        }
+        const auto connection = found->second;
+        connections_.erase(found);
+        connection->timer.cancel();
+        if (connection->authenticated) {
+            if (const auto online = online_.find(connection->id); online != online_.end() && online->second == serial) {
+                online_.erase(online);
+            }
+        }
+    }
+
+    asio::io_context&                                  io_;
+    link::TransportRegistry&                           registry_;
+    DeviceHubOptions                                   options_;
+    link::ITransport*                                  transport_ = nullptr;
+    link::Endpoint                                     endpoint_;
+    std::map<std::uint64_t, std::shared_ptr<Connection>> connections_;
+    std::map<std::string, std::uint64_t>               online_;
+    std::function<void(const json&)>                   onOnline_;
+    std::uint64_t                                      serial_   = 0;
+    std::uint64_t                                      accepted_ = 0;
+    std::uint64_t                                      rejected_ = 0;
+};
+
+} // namespace
+
+std::shared_ptr<DeviceHub> DeviceHub::create(
+    asio::io_context& io, link::TransportRegistry& registry, DeviceHubOptions options
+) {
+    return std::make_shared<DeviceHubImpl>(io, registry, std::move(options));
+}
+
+} // namespace nl::host

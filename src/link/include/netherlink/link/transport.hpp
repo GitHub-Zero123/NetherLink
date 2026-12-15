@@ -53,7 +53,8 @@ public:
     virtual void asyncDial(const Endpoint& endpoint, StreamHandler handler) = 0;
 
     // PC 局域网侧使用。每接受一个连接调用一次 handler，直到 stopListening。
-    [[nodiscard]] virtual Result<void> listen(const Endpoint& endpoint, StreamHandler handler) = 0;
+    // endpoint.port 为 0 时由系统分配；返回实际监听的端点。
+    [[nodiscard]] virtual Result<Endpoint> listen(const Endpoint& endpoint, StreamHandler handler) = 0;
     virtual void                       stopListening() noexcept = 0;
 };
 

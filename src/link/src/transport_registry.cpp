@@ -1,5 +1,7 @@
 #include "netherlink/link/transport_registry.hpp"
 
+#include "netherlink/link/tcp_transport.hpp"
+
 #include <string>
 
 namespace nl::link {
@@ -32,8 +34,9 @@ Result<ITransport*> TransportRegistry::find(const Endpoint& endpoint) const {
     );
 }
 
-TransportRegistry makeDefaultTransportRegistry() {
+TransportRegistry makeDefaultTransportRegistry(asio::io_context& io) {
     TransportRegistry registry;
+    (void)registry.add(makeTcpTransport(io));
     (void)registry.add(makeReservedRelayTransport());
     return registry;
 }

@@ -32,6 +32,38 @@
 
 ## 记录
 
+### #11 PC ↔ agent 局域网链路：通过（2026-12-16，模拟器 + Windows 单元测试）
+
+- 分层（design.md §5）：
+  - L1 `TcpTransport`：设备拨号，PC 监听，手机不开放端口；
+  - L3 `MuxSession`：mux 帧，5 秒心跳，15 秒无流量判定断开，PING 载荷带时间戳用于测 RTT；
+  - L4 `RpcPeer`：对称 JSON-RPC，回调恰好一次，超时、断线都以明确的错误结束。
+  - L2 Noise 尚未加入（第 4 步）。目前只开放 control 通道，其他通道在打开时以 `not_implemented` 拒绝。
+- 握手：设备的第一条请求为 `link.hello{protocol, token, device{id,name}, agent_version}`。
+  - 令牌不符返回 `device_not_paired`，设备随即停止重试；
+  - 协议版本不符返回 `protocol_error`；
+  - 10 秒内没有 hello 的连接会被关闭。
+  - 令牌是配对之前的过渡认证。
+- 设备侧：
+  - `PcLink` 按指数退避重连（1 秒到 30 秒）；
+  - `AgentService.ACTION_CONNECT_PC{endpoint, token}` 把设置保存在私有目录，服务重启后自动重连；
+  - 设备 ID 首次使用时随机生成，不使用硬件标识。
+  - agent 提供的方法：`agent.status`、`game.exec{side, code, timeout_ms}`、`game.ping`。
+- PC 侧：
+  - `DeviceHub`（`src/host/core`）按设备 ID 登记，同一 ID 的新连接替换旧连接；
+  - 请求不指定设备时，要求恰好一台设备在线；
+  - 开发工具为 `nl_link_console`（`tools/dev`），供 `nlk daemon` 落地之前使用。
+- 结果：
+  - Windows 单元测试 `link_session_tests` 连续 15 次通过。覆盖 RpcPeer 语义、心跳超时、握手与拒绝、PC 重启后重连、设备替换，以及完整链 DeviceHub → PcLink → RuntimeHub → 假运行时。
+  - 模拟器（宿主监听 `127.0.0.1:47100`，设备拨号 `10.0.2.2:47100`）：
+    - `agent.status`、`game.ping`、客户端 `1+1`、服务端 `print`（stdout）、`1/0`（结构化异常，退出码 6）、多行文件执行全部正确，单次往返 11–130 ms；
+    - PC 端重启后，设备第 4 次拨号重新上线；
+    - 心跳测得 RTT 4 ms；
+    - 杀掉 `:agent` 进程后，服务按保存的设置自动重连。
+- 已知限制：
+  - `:agent` 重启后，运行时接入点换了端口和令牌，正在运行的游戏连不回来，请求明确返回 `game_not_running`，需要重新启动游戏（由第 3 步的 `nlk launch` 处理）；
+  - 真机上 PC 需要监听 `0.0.0.0`，并在防火墙放行专用网络。
+
 ### #10 agent 前台服务接入运行时：通过（2026-12-16，模拟器）
 
 - 结构：`AgentService`（`:agent` 进程，前台服务）加载 `libnetherlink_agent.so`。原生 io 线程上运行 `RuntimeHub`（`src/agent/core`，与平台无关，Windows 上有单元测试）。

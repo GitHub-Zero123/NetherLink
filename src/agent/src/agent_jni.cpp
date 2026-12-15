@@ -1,9 +1,13 @@
 // libnetherlink_agent.so：:agent 进程的原生核心。
-// 持有一个 io 线程与 RuntimeHub（游戏内运行时接入点）；Java 侧经 JNI 调用，所有工作都投递到 io 线程执行。
-// M1 起链路（PC ↔ agent）也运行在同一个 io 线程上。
+// 持有一个 io 线程、RuntimeHub（游戏内运行时接入点）与 PcLink（到 PC 的链路）；
+// Java 侧经 JNI 调用，所有工作都投递到 io 线程执行。
 
+#include "netherlink/agent/game_methods.hpp"
+#include "netherlink/agent/pc_link.hpp"
 #include "netherlink/agent/runtime_hub.hpp"
 #include "netherlink/common/error.hpp"
+#include "netherlink/link/endpoint.hpp"
+#include "netherlink/link/transport_registry.hpp"
 
 #include <android/log.h>
 #include <asio.hpp>
@@ -50,8 +54,12 @@ public:
             __android_log_print(ANDROID_LOG_ERROR, kTag, "runtime hub failed: %s", started.error().message.c_str());
             return 0;
         }
-        port_   = started.value();
-        thread_ = std::thread([this] {
+        port_     = started.value();
+        registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
+        auto methods = std::make_shared<nl::link::RpcMethodTable>();
+        nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
+        methods_ = std::move(methods);
+        thread_  = std::thread([this] {
             __android_log_print(ANDROID_LOG_INFO, kTag, "agent io thread started, runtime port %d", port_);
             io_.run();
         });
@@ -71,11 +79,45 @@ public:
         return call([this] { return hub_->openSession(); });
     }
 
+    // 兼容既有字段：运行时接入点的状态平铺在顶层，链路状态在 link 下。
     std::string status() {
         return call([this] {
-            json value  = hub_->status();
+            json value  = statusOnIo();
             value["ok"] = true;
             return value.dump();
+        });
+    }
+
+    // 连接（或改连）PC。返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
+    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName) {
+        auto endpoint = nl::link::parseEndpoint(uri);
+        if (!endpoint) {
+            return json{{"ok", false}, {"error", errorJson(endpoint.error())}}.dump();
+        }
+        return call([&] {
+            if (link_) {
+                link_->stop();
+            }
+            nl::agent::PcLinkOptions options;
+            options.endpoint     = endpoint.value();
+            options.token        = std::move(token);
+            options.deviceId     = std::move(deviceId);
+            options.deviceName   = std::move(deviceName);
+            options.agentVersion = NETHERLINK_VERSION;
+            link_ = nl::agent::PcLink::create(io_, *registry_, std::move(options), methods_);
+            link_->start();
+            __android_log_print(ANDROID_LOG_INFO, kTag, "pc link started: %s", uri.c_str());
+            return json{{"ok", true}, {"link", link_->status()}}.dump();
+        });
+    }
+
+    void disconnectPc() {
+        call([this] {
+            if (link_) {
+                link_->stop();
+                link_.reset();
+            }
+            return 0;
         });
     }
 
@@ -101,9 +143,19 @@ public:
 private:
     Agent() : work_(asio::make_work_guard(io_)) {}
 
+    json statusOnIo() const {
+        json value      = hub_->status();
+        value["version"] = NETHERLINK_VERSION;
+        value["link"]    = link_ ? link_->status() : json{{"state", "idle"}};
+        return value;
+    }
+
     asio::io_context                                             io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::shared_ptr<nl::agent::RuntimeHub>                      hub_;
+    std::unique_ptr<nl::link::TransportRegistry>                registry_;
+    std::shared_ptr<const nl::link::RpcMethodTable>             methods_;
+    std::shared_ptr<nl::agent::PcLink>                          link_;
     std::thread                                                 thread_;
     std::mutex                                                  mutex_;
     int                                                         port_ = 0;
@@ -178,4 +230,20 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_reque
     }
     return toJava(env, Agent::instance().request(toString(env, method), std::move(params),
                                                  std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 30'000)));
+}
+
+// 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_connectPc(
+    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName) {
+    if (!Agent::instance().started()) {
+        return notStarted(env);
+    }
+    return toJava(env, Agent::instance().connectPc(toString(env, endpoint), toString(env, token),
+                                                   toString(env, deviceId), toString(env, deviceName)));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_disconnectPc(JNIEnv*, jclass) {
+    if (Agent::instance().started()) {
+        Agent::instance().disconnectPc();
+    }
 }

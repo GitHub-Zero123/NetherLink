@@ -1,0 +1,61 @@
+#pragma once
+
+#include "netherlink/link/endpoint.hpp"
+#include "netherlink/link/mux_session.hpp"
+#include "netherlink/link/rpc_peer.hpp"
+#include "netherlink/link/transport_registry.hpp"
+
+#include <asio/io_context.hpp>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace nl::host {
+
+// PC 侧的设备接入点：监听局域网，等设备拨入；握手（link.hello）通过后按设备 ID 登记，
+// 之后可以向设备发请求（game.exec 等）。nlk daemon 持有它（M1 第 3 步）。
+//
+// - 同一设备 ID 的新连接替换旧连接，旧连接上未完成的请求以 device_offline 失败；
+// - 握手超时、令牌不符、协议版本不符的连接被关闭，计入 rejected_connections；
+// - 线程：所有方法与回调都在驱动 io 的线程上执行；registry 的生命周期须覆盖本对象。
+struct DeviceHubOptions {
+    link::Endpoint            listen;   // 例如 nl+tcp://0.0.0.0:47100；端口 0 由系统分配
+    std::string               token;    // 配对落地前的过渡认证（见 netherlink/link/rpc_link.hpp）
+    std::string               pcId;
+    std::string               pcName;
+    std::chrono::milliseconds helloTimeout{10'000};
+    link::MuxSessionOptions   mux;
+};
+
+class DeviceHub {
+public:
+    static std::shared_ptr<DeviceHub> create(
+        asio::io_context& io, link::TransportRegistry& registry, DeviceHubOptions options
+    );
+    virtual ~DeviceHub() = default;
+
+    // 开始监听，返回实际端点。
+    virtual Result<link::Endpoint> start() = 0;
+    virtual void                   stop()  = 0;
+
+    // device 为设备 ID 或名称；为空时要求恰好一台设备在线。
+    // 没有设备在线返回 device_offline；有多台且未指定返回 invalid_argument。
+    virtual void request(
+        std::string_view device, std::string method, nlohmann::json params, std::chrono::milliseconds timeout,
+        link::RpcReply reply
+    ) = 0;
+
+    // 设备上线（握手完成）时回调，参数同 devices() 中的一项。
+    virtual void setOnDeviceOnline(std::function<void(const nlohmann::json& device)> handler) = 0;
+
+    // [{id, name, agent_version, remote, connected_ms, rtt_ms}]
+    [[nodiscard]] virtual nlohmann::json devices() const = 0;
+    // {listening, endpoint, devices, accepted_connections, rejected_connections}
+    [[nodiscard]] virtual nlohmann::json status() const = 0;
+};
+
+} // namespace nl::host

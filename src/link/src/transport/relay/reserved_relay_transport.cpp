@@ -16,7 +16,7 @@ public:
 
     void asyncDial(const Endpoint&, StreamHandler handler) override { handler(unavailable()); }
 
-    [[nodiscard]] Result<void> listen(const Endpoint&, StreamHandler) override { return unavailable(); }
+    [[nodiscard]] Result<Endpoint> listen(const Endpoint&, StreamHandler) override { return unavailable(); }
 
     void stopListening() noexcept override {}
 

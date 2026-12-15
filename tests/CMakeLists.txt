@@ -14,6 +14,11 @@ target_link_libraries(proto_tests PRIVATE NetherLink::proto)
 netherlink_add_test(link_tests link_tests.cpp)
 target_link_libraries(link_tests PRIVATE NetherLink::link)
 
+if(TARGET nl_host_core)
+    netherlink_add_test(link_session_tests link_session_tests.cpp)
+    target_link_libraries(link_session_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
+endif()
+
 if(TARGET nl_cli)
     netherlink_add_test(cli_tests cli_tests.cpp)
     target_link_libraries(cli_tests PRIVATE NetherLink::cli)

@@ -27,4 +27,13 @@ public final class NativeAgent {
 
     /** 把请求原样转发给游戏内运行时，返回 {"ok":true,"result":...} 或 {"ok":false,"error":{...}}。 */
     public static native String request(String method, String paramsJson, int timeoutMs);
+
+    /**
+     * 连接（或改连）PC：设备主动拨号 endpoint（nl+tcp://host:port），以 token 完成握手，断线后自动重连。
+     * 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
+     */
+    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName);
+
+    /** 断开 PC 链路并停止重连。 */
+    public static native void disconnectPc();
 }

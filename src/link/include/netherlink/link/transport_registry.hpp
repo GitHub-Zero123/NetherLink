@@ -4,6 +4,8 @@
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport.hpp"
 
+#include <asio/io_context.hpp>
+
 #include <memory>
 #include <vector>
 
@@ -26,7 +28,7 @@ private:
 // 正式实现落地时整体替换这个对象，上层代码不需要改动。
 [[nodiscard]] std::unique_ptr<ITransport> makeReservedRelayTransport();
 
-// 构造 v1 默认注册表（当前仅包含中转占位；TcpTransport 在 M1 加入）。
-[[nodiscard]] TransportRegistry makeDefaultTransportRegistry();
+// 构造 v1 默认注册表：局域网 TCP（nl+tcp://）与中转占位（nl+relay://）。
+[[nodiscard]] TransportRegistry makeDefaultTransportRegistry(asio::io_context& io);
 
 } // namespace nl::link
