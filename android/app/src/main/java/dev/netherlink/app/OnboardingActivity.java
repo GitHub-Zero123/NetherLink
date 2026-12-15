@@ -1,0 +1,658 @@
+package dev.netherlink.app;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import dev.netherlink.R;
+import dev.netherlink.agent.Readiness;
+import dev.netherlink.app.scan.PairingUri;
+import dev.netherlink.app.scan.ScannerActivity;
+import dev.netherlink.app.ui.Palette;
+import dev.netherlink.app.ui.Ui;
+
+/**
+ * 首次向导（design.md §6.1）：把"一次性准备"集中走完 —— 确认 dev 版、允许后台运行、连接电脑。
+ * 之后每个会话都不需要人。也可以从主页单独进入某一步（EXTRA_STEP），走完即返回。
+ */
+public final class OnboardingActivity extends Activity implements AgentClient.Observer {
+    static final String EXTRA_STEP = "step";
+    /** 从主页扫码后进入：直接用这个配对 URI 连接。 */
+    static final String EXTRA_PAIRING_URI = "pairing_uri";
+    /** 从扫码页选择"手动输入"后进入：展开手动填写。 */
+    static final String EXTRA_MANUAL = "manual";
+    private static final int REQUEST_SCAN = 10;
+    static final int STEP_RUNTIME = 0;
+    static final int STEP_BACKGROUND = 1;
+    static final int STEP_CONNECT = 2;
+    private static final int STEPS = 3;
+    private static final String[] BACKGROUND_ITEMS = {
+            Readiness.OVERLAY, Readiness.BATTERY, Readiness.NOTIFICATIONS, Readiness.AUTOSTART};
+
+    private Ui ui;
+    private AgentClient client;
+    private JSONObject state;
+    private int step;
+    private boolean single;
+
+    private LinearLayout progress;
+    private TextView stepCaption;
+    private TextView title;
+    private TextView description;
+    private LinearLayout content;
+    private LinearLayout dynamic;
+    private TextView primary;
+    private TextView secondary;
+    private String dynamicKey;
+    private boolean busy;
+    private String error;
+
+    private View manualForm;
+    private View scanCard;
+    private LinearLayout manualBody;
+    private boolean manualExpanded;
+    private PairingUri pendingPairing;
+    private EditText endpointInput;
+    private EditText tokenInput;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        ui = new Ui(this, Palette.of(this));
+        Screens.applyWindow(this, ui.palette);
+        single = getIntent().hasExtra(EXTRA_STEP);
+        step = saved != null ? saved.getInt(EXTRA_STEP) : getIntent().getIntExtra(EXTRA_STEP, STEP_RUNTIME);
+        manualExpanded = getIntent().getBooleanExtra(EXTRA_MANUAL, false);
+        pendingPairing = PairingUri.parse(getIntent().getStringExtra(EXTRA_PAIRING_URI));
+        setContentView(buildLayout());
+        client = new AgentClient(this, this);
+        enterStep(step);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt(EXTRA_STEP, step);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        client.connect();
+    }
+
+    @Override
+    protected void onStop() {
+        client.disconnect();
+        super.onStop();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!single && step > STEP_RUNTIME) {
+            enterStep(step - 1);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    // ---- 布局 ----------------------------------------------------------------
+
+    private View buildLayout() {
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(ui.palette.background);
+
+        LinearLayout top = ui.column();
+        top.setPadding(ui.dp(24), ui.dp(20), ui.dp(24), 0);
+        progress = ui.row();
+        top.addView(progress, Ui.fill());
+        stepCaption = ui.label("");
+        stepCaption.setTextColor(ui.palette.textTertiary);
+        top.addView(stepCaption, ui.top(Ui.fill(), 14));
+        root.addView(top, Ui.fill());
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = ui.column();
+        body.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(24));
+        body.setClipToPadding(false); // 卡片阴影会超出内容区，不能按内边距裁剪
+        title = ui.text("", 28, ui.palette.text, true);
+        description = ui.body("");
+        description.setLineSpacing(0, 1.3f);
+        content = ui.column();
+        body.addView(title, Ui.fill());
+        body.addView(description, ui.top(Ui.fill(), 12));
+        body.addView(content, ui.top(Ui.fill(), 24));
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout bottom = ui.row();
+        bottom.setPadding(ui.dp(16), ui.dp(12), ui.dp(24), ui.dp(20));
+        secondary = ui.button("", Ui.ButtonStyle.TEXT, v -> onSecondary());
+        bottom.addView(secondary);
+        bottom.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f)); // 占位：高度必须为 0，普通 View 在 wrap_content 下会占满可用高度
+        primary = ui.button("", Ui.ButtonStyle.FILLED, v -> onPrimary());
+        bottom.addView(primary);
+        root.addView(bottom, Ui.fill());
+        return root;
+    }
+
+    private void renderProgress() {
+        progress.removeAllViews();
+        for (int index = 0; index < STEPS; index++) {
+            View segment = new View(this);
+            boolean reached = index <= step;
+            segment.setBackground(ui.rounded(reached ? ui.palette.accent : ui.palette.outline, 4));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, ui.dp(4), 1f);
+            if (index > 0) {
+                params.setMarginStart(ui.dp(6));
+            }
+            progress.addView(segment, params);
+        }
+        stepCaption.setText("第 " + (step + 1) + " 步，共 " + STEPS + " 步");
+    }
+
+    private void enterStep(int next) {
+        step = next;
+        error = null;
+        dynamicKey = null;
+        renderProgress();
+        content.removeAllViews();
+        dynamic = ui.column();
+        endpointInput = null;
+        tokenInput = null;
+        manualForm = null;
+        scanCard = null;
+        manualBody = null;
+        switch (step) {
+            case STEP_RUNTIME:
+                title.setText("准备游戏运行时");
+                description.setText("NetherLink 直接使用手机上已安装的我的世界测试版（dev 版），不下载也不复制游戏。请确认使用下面这个版本。");
+                content.addView(dynamic, Ui.fill());
+                break;
+            case STEP_BACKGROUND:
+                title.setText("保持在后台运行");
+                description.setText("NetherLink 需要一直在后台保持与电脑的连接，并能随时启动游戏。下面这些设置只需要做一次。");
+                content.addView(dynamic, Ui.fill());
+                break;
+            default:
+                title.setText("连接电脑");
+                description.setText("在电脑上让 AI 运行 nlk pair，电脑会弹出带二维码的配对窗口。扫码后手机会记住这台电脑，之后自动连接，不需要再操作。");
+                content.addView(dynamic, Ui.fill());
+                scanCard = buildScanCard();
+                content.addView(scanCard, ui.top(Ui.fill(), 12));
+                manualForm = buildManualForm();
+                content.addView(manualForm, ui.top(Ui.fill(), 12));
+                break;
+        }
+        render();
+    }
+
+    // ---- 渲染 ----------------------------------------------------------------
+
+    @Override
+    public void onState(JSONObject next) {
+        state = next;
+        render();
+        if (pendingPairing != null && step == STEP_CONNECT) {
+            PairingUri pairing = pendingPairing;
+            pendingPairing = null;
+            connectPairing(pairing);
+        }
+    }
+
+    private void render() {
+        switch (step) {
+            case STEP_RUNTIME:
+                renderRuntime();
+                break;
+            case STEP_BACKGROUND:
+                renderBackground();
+                break;
+            default:
+                renderConnect();
+                break;
+        }
+    }
+
+    private void renderRuntime() {
+        JSONObject runtime = state != null ? state.optJSONObject("runtime") : null;
+        String key = (runtime != null ? runtime.toString() : "") + busy + error;
+        if (key.equals(dynamicKey)) {
+            return;
+        }
+        dynamicKey = key;
+        dynamic.removeAllViews();
+        Palette p = ui.palette;
+        if (runtime == null) {
+            dynamic.addView(loadingRow("正在检测…"));
+            setPrimary("确认使用", false);
+            setSecondary(single ? "取消" : null);
+            return;
+        }
+        LinearLayout card = ui.card();
+        if (!runtime.optBoolean("installed")) {
+            card.addView(cardHeader(R.drawable.ic_alert, p.warningContainer, p.warning, "没有找到 dev 版", "请先安装我的世界测试版（com.netease.mctest）"));
+            dynamic.addView(card, Ui.fill());
+            setPrimary("确认使用", false);
+            setSecondary(single ? "取消" : null);
+            return;
+        }
+        boolean supported = runtime.optBoolean("supported");
+        boolean confirmed = runtime.optBoolean("confirmed");
+        card.addView(cardHeader(R.drawable.ic_cube, supported ? p.accentContainer : p.warningContainer,
+                supported ? p.onAccentContainer : p.warning, "我的世界测试版", runtime.optString("package")));
+        card.addView(ui.divider(), ui.top(Ui.fill(), 18));
+        card.addView(detailRow("版本", runtime.optString("version"),
+                supported ? ui.pill("已适配", p.successContainer, p.success) : ui.pill("尚未适配", p.warningContainer, p.warning)));
+        card.addView(detailRow("签名", shortSigner(runtime.optString("signer")), null));
+        card.addView(detailRow("引擎库", runtime.optBoolean("engine_present") ? "已就绪" : "缺失", null));
+        dynamic.addView(card, Ui.fill());
+        TextView note = ui.caption(confirmed ? "已确认。dev 版更新或签名变化后会请你重新确认。"
+                : "确认后，只有这个版本和签名会被使用；版本或签名变化时会请你重新确认。");
+        note.setTextColor(p.textTertiary);
+        dynamic.addView(note, ui.top(Ui.fill(), 12));
+        addError();
+        if (!supported) {
+            setPrimary("确认使用", false);
+        } else {
+            setPrimary(confirmed ? "继续" : "确认使用", !busy);
+        }
+        setSecondary(single ? "取消" : null);
+    }
+
+    private void renderBackground() {
+        JSONArray readiness = state != null ? state.optJSONArray("readiness") : null;
+        String key = (readiness != null ? readiness.toString() : "");
+        if (key.equals(dynamicKey)) {
+            return;
+        }
+        dynamicKey = key;
+        dynamic.removeAllViews();
+        Palette p = ui.palette;
+        if (readiness == null) {
+            dynamic.addView(loadingRow("正在检查…"));
+            setPrimary("继续", false);
+            return;
+        }
+        LinearLayout card = ui.card();
+        card.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
+        boolean requiredMissing = false;
+        for (String id : BACKGROUND_ITEMS) {
+            JSONObject item = find(readiness, id);
+            if (item == null) {
+                continue;
+            }
+            boolean ok = "ok".equals(item.optString("state"));
+            requiredMissing |= !ok && item.optBoolean("required");
+            ReadinessUi presentation = ReadinessUi.of(id);
+            View trailing = ok ? ui.icon(R.drawable.ic_check_circle, 24, p.success)
+                    : ui.button("去设置", Ui.ButtonStyle.TONAL, v -> ReadinessUi.fix(this, id));
+            if (!ok) {
+                ((TextView) trailing).setMinHeight(ui.dp(40));
+                ((TextView) trailing).setTextSize(14);
+                trailing.setPadding(ui.dp(16), 0, ui.dp(16), 0);
+            }
+            card.addView(ui.listRow(presentation.icon, ok ? p.success : p.textSecondary, presentation.title,
+                    presentation.describe(item.optString("state")), trailing, null), Ui.fill());
+        }
+        dynamic.addView(card, Ui.fill());
+        TextView note = ui.caption("设置完成后返回这里即可，状态会自动更新。");
+        note.setTextColor(p.textTertiary);
+        dynamic.addView(note, ui.top(Ui.fill(), 12));
+        setPrimary("继续", true);
+        setSecondary(requiredMissing && !single ? "稍后处理" : (single ? "返回" : null));
+    }
+
+    private void renderConnect() {
+        JSONObject link = state != null ? state.optJSONObject("link") : null;
+        String linkState = link != null ? link.optString("state", "idle") : "idle";
+        JSONObject pc = link != null ? link.optJSONObject("pc") : null;
+        boolean configured = link != null && link.optBoolean("configured");
+        JSONObject lastError = link != null ? link.optJSONObject("last_error") : null;
+        String key = linkState + configured + (pc != null ? pc.optString("name") : "") + busy + error
+                + (lastError != null ? lastError.optString("code") : "");
+        if (key.equals(dynamicKey)) {
+            return;
+        }
+        dynamicKey = key;
+        dynamic.removeAllViews();
+        Palette p = ui.palette;
+        boolean online = "online".equals(linkState);
+        LinearLayout card = null;
+        if (online) {
+            card = ui.card();
+            card.addView(cardHeader(R.drawable.ic_check_circle, p.successContainer, p.success,
+                    "已连接 " + (pc != null ? pc.optString("name", "电脑") : "电脑"), "手机会自动保持连接，电脑上的 AI 现在可以驱动游戏了"));
+        } else if ("rejected".equals(linkState)) {
+            card = ui.card();
+            card.addView(cardHeader(R.drawable.ic_alert, p.dangerContainer, p.danger, "电脑没有接受这部手机",
+                    "配对窗口可能已经过期，请在电脑上重新发起配对后再扫码"));
+        } else if (configured || busy) {
+            card = ui.card();
+            String address = link != null ? link.optString("endpoint").replace("nl+tcp://", "") : "";
+            LinearLayout row = cardHeader(R.drawable.ic_computer, p.accentContainer, p.onAccentContainer, "正在连接电脑", address);
+            row.addView(ui.spinner(24, p.accent), ui.start(new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)), 8));
+            card.addView(row);
+        }
+        if (card != null) {
+            dynamic.addView(card, Ui.fill());
+        }
+        addError();
+        if (online) {
+            setPrimary("完成", true);
+            setSecondary(null);
+        } else {
+            setPrimary("扫码连接", !busy);
+            setSecondary(single ? "返回" : "稍后再连接");
+        }
+        // 已连上就不需要扫码或手动填写
+        if (scanCard != null) {
+            scanCard.setVisibility(online ? View.GONE : View.VISIBLE);
+        }
+        if (manualForm != null) {
+            manualForm.setVisibility(online ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    /** 扫码入口：整张卡片可点，最显眼的连接方式。 */
+    private View buildScanCard() {
+        Palette p = ui.palette;
+        LinearLayout card = ui.card();
+        card.setBackground(ui.pressable(p.surface, 24));
+        card.setClickable(true);
+        card.setOnClickListener(v -> openScanner());
+        LinearLayout row = ui.row();
+        android.widget.FrameLayout badge = ui.badge(R.drawable.ic_scan, p.accent, p.onAccent);
+        badge.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)));
+        badge.setBackground(ui.rounded(p.accent, 18));
+        row.addView(badge);
+        LinearLayout texts = ui.column();
+        texts.addView(ui.text("扫码连接", 18, p.text, true));
+        texts.addView(ui.caption("扫描电脑配对窗口里的二维码"), ui.top(Ui.fill(), 5));
+        row.addView(texts, ui.start(Ui.weight(), 16));
+        row.addView(ui.icon(R.drawable.ic_chevron_right, 22, p.textTertiary));
+        card.addView(row);
+        return card;
+    }
+
+    /** 手动填写：默认折叠，扫码不便时展开。 */
+    private View buildManualForm() {
+        Palette p = ui.palette;
+        LinearLayout card = ui.card();
+        card.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(8));
+        LinearLayout header = ui.row();
+        header.setPadding(0, ui.dp(10), 0, ui.dp(10));
+        header.setBackground(ui.pressable(0, 14));
+        header.setClickable(true);
+        header.addView(ui.icon(R.drawable.ic_keyboard, 22, p.textSecondary));
+        header.addView(ui.text("手动输入地址和连接码", 16, p.text, false), ui.start(Ui.weight(), 14));
+        android.widget.ImageView chevron = ui.icon(R.drawable.ic_chevron_right, 20, p.textTertiary);
+        chevron.setRotation(manualExpanded ? 270 : 90);
+        header.addView(chevron);
+        card.addView(header, Ui.fill());
+
+        manualBody = ui.column();
+        TextView hint = ui.caption("配对窗口中显示，例如 192.168.1.10:47100");
+        manualBody.addView(hint, ui.top(Ui.fill(), 4));
+        endpointInput = input("电脑地址", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        tokenInput = input("连接码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        manualBody.addView(endpointInput, ui.top(Ui.fill(), 14));
+        manualBody.addView(tokenInput, ui.top(Ui.fill(), 10));
+        LinearLayout actions = ui.row();
+        actions.setGravity(android.view.Gravity.END);
+        actions.addView(ui.button("连接", Ui.ButtonStyle.TONAL, v -> connect()));
+        manualBody.addView(actions, ui.top(Ui.fill(), 14));
+        manualBody.setPadding(0, 0, 0, ui.dp(12));
+        manualBody.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
+        card.addView(manualBody, Ui.fill());
+
+        header.setOnClickListener(v -> {
+            manualExpanded = !manualExpanded;
+            manualBody.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(manualExpanded ? 270 : 90).setDuration(150).start();
+            if (manualExpanded) {
+                endpointInput.requestFocus();
+            }
+        });
+        return card;
+    }
+
+    private EditText input(String hint, int type) {
+        EditText edit = new EditText(this);
+        edit.setHint(hint);
+        edit.setInputType(type);
+        edit.setSingleLine(true);
+        edit.setTextSize(16);
+        edit.setTextColor(ui.palette.text);
+        edit.setHintTextColor(ui.palette.textTertiary);
+        edit.setBackground(ui.rounded(ui.palette.surfaceHigh, 14));
+        edit.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14));
+        return edit;
+    }
+
+    // ---- 组件 ----------------------------------------------------------------
+
+    private LinearLayout cardHeader(int icon, int bg, int fg, String titleText, String subtitle) {
+        LinearLayout row = ui.row();
+        row.addView(ui.badge(icon, bg, fg));
+        LinearLayout texts = ui.column();
+        texts.addView(ui.text(titleText, 17, ui.palette.text, true));
+        TextView sub = ui.caption(subtitle);
+        texts.addView(sub, ui.top(Ui.fill(), 5));
+        row.addView(texts, ui.start(Ui.weight(), 14));
+        return row;
+    }
+
+    private LinearLayout detailRow(String label, String value, View trailing) {
+        LinearLayout row = ui.row();
+        row.setPadding(0, ui.dp(14), 0, 0);
+        TextView labelView = ui.text(label, 15, ui.palette.textSecondary, false);
+        row.addView(labelView, new LinearLayout.LayoutParams(ui.dp(72), ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView valueView = ui.text(value, 15, ui.palette.text, false);
+        row.addView(valueView, Ui.weight());
+        if (trailing != null) {
+            row.addView(trailing, ui.start(Ui.wrap(), 8));
+        }
+        return row;
+    }
+
+    private LinearLayout loadingRow(String text) {
+        LinearLayout row = ui.row();
+        row.setPadding(ui.dp(4), ui.dp(8), 0, ui.dp(8));
+        row.addView(ui.spinner(20, ui.palette.accent), new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
+        row.addView(ui.body(text), ui.start(Ui.wrap(), 12));
+        return row;
+    }
+
+    private void addError() {
+        if (error == null) {
+            return;
+        }
+        LinearLayout banner = ui.row();
+        banner.setBackground(ui.rounded(ui.palette.dangerContainer, 16));
+        banner.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        banner.addView(ui.icon(R.drawable.ic_alert, 20, ui.palette.danger));
+        TextView text = ui.text(error, 14, ui.palette.text, false);
+        banner.addView(text, ui.start(Ui.weight(), 12));
+        dynamic.addView(banner, ui.top(Ui.fill(), 12));
+    }
+
+    private void setPrimary(String text, boolean enabled) {
+        primary.setText(text);
+        ui.setEnabled(primary, enabled);
+    }
+
+    private void setSecondary(String text) {
+        secondary.setVisibility(text == null ? View.INVISIBLE : View.VISIBLE);
+        if (text != null) {
+            secondary.setText(text);
+        }
+    }
+
+    private static JSONObject find(JSONArray items, String id) {
+        for (int index = 0; index < items.length(); index++) {
+            JSONObject item = items.optJSONObject(index);
+            if (item != null && id.equals(item.optString("id"))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private static String shortSigner(String signer) {
+        if (signer == null || signer.length() < 16) {
+            return String.valueOf(signer);
+        }
+        String head = signer.substring(0, 16).toUpperCase();
+        return head.substring(0, 4) + " " + head.substring(4, 8) + " " + head.substring(8, 12) + " " + head.substring(12, 16) + " …";
+    }
+
+    // ---- 操作 ----------------------------------------------------------------
+
+    private void onPrimary() {
+        switch (step) {
+            case STEP_RUNTIME: {
+                JSONObject runtime = state != null ? state.optJSONObject("runtime") : null;
+                if (runtime != null && runtime.optBoolean("confirmed")) {
+                    advance();
+                    return;
+                }
+                busy = true;
+                error = null;
+                render();
+                client.call(service -> service.confirmRuntime(), result -> {
+                    busy = false;
+                    if (result.optBoolean("ok")) {
+                        advance();
+                    } else {
+                        JSONObject failure = result.optJSONObject("error");
+                        error = failure != null ? failure.optString("message") : "确认失败";
+                        dynamicKey = null;
+                        render();
+                    }
+                });
+                return;
+            }
+            case STEP_BACKGROUND:
+                advance();
+                return;
+            default: {
+                JSONObject link = state != null ? state.optJSONObject("link") : null;
+                if (link != null && "online".equals(link.optString("state"))) {
+                    finishOnboarding();
+                    return;
+                }
+                openScanner();
+            }
+        }
+    }
+
+    private void onSecondary() {
+        if (single) {
+            finish();
+        } else if (step == STEP_CONNECT) {
+            finishOnboarding();
+        } else {
+            advance();
+        }
+    }
+
+    private void openScanner() {
+        startActivityForResult(new Intent(this, ScannerActivity.class), REQUEST_SCAN);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_SCAN) {
+            return;
+        }
+        if (resultCode == RESULT_OK && data != null) {
+            PairingUri pairing = PairingUri.parse(data.getStringExtra(ScannerActivity.EXTRA_RESULT));
+            if (pairing == null) {
+                return;
+            }
+            if (state != null) {
+                connectPairing(pairing);
+            } else {
+                pendingPairing = pairing; // 后台服务尚未连上：拿到第一份状态后再连接
+            }
+        } else if (resultCode == ScannerActivity.RESULT_MANUAL && manualBody != null && !manualExpanded) {
+            manualExpanded = true;
+            manualBody.setVisibility(View.VISIBLE);
+            endpointInput.requestFocus();
+        }
+    }
+
+    /** 配对窗口的二维码：目前用其中的第一个端点与一次性令牌连接（Noise 配对落地后改为完整的配对握手）。 */
+    private void connectPairing(PairingUri pairing) {
+        busy = true;
+        error = null;
+        dynamicKey = null;
+        render();
+        client.call(service -> service.connectPc(pairing.endpoints.get(0), pairing.token), result -> {
+            busy = false;
+            if (!result.optBoolean("ok")) {
+                JSONObject failure = result.optJSONObject("error");
+                error = failure != null ? failure.optString("message") : "无法连接";
+            }
+            dynamicKey = null;
+            render();
+        });
+    }
+
+    private void connect() {
+        String address = endpointInput.getText().toString().trim();
+        String token = tokenInput.getText().toString().trim();
+        if (address.isEmpty() || token.isEmpty()) {
+            error = "请填写电脑地址和连接码";
+            dynamicKey = null;
+            render();
+            return;
+        }
+        String endpoint = address.startsWith("nl+tcp://") ? address : "nl+tcp://" + address;
+        busy = true;
+        error = null;
+        dynamicKey = null;
+        render();
+        client.call(service -> service.connectPc(endpoint, token), result -> {
+            busy = false;
+            if (!result.optBoolean("ok")) {
+                JSONObject failure = result.optJSONObject("error");
+                error = failure != null ? failure.optString("message") : "无法连接";
+            }
+            dynamicKey = null;
+            render();
+        });
+    }
+
+    private void advance() {
+        if (single) {
+            finish();
+            return;
+        }
+        if (step + 1 < STEPS) {
+            enterStep(step + 1);
+        } else {
+            finishOnboarding();
+        }
+    }
+
+    private void finishOnboarding() {
+        Onboarding.markDone(this);
+        if (!single) {
+            startActivity(new Intent(this, LauncherActivity.class));
+        }
+        finish();
+    }
+}

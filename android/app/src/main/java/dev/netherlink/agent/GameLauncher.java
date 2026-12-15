@@ -32,6 +32,23 @@ public final class GameLauncher {
         public String engineParams;
         public String debugScript;
 
+        /** {"world":..,"world_name":..,"params":..}；无法解析时返回默认请求。 */
+        public static Request fromJson(String text) {
+            Request request = new Request();
+            if (text == null || text.isEmpty()) {
+                return request;
+            }
+            try {
+                JSONObject json = new JSONObject(text);
+                request.worldId = json.optString("world", null);
+                request.worldName = json.optString("world_name", null);
+                request.engineParams = json.optString("params", null);
+            } catch (JSONException ignored) {
+                // 使用默认
+            }
+            return request;
+        }
+
         public static Request fromIntent(Intent intent) {
             Request request = new Request();
             if (intent != null) {
@@ -81,17 +98,20 @@ public final class GameLauncher {
             Bundle env = new Bundle();
             env.putString("NL_SESSION_ID", sessionId);
 
+            String worldId = request.worldId != null ? request.worldId : GameContract.DEFAULT_WORLD_ID;
+            String worldName = request.worldName != null ? request.worldName : GameContract.DEFAULT_WORLD_NAME;
             Intent intent = new Intent()
                     .setClassName(context, GameContract.DECLARED_ACTIVITY)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(GameContract.EXTRA_SESSION_ID, sessionId)
                     .putExtra(GameContract.EXTRA_SESSION_DIR, sessionDir.getAbsolutePath())
                     .putExtra(GameContract.EXTRA_RUNTIME_APK, runtime.sourceDir)
                     .putExtra(GameContract.EXTRA_RUNTIME_SPLITS, runtime.splitSourceDirs)
                     .putExtra(GameContract.EXTRA_RUNTIME_LIB_DIR, runtime.nativeLibraryDir)
                     .putExtra(GameContract.EXTRA_RUNTIME_VERSION_CODE, runtime.versionCode)
                     .putExtra(GameContract.EXTRA_RUNTIME_THEME, runtime.gameActivityTheme)
-                    .putExtra(GameContract.EXTRA_WORLD_ID, request.worldId != null ? request.worldId : GameContract.DEFAULT_WORLD_ID)
-                    .putExtra(GameContract.EXTRA_WORLD_NAME, request.worldName != null ? request.worldName : GameContract.DEFAULT_WORLD_NAME)
+                    .putExtra(GameContract.EXTRA_WORLD_ID, worldId)
+                    .putExtra(GameContract.EXTRA_WORLD_NAME, worldName)
                     .putExtra(GameContract.EXTRA_RUNTIME_PORT, port)
                     .putExtra(GameContract.EXTRA_RUNTIME_TOKEN, token)
                     .putExtra(GameContract.EXTRA_ENV, env);
@@ -106,12 +126,31 @@ public final class GameLauncher {
                     .put("ok", true)
                     .put("session", sessionId)
                     .put("session_dir", sessionDir.getAbsolutePath())
-                    .put("runtime_port", port);
+                    .put("world_id", worldId)
+                    .put("world_name", worldName)
+                    .put("runtime_port", port)
+                    .put("runtime_token", token); // 只交给 AgentController，不对外返回
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         } catch (RuntimeException e) {
             return failure("internal_error", String.valueOf(e));
         }
+    }
+
+    /** 当前游戏进程的 pid，没有时返回 0。 */
+    public static int findGamePid(Context context) {
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+        if (processes == null) {
+            return 0;
+        }
+        String target = context.getPackageName() + GAME_PROCESS_SUFFIX;
+        for (ActivityManager.RunningAppProcessInfo process : processes) {
+            if (target.equals(process.processName)) {
+                return process.pid;
+            }
+        }
+        return 0;
     }
 
     public static void killGameProcess(Context context) {

@@ -7,6 +7,14 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 保活：开机与更新后自启动、游戏运行期间保持唤醒、引导用户豁免电池优化、后台启动游戏（悬浮窗权限） -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 扫描 PC 配对窗口中的二维码（只在扫码页申请） -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- dev 版推送 SDK 会校验 ${applicationId}.permission.ngpush；与 dev 版声明保持一致 -->
     <permission
@@ -22,7 +30,7 @@
     <application
         android:allowBackup="false"
         android:appComponentFactory="dev.netherlink.game.GameComponentFactory"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true">
 
@@ -42,13 +50,33 @@
             android:name=".app.LauncherActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight">
+            android:theme="@style/NlTheme">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".app.OnboardingActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/NlTheme"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".app.scan.ScannerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/NlTheme" />
+        <activity
+            android:name=".app.DiagnosticsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/NlTheme" />
 
         <!--
             游戏 Activity：类名与 dev 版一致，实际由 GameComponentFactory 实例化为
@@ -71,11 +99,22 @@
                 android:value="minecraftpe" />
         </activity>
 
-        <!-- :agent 进程：游戏内运行时接入点（M1 起还有 PC 链路），并负责启动游戏 -->
+        <!-- :agent 进程：游戏内运行时接入点与 PC 链路，负责游戏的启动与停止（见 AgentController） -->
         <service
             android:name="dev.netherlink.agent.AgentService"
             android:exported="false"
             android:process=":agent" />
+
+        <!-- 开机、应用更新后拉起 agent -->
+        <receiver
+            android:name="dev.netherlink.agent.BootReceiver"
+            android:exported="true"
+            android:process=":agent">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- dev 版 CocosWebView 需要的 ${applicationId}.provider，见 HostFileProvider -->
         <provider

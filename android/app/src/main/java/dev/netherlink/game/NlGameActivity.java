@@ -26,6 +26,7 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
     private static String sessionDir;
 
     private OfflineLauncher launcher;
+    private AgentLink agentLink;
 
     /** 由 GameComponentFactory 在构造实例前通过反射调用。 */
     public static void configure(String apk, String[] splits, String libDir, String session) {
@@ -108,6 +109,19 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
         } catch (Exception error) {
             Bootstrap.record("offline_launcher_failed", Bootstrap.error(error));
         }
+        // 绑定 agent：游戏与 agent 同生共死（见 AgentLink）。证据同时转发给 agent。
+        String sessionId = getIntent().getStringExtra(GameContract.EXTRA_SESSION_ID);
+        if (sessionId == null) {
+            sessionId = new File(sessionDir).getName();
+        }
+        agentLink = new AgentLink(this, sessionId, (port, token) -> {
+            OfflineLauncher current = launcher;
+            if (current != null) {
+                current.retarget(port, token);
+            }
+        });
+        Bootstrap.setSink(agentLink::report);
+        agentLink.bind();
     }
 
     /** 跳过网易 SDK 初始化：它会进入用户协议与账号登录，自动化测试不需要也不能依赖它。 */
@@ -162,6 +176,9 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
     @Override
     protected void onDestroy() {
         Bootstrap.record("on_destroy", Bootstrap.detail("finishing", isFinishing()));
+        if (isFinishing() && agentLink != null) {
+            agentLink.unbind();
+        }
         super.onDestroy();
     }
 }

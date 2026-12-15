@@ -14,7 +14,8 @@
 | `nl_link`：端点 URI、TCP 传输、mux 会话（心跳、RTT）、对称 JSON-RPC、握手，远程中转占位（返回 `transport_not_available`） | 完成；Noise 与配对在 M1 第 4 步 |
 | `nlk`：命令表、`--json` 输出契约、退出码、`version` / `schema` / `guide` / `help` | 完成；其余命令声明为 planned |
 | `nl_spike_safaia_capture`：Safaia 抓包验证工具（Windows / Android） | 完成，见 [tools/spike](tools/spike/README.md) |
-| 安卓宿主 App：待命页、运行时检测与确认、`:game` 原地加载 dev 版（薄子类）、跳过网易 SDK 离线进世界、启动证据记录 | 完成（模拟器），待真机验证 |
+| 安卓宿主 App：`:game` 原地加载 dev 版（薄子类）、跳过网易 SDK 离线进世界、启动证据记录 | 完成（模拟器），待真机验证 |
+| 进程生命周期与保活：游戏绑定 agent、agent 崩溃后会话不断、游戏退出原因、开机自启；正式界面（首次向导、主页、诊断） | 完成（模拟器），待真机验证 |
 | 游戏内运行时 `_netherlink`：结构化双端 `py.exec`，跨世界存活 | 完成（模拟器） |
 | `:agent` 前台服务 + `RuntimeHub`：接入运行时、负责启动游戏 | 完成（模拟器） |
 | PC ↔ agent 局域网链路：设备拨号与重连（`PcLink`）、PC 侧 `DeviceHub`、`game.exec` / `game.ping` / `agent.status`；开发工具 `nl_link_console` | 完成（模拟器）；`nlk daemon` 与命令接入是下一步 |

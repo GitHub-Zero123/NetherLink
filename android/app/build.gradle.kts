@@ -36,7 +36,10 @@ android {
         }
     }
 
-    buildFeatures { buildConfig = true }
+    buildFeatures {
+        buildConfig = true
+        aidl = true
+    }
 
     // 原生库解压到 nativeLibraryDir：游戏类加载器的库搜索路径按目录查找 libnetherlink_game.so
     packaging { jniLibs { useLegacyPackaging = true } }
@@ -60,4 +63,30 @@ android {
 
 dependencies {
     compileOnly(project(":engine-contract"))
+}
+
+// ---- 扫码解码器：单独编译成 assets/scanner/classes.dex（说明见 scanner/build.gradle.kts） ----
+val scannerAssets = layout.buildDirectory.dir("generated/scanner/assets")
+val scannerDex = tasks.register<Exec>("scannerDex") {
+    val scanner = project(":scanner")
+    val jar = scanner.tasks.named<Jar>("jar")
+    val runtime = scanner.configurations.named("runtimeClasspath")
+    dependsOn(jar)
+    inputs.files(jar.map { it.archiveFile }, runtime)
+    outputs.dir(scannerAssets)
+    val output = scannerAssets.get().dir("scanner").asFile
+    val d8 = android.sdkDirectory.resolve("build-tools/${android.buildToolsVersion}/" +
+            if (System.getProperty("os.name").lowercase().contains("windows")) "d8.bat" else "d8")
+    doFirst {
+        output.deleteRecursively()
+        output.mkdirs()
+        commandLine(listOf(d8.absolutePath, "--release", "--min-api", "28", "--output", output.absolutePath,
+                jar.get().archiveFile.get().asFile.absolutePath) + runtime.get().files.map { it.absolutePath })
+    }
+}
+android.sourceSets.getByName("main").assets.srcDir(scannerAssets)
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) {
+        dependsOn(scannerDex)
+    }
 }

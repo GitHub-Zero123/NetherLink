@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "NetherLink-Android"
-include(":app", ":engine-contract")
+include(":app", ":engine-contract", ":scanner")

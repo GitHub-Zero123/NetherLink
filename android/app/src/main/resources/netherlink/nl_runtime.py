@@ -255,6 +255,18 @@ class Runtime(object):
             time.sleep(delay)
             delay = min(delay * 2, 5.0)
 
+    def retarget(self, port, token):
+        """agent 重启后改连新的接入点：更新地址与令牌并断开当前连接，连接线程随即重连。"""
+        self.port = int(port)
+        self.token = token
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        return True
+
     def _read_loop(self, sock):
         while not self._stopped:
             header = self._recv_exact(sock, 4)
@@ -439,6 +451,7 @@ def _install(config):
     module.VERSION = VERSION
     module.RUNTIME = Runtime(config)
     module.pump = module.RUNTIME.pump
+    module.retarget = module.RUNTIME.retarget
     module.execute = _execute
     sys.modules['_netherlink'] = module
     sources = module.RUNTIME.register_ticks()

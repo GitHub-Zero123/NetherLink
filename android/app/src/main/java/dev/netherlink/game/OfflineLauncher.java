@@ -34,7 +34,7 @@ final class OfflineLauncher {
 
     private static final class Step {
         final String name;
-        final String message;
+        String message; // install_runtime 在 agent 改换接入点时会被重写
         final int maxAttempts;
         final boolean optional;
         final boolean requireTrue; // 结果必须为 true（否则只要求不是 false）
@@ -72,6 +72,15 @@ final class OfflineLauncher {
     }
     private volatile boolean runtimeInstalled;
     private boolean pumpInFlight;
+
+    // 运行时接入点：agent 重启后由 AgentLink 送来新的端口与令牌（retarget）
+    private Step installStep;
+    private String runtimeScriptPath;
+    private String sessionName;
+    private boolean runtimeInstallDone;
+    private int retargetPort;
+    private String retargetToken;
+    private boolean retargetInFlight;
     private long nextPumpAt;
     private int pumpFailures;
 
@@ -117,13 +126,11 @@ final class OfflineLauncher {
                     out.write(buffer, 0, n);
                 }
             }
-            JSONObject runtimeConfig = new JSONObject()
-                    .put("port", runtimePort)
-                    .put("token", runtimeToken)
-                    .put("session", sessionDir.getName());
-            launcher.steps.add(new Step("install_runtime", rpc("__builtin__", "execfile", new JSONArray()
-                    .put(runtimeScript.getAbsolutePath())
-                    .put(new JSONObject().put("NL_RUNTIME_CONFIG", runtimeConfig))), 1, false, false));
+            launcher.runtimeScriptPath = runtimeScript.getAbsolutePath();
+            launcher.sessionName = sessionDir.getName();
+            launcher.installStep = new Step("install_runtime",
+                    launcher.installMessage(runtimePort, runtimeToken), 1, false, false);
+            launcher.steps.add(launcher.installStep);
             // 运行时优先挂在原生全局 tick（notify on_tick_update）上；只有失败时才由宿主周期性 pump
             launcher.steps.add(new Step("runtime_sources", eval(
                     "{'tick': __import__('_netherlink').RUNTIME.tick_source, 'server': __import__('_netherlink').RUNTIME.server_source}"),
@@ -139,6 +146,76 @@ final class OfflineLauncher {
                     .put(debugScript).put(new JSONObject().put("OUT", debugScript + ".json"))), 1, true, false));
         }
         return launcher;
+    }
+
+    private String installMessage(int port, String token) throws JSONException {
+        JSONObject runtimeConfig = new JSONObject()
+                .put("port", port)
+                .put("token", token)
+                .put("session", sessionName);
+        return rpc("__builtin__", "execfile", new JSONArray()
+                .put(runtimeScriptPath)
+                .put(new JSONObject().put("NL_RUNTIME_CONFIG", runtimeConfig)));
+    }
+
+    /**
+     * agent 给出的运行时接入点（AgentLink 每次登记后调用，任意线程）。
+     * 运行时尚未安装：直接改写安装参数；已安装：在下一次 tick 中让运行时改连（_netherlink.retarget）。
+     */
+    synchronized void retarget(int port, String token) {
+        if (installStep == null || port <= 0 || token == null) {
+            return;
+        }
+        if (!runtimeInstallDone) {
+            try {
+                installStep.message = installMessage(port, token);
+            } catch (JSONException e) {
+                Bootstrap.record("runtime_retarget_failed", Bootstrap.error(e));
+            }
+            return;
+        }
+        retargetPort = port;
+        retargetToken = token;
+    }
+
+    private void sendRetarget(Activity activity) {
+        if (retargetToken == null || retargetInFlight || !runtimeInstallDone) {
+            return;
+        }
+        final int port = retargetPort;
+        final String token = retargetToken;
+        String message;
+        try {
+            // 令牌是 agent 生成的十六进制串，可以直接放进 Python 字面量；与其他步骤一样经 eval 调用
+            if (!token.matches("[0-9a-f]{1,128}")) {
+                throw new JSONException("unexpected runtime token format");
+            }
+            message = eval("__import__('_netherlink').retarget(" + port + ", '" + token + "')");
+        } catch (JSONException e) {
+            retargetToken = null;
+            Bootstrap.record("runtime_retarget_failed", Bootstrap.error(e));
+            return;
+        }
+        retargetInFlight = true;
+        try {
+            EngineBridge.call(activity, message, new Callback((code, result, rejected) -> onRetargeted(port, token, code, rejected)));
+        } catch (Throwable error) {
+            retargetInFlight = false;
+            retargetToken = null;
+            Bootstrap.record("runtime_retarget_failed", Bootstrap.error(error));
+        }
+    }
+
+    private synchronized void onRetargeted(int port, String token, int code, boolean rejected) {
+        retargetInFlight = false;
+        if (rejected && code == REJECT_NOT_READY) {
+            return; // 引擎暂时不能执行：下一次 tick 重试
+        }
+        if (token.equals(retargetToken) && port == retargetPort) {
+            retargetToken = null;
+        }
+        Bootstrap.record(rejected ? "runtime_retarget_failed" : "runtime_retargeted",
+                Bootstrap.detail("port", port, "code", code));
     }
 
     /** setRuntimeMsg 回调：识别引擎就绪，并把界面切换记为证据。 */
@@ -164,6 +241,7 @@ final class OfflineLauncher {
 
     synchronized void tick(Activity activity) {
         pumpRuntime(activity);
+        sendRetarget(activity);
         if (!engineReady || finished || bridgeFailed || inFlight || SystemClock.uptimeMillis() < nextAttemptAt) {
             return;
         }
@@ -254,6 +332,9 @@ final class OfflineLauncher {
             index++;
             attempts = 0;
             rejections = 0;
+            if (step.name.equals("install_runtime")) {
+                runtimeInstallDone = true;
+            }
             if (step.name.equals("confirm_in_world")) {
                 Bootstrap.record("offline_world_entered");
             }

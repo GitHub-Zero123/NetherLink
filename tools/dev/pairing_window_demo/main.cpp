@@ -2,6 +2,7 @@
 //
 //   nl_pairing_window_demo [--theme system|light|dark] [--state waiting|paired|expired] [--simulate]
 //   nl_pairing_window_demo --png out.png [--scale 2] [--theme ...] [--state ...]
+//   --uri <配对 URI> / --address <显示的地址>：替换示例数据（例如生成手机可实际连接的二维码）
 //
 // --simulate：等待 8 秒后模拟手机确认，切换到"已配对"并自动关闭。
 
@@ -66,6 +67,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             } else if (value == L"expired") {
                 view.state = nl::ui::PairingState::expired;
             }
+        } else if (args[i] == L"--uri") {
+            view.pairUri = narrow(next());
+        } else if (args[i] == L"--address") {
+            view.address = narrow(next());
         } else if (args[i] == L"--png") {
             png = next();
         } else if (args[i] == L"--scale") {

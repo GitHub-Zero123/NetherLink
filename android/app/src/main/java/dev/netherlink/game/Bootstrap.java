@@ -29,6 +29,16 @@ public final class Bootstrap {
 
     private static File file;
     private static String loaderName = "unknown";
+    private static volatile Sink sink;
+
+    /** 证据的附加出口：游戏进程中由 AgentLink 转发给 agent。 */
+    public interface Sink {
+        void onRecord(String stage, JSONObject detail);
+    }
+
+    public static void setSink(Sink value) {
+        sink = value;
+    }
 
     private Bootstrap() {}
 
@@ -66,6 +76,10 @@ public final class Bootstrap {
         }
         String line = row.toString();
         Log.i(TAG, line);
+        Sink current = sink;
+        if (current != null) {
+            current.onRecord(stage, detail);
+        }
         if (file == null) {
             return;
         }

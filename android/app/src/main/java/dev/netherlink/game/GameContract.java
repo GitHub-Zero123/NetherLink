@@ -9,6 +9,8 @@ public final class GameContract {
     /** 实际实例化的薄子类，位于游戏类加载器中。 */
     public static final String HOST_ACTIVITY = "dev.netherlink.game.NlGameActivity";
 
+    /** 会话 ID：游戏进程向 agent 登记（IAgentService.attachGame）时使用。 */
+    public static final String EXTRA_SESSION_ID = "dev.netherlink.extra.SESSION_ID";
     public static final String EXTRA_SESSION_DIR = "dev.netherlink.extra.SESSION_DIR";
     public static final String EXTRA_RUNTIME_APK = "dev.netherlink.extra.RUNTIME_APK";
     public static final String EXTRA_RUNTIME_SPLITS = "dev.netherlink.extra.RUNTIME_SPLITS";

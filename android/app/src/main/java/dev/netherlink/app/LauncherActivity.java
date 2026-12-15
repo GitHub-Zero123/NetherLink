@@ -3,292 +3,611 @@ package dev.netherlink.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
-import android.graphics.Typeface;
 import android.os.Bundle;
-import android.text.InputType;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.io.File;
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.util.Arrays;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import dev.netherlink.BuildConfig;
+import dev.netherlink.R;
 import dev.netherlink.agent.AgentService;
-import dev.netherlink.agent.GameLauncher;
-import dev.netherlink.agent.NativeAgent;
+import dev.netherlink.agent.Readiness;
+import dev.netherlink.app.scan.ScannerActivity;
+import dev.netherlink.app.ui.Palette;
+import dev.netherlink.app.ui.Ui;
 import dev.netherlink.runtime.DevRuntime;
 
 /**
- * M0 宿主的待命页：检测并确认 dev 运行时、启动游戏、查看最近一次启动证据。
- * 保持在前台时，从这里启动游戏属于前台启动，不受 Android 10+ 后台启动限制。
+ * 主页（待命页）：电脑连接、游戏状态、就绪条件。所有状态来自 agent 的推送，界面只展示和转发操作。
+ *
+ * 打开 App 绝不自动启动游戏：游戏的启动与关闭由 AI（经 agent）发起，这里的按钮只用于手动排查。
+ * 保持在前台时，从这里启动游戏属于前台启动，不受 Android 10+ 后台启动限制；屏幕常亮。
  */
-public final class LauncherActivity extends Activity {
-    private static final int MAX_LOG_CHARS = 60_000;
-
+public final class LauncherActivity extends Activity implements AgentClient.Observer {
     /**
      * 仅 debug 构建：供开发机上的自动化（模拟器 + adb）直接触发一次启动。
      * am start -n dev.netherlink/.app.LauncherActivity -a dev.netherlink.debug.LAUNCH --ez confirm true --es params "..."
-     * release 构建忽略该 action；正式产品中由 PC 经 agent 链路触发启动。
      */
     private static final String ACTION_DEBUG_LAUNCH = "dev.netherlink.debug.LAUNCH";
+    private static final int REQUEST_SCAN = 10;
 
-    private TextView runtimeView;
-    private Button confirmButton;
-    private Button launchButton;
-    private EditText paramsInput;
-    private TextView sessionView;
-    private DevRuntime.Info runtime;
-    private String debugWorldId;
-    private String debugScript;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private Ui ui;
+    private AgentClient client;
+    private JSONObject state;
+
+    private LinearLayout pcCard;
+    private LinearLayout gameCard;
+    private LinearLayout readinessCard;
+    private TextView footer;
+    private TextView pcSubtitle;
+    private TextView gameSubtitle;
+    private String pcKey;
+    private String gameKey;
+    private String readinessKey;
+    private boolean busy;
+    private boolean satisfiedExpanded;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            updateLiveTexts();
+            main.postDelayed(this, 1000);
+        }
+    };
 
     @Override
-    protected void onCreate(Bundle state) {
-        super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setContentView(buildLayout());
-        // agent 常驻在 :agent 进程：游戏内运行时由它接入，游戏也由它启动
-        AgentService.start(this, new Intent(AgentService.ACTION_START));
-        // 打开 App 绝不自动启动游戏：游戏的启动与关闭只由 AI（经 agent）发起。
-        // 开发用的启动意图只在首次创建时处理一次；从最近任务恢复、带保存状态重建（进程回收、旋转）时
-        // 系统会重放任务的基础意图，这些情况一律忽略。
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
         boolean fromHistory = (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
-        if (state == null && !fromHistory) {
-            handleDebugIntent(getIntent());
+        boolean debugLaunch = saved == null && !fromHistory && isDebugLaunch(getIntent());
+        if (!debugLaunch && !Onboarding.isDone(this)) {
+            startActivity(new Intent(this, OnboardingActivity.class));
+            finish();
+            return;
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        ui = new Ui(this, Palette.of(this));
+        Screens.applyWindow(this, ui.palette);
+        setContentView(buildLayout());
+        client = new AgentClient(this, this);
+        // 开发用的启动意图只在首次创建时处理一次；从最近任务恢复、带保存状态重建时系统会重放它，一律忽略
+        if (debugLaunch) {
+            handleDebugLaunch(getIntent());
         }
         consumeIntent();
-    }
-
-    /** 处理过的意图替换为普通的启动意图，之后的重建不会再看到它。 */
-    private void consumeIntent() {
-        setIntent(new Intent(Intent.ACTION_MAIN).setClass(this, LauncherActivity.class));
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
-            handleDebugIntent(intent);
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0 && isDebugLaunch(intent)) {
+            handleDebugLaunch(intent);
         }
         consumeIntent();
     }
 
-    private void handleDebugIntent(Intent intent) {
-        if (!BuildConfig.DEBUG || intent == null || !ACTION_DEBUG_LAUNCH.equals(intent.getAction())) {
-            return;
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (client != null) {
+            client.connect();
+            main.post(ticker);
         }
-        refresh();
-        if (runtime == null) {
-            return;
-        }
-        if (intent.getBooleanExtra("confirm", false) && !DevRuntime.isConfirmed(this, runtime)) {
-            DevRuntime.confirm(this, runtime);
-        }
-        String params = intent.getStringExtra("params");
-        paramsInput.setText(params == null ? "" : params);
-        debugWorldId = intent.getStringExtra("world");
-        debugScript = intent.getStringExtra("script");
-        launchGame();
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        refresh();
+    protected void onStop() {
+        main.removeCallbacks(ticker);
+        if (client != null) {
+            client.disconnect();
+        }
+        super.onStop();
     }
 
+    private void consumeIntent() {
+        setIntent(new Intent(Intent.ACTION_MAIN).setClass(this, LauncherActivity.class));
+    }
+
+    private static boolean isDebugLaunch(Intent intent) {
+        return BuildConfig.DEBUG && intent != null && ACTION_DEBUG_LAUNCH.equals(intent.getAction());
+    }
+
+    private void handleDebugLaunch(Intent intent) {
+        try {
+            DevRuntime.Info runtime = DevRuntime.detect(this);
+            if (intent.getBooleanExtra("confirm", false) && !DevRuntime.isConfirmed(this, runtime)) {
+                DevRuntime.confirm(this, runtime);
+            }
+        } catch (DevRuntime.NotInstalledException ignored) {
+            // agent 会报告 runtime_not_installed
+        }
+        Intent launch = new Intent(AgentService.ACTION_LAUNCH_GAME)
+                .putExtra(AgentService.EXTRA_ENGINE_PARAMS, intent.getStringExtra("params"))
+                .putExtra(AgentService.EXTRA_WORLD_ID, intent.getStringExtra("world"))
+                .putExtra(AgentService.EXTRA_DEBUG_SCRIPT, intent.getStringExtra("script"));
+        AgentService.start(this, launch);
+    }
+
+    // ---- 布局 ----------------------------------------------------------------
+
     private View buildLayout() {
-        int pad = dp(16);
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("NetherLink · M0 宿主");
-        title.setTextSize(22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        column.addView(title);
-
-        runtimeView = monospace();
-        column.addView(runtimeView);
-
-        confirmButton = new Button(this);
-        confirmButton.setOnClickListener(v -> onConfirmClicked());
-        column.addView(confirmButton);
-
-        TextView paramsLabel = new TextView(this);
-        paramsLabel.setText("params（交给 dev 版 MainActivity 的 nativeLaunchCommand；留空则不传）");
-        paramsLabel.setPadding(0, dp(12), 0, 0);
-        column.addView(paramsLabel);
-
-        paramsInput = new EditText(this);
-        paramsInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        paramsInput.setTypeface(Typeface.MONOSPACE);
-        paramsInput.setHint("例如 config=\"/path/dev_config.cppconfig\"");
-        column.addView(paramsInput);
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        launchButton = new Button(this);
-        launchButton.setText("启动游戏");
-        launchButton.setOnClickListener(v -> launchGame());
-        actions.addView(launchButton);
-        Button killButton = new Button(this);
-        killButton.setText("结束游戏进程");
-        killButton.setOnClickListener(v -> {
-            GameLauncher.killGameProcess(this);
-            refresh();
-        });
-        actions.addView(killButton);
-        Button refreshButton = new Button(this);
-        refreshButton.setText("刷新");
-        refreshButton.setOnClickListener(v -> refresh());
-        actions.addView(refreshButton);
-        column.addView(actions);
-
-        TextView sessionLabel = new TextView(this);
-        sessionLabel.setText("最近一次启动证据（bootstrap.jsonl）");
-        sessionLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        sessionLabel.setPadding(0, dp(12), 0, 0);
-        column.addView(sessionLabel);
-
-        sessionView = monospace();
-        sessionView.setTextIsSelectable(true);
-        column.addView(sessionView);
-
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(column);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(ui.palette.background);
+        LinearLayout root = ui.column();
+        root.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(24));
+        root.setClipToPadding(false); // 卡片阴影会超出内容区，不能按内边距裁剪
+        scroll.addView(root);
+
+        LinearLayout header = ui.row();
+        header.setPadding(ui.dp(8), ui.dp(12), 0, ui.dp(8));
+        LinearLayout titles = ui.column();
+        titles.addView(ui.display("NetherLink"));
+        titles.addView(ui.caption("让电脑上的 AI 驱动这部手机上的游戏"), ui.top(Ui.fill(), 6));
+        header.addView(titles, Ui.weight());
+        header.addView(ui.iconButton(R.drawable.ic_scan, "扫码连接电脑", v -> openScanner()));
+        header.addView(ui.iconButton(R.drawable.ic_activity, "诊断信息",
+                v -> startActivity(new Intent(this, DiagnosticsActivity.class))));
+        root.addView(header);
+
+        pcCard = ui.card();
+        gameCard = ui.card();
+        readinessCard = ui.card();
+        root.addView(pcCard, ui.top(Ui.fill(), 16));
+        root.addView(gameCard, ui.top(Ui.fill(), 12));
+        root.addView(readinessCard, ui.top(Ui.fill(), 12));
+
+        footer = ui.caption("");
+        footer.setGravity(Gravity.CENTER);
+        footer.setTextColor(ui.palette.textTertiary);
+        root.addView(footer, ui.top(Ui.fill(), 20));
+
+        renderLoading();
         return scroll;
     }
 
-    /** 游戏进程依赖 ResourcesLoader（API 30）。 */
-    private static final int MIN_HOST_SDK = 30;
-
-    private void refresh() {
-        if (android.os.Build.VERSION.SDK_INT < MIN_HOST_SDK) {
-            runtimeView.setText("NetherLink 需要 Android 11 或更高版本（当前 API " + android.os.Build.VERSION.SDK_INT + "）");
-            confirmButton.setEnabled(false);
-            launchButton.setEnabled(false);
-            return;
-        }
-        try {
-            runtime = DevRuntime.detect(this);
-        } catch (DevRuntime.NotInstalledException e) {
-            runtime = null;
-            runtimeView.setText(e.getMessage() + "\n请先在手机上安装 dev 版。");
-        }
-        if (runtime != null) {
-            boolean confirmed = DevRuntime.isConfirmed(this, runtime);
-            runtimeView.setText(String.join("\n",
-                    "Agent       " + agentDescription(),
-                    "包名        " + runtime.packageName,
-                    "版本        " + runtime.versionName + " (" + runtime.versionCode + ")",
-                    "已适配      " + (runtime.supported ? "是" : "否（此版本未适配，不会启动）"),
-                    "签名 SHA256 " + runtime.signerSha256,
-                    "APK         " + runtime.sourceDir,
-                    "拆分 APK    " + (runtime.splitSourceDirs.length == 0 ? "无" : Arrays.toString(runtime.splitSourceDirs)),
-                    "原生库目录  " + runtime.nativeLibraryDir,
-                    "引擎库      " + (runtime.engineLibraryPresent ? "libminecraftpe.so 存在" : "未找到 libminecraftpe.so"),
-                    "游戏主题    0x" + Integer.toHexString(runtime.gameActivityTheme),
-                    "用户确认    " + (confirmed ? "已确认" : "未确认")));
-            confirmButton.setText(confirmed ? "撤销确认" : "确认使用此运行时");
-            confirmButton.setEnabled(true);
-            launchButton.setEnabled(confirmed && runtime.supported && runtime.engineLibraryPresent);
-        } else {
-            confirmButton.setText("确认使用此运行时");
-            confirmButton.setEnabled(false);
-            launchButton.setEnabled(false);
-        }
-        sessionView.setText(readLatestSession());
+    private void renderLoading() {
+        LinearLayout row = ui.row();
+        row.addView(ui.spinner(20, ui.palette.accent), new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
+        row.addView(ui.body("正在连接后台服务…"), ui.start(Ui.wrap(), 12));
+        pcCard.addView(row);
+        gameCard.setVisibility(View.GONE);
+        readinessCard.setVisibility(View.GONE);
     }
 
-    private void onConfirmClicked() {
-        if (runtime == null) {
+    // ---- 状态 ----------------------------------------------------------------
+
+    @Override
+    public void onState(JSONObject next) {
+        state = next;
+        gameCard.setVisibility(View.VISIBLE);
+        readinessCard.setVisibility(View.VISIBLE);
+        renderPc(next.optJSONObject("link"));
+        renderGame(next.optJSONObject("game"), next.optJSONObject("runtime"));
+        renderReadiness(next.optJSONArray("readiness"), next.optJSONObject("runtime"));
+        JSONObject agent = next.optJSONObject("agent");
+        if (agent != null) {
+            footer.setText("NetherLink " + agent.optString("version") + " · " + agent.optString("abi"));
+        }
+        updateLiveTexts();
+    }
+
+    private void renderPc(JSONObject link) {
+        if (link == null) {
+            link = new JSONObject();
+        }
+        String linkState = link.optString("state", "idle");
+        boolean configured = link.optBoolean("configured");
+        JSONObject pc = link.optJSONObject("pc");
+        JSONObject lastError = link.optJSONObject("last_error");
+        String key = linkState + "|" + configured + "|" + (pc != null ? pc.optString("name") : "")
+                + "|" + (lastError != null ? lastError.optString("code") : "");
+        if (key.equals(pcKey)) {
             return;
         }
-        if (DevRuntime.isConfirmed(this, runtime)) {
-            DevRuntime.revoke(this);
-            refresh();
+        pcKey = key;
+        pcCard.removeAllViews();
+        Palette p = ui.palette;
+
+        String title;
+        int badgeBg = p.accentContainer;
+        int badgeFg = p.onAccentContainer;
+        TextView pill = null;
+        boolean online = "online".equals(linkState);
+        if (online) {
+            title = "已连接 " + (pc != null ? pc.optString("name", "电脑") : "电脑");
+            badgeBg = p.successContainer;
+            badgeFg = p.success;
+            pill = ui.pill("在线", p.successContainer, p.success);
+        } else if ("rejected".equals(linkState)) {
+            title = "电脑拒绝了连接";
+            badgeBg = p.dangerContainer;
+            badgeFg = p.danger;
+            pill = ui.pill("需要重新配对", p.dangerContainer, p.danger);
+        } else if (configured) {
+            title = "正在连接电脑";
+            badgeBg = p.surfaceHigh;
+            badgeFg = p.textSecondary;
+            pill = ui.pill("离线", p.warningContainer, p.warning);
+        } else {
+            title = "还没有连接电脑";
+        }
+        pcSubtitle = ui.caption("");
+        pcCard.addView(header(R.drawable.ic_computer, badgeBg, badgeFg, "电脑", title, pcSubtitle, pill));
+
+        if (!configured) {
+            TextView hint = ui.body("在电脑上让 AI 运行 nlk pair，扫描弹出窗口里的二维码。之后手机会自动连接，不需要再操作。");
+            pcCard.addView(hint, ui.top(Ui.fill(), 16));
+            pcCard.addView(scanActions("扫码连接"), ui.top(Ui.fill(), 16));
+        } else if ("rejected".equals(linkState)) {
+            pcCard.addView(ui.body("这台电脑不再认可这部手机。请在电脑上重新发起配对，然后扫码。"), ui.top(Ui.fill(), 16));
+            pcCard.addView(scanActions("重新扫码"), ui.top(Ui.fill(), 16));
+        } else {
+            // 与游戏卡片一致：左侧说明，右侧操作
+            LinearLayout actions = ui.row();
+            TextView note = ui.caption(online ? "断线后会自动重连" : "电脑上线后会自动连接");
+            note.setTextColor(p.textTertiary);
+            actions.addView(note, Ui.weight());
+            actions.addView(ui.button("断开", Ui.ButtonStyle.OUTLINED, v -> confirmDisconnect()), ui.start(Ui.wrap(), 12));
+            pcCard.addView(actions, ui.top(Ui.fill(), 16));
+        }
+    }
+
+    private void renderGame(JSONObject game, JSONObject runtime) {
+        if (game == null) {
+            game = new JSONObject();
+        }
+        String phase = game.optString("phase", "none");
+        boolean runtimeReady = runtime != null && runtime.optBoolean("confirmed") && runtime.optBoolean("supported");
+        JSONObject exit = game.optJSONObject("exit");
+        String key = phase + "|" + game.optString("session") + "|" + runtimeReady + "|" + busy
+                + "|" + (exit != null ? exit.optString("reason") + exit.optString("system_reason") : "");
+        if (key.equals(gameKey)) {
             return;
         }
+        gameKey = key;
+        gameCard.removeAllViews();
+        Palette p = ui.palette;
+
+        String title;
+        TextView pill = null;
+        int badgeBg = p.surfaceHigh;
+        int badgeFg = p.textSecondary;
+        boolean running = false;
+        boolean starting = false;
+        switch (phase) {
+            case "launching":
+                title = "正在启动";
+                pill = ui.pill("启动中", p.accentContainer, p.onAccentContainer);
+                starting = true;
+                break;
+            case "loading":
+                title = "正在进入世界";
+                pill = ui.pill("加载中", p.accentContainer, p.onAccentContainer);
+                starting = true;
+                running = true;
+                break;
+            case "reattaching":
+                title = "正在恢复连接";
+                pill = ui.pill("恢复中", p.warningContainer, p.warning);
+                starting = true;
+                running = true;
+                break;
+            case "in_world":
+                title = "运行中";
+                pill = ui.pill("世界中", p.successContainer, p.success);
+                badgeBg = p.successContainer;
+                badgeFg = p.success;
+                running = true;
+                break;
+            default:
+                title = "未运行";
+                if (exit != null && isAbnormal(exit.optString("reason"))) {
+                    pill = ui.pill("异常退出", p.dangerContainer, p.danger);
+                }
+                break;
+        }
+        if (starting) {
+            badgeBg = p.accentContainer;
+            badgeFg = p.onAccentContainer;
+        }
+        gameSubtitle = ui.caption("");
+        gameCard.addView(header(R.drawable.ic_cube, badgeBg, badgeFg, "游戏", title, gameSubtitle, pill));
+
+        if (!runtimeReady) {
+            LinearLayout notice = noticeRow(R.drawable.ic_alert, p.warning, p.warningContainer,
+                    runtime != null && runtime.optBoolean("installed") ? "需要先确认使用手机上的 dev 版" : "没有找到 dev 版（我的世界测试版）");
+            notice.setOnClickListener(v -> startActivity(new Intent(this, OnboardingActivity.class)));
+            gameCard.addView(notice, ui.top(Ui.fill(), 16));
+            return;
+        }
+
+        LinearLayout actions = ui.row();
+        TextView note = ui.caption(running || starting ? "由电脑上的 AI 控制" : "通常由电脑上的 AI 启动和关闭");
+        note.setTextColor(p.textTertiary);
+        actions.addView(note, Ui.weight());
+        TextView button;
+        if (running || starting) {
+            button = ui.button("停止游戏", Ui.ButtonStyle.OUTLINED, v -> stopGame());
+        } else {
+            button = ui.button("启动游戏", Ui.ButtonStyle.TONAL, v -> launchGame());
+        }
+        ui.setEnabled(button, !busy);
+        actions.addView(button, ui.start(Ui.wrap(), 12));
+        gameCard.addView(actions, ui.top(Ui.fill(), 16));
+    }
+
+    private void renderReadiness(JSONArray items, JSONObject runtime) {
+        if (items == null) {
+            return;
+        }
+        String key = items.toString();
+        if (key.equals(readinessKey)) {
+            return;
+        }
+        readinessKey = key;
+        readinessCard.removeAllViews();
+        Palette p = ui.palette;
+
+        int missingRequired = 0;
+        int pending = 0;
+        for (int index = 0; index < items.length(); index++) {
+            JSONObject item = items.optJSONObject(index);
+            if (item != null && !"ok".equals(item.optString("state"))) {
+                pending++;
+                if (item.optBoolean("required")) {
+                    missingRequired++;
+                }
+            }
+        }
+        LinearLayout head = ui.row();
+        head.addView(ui.title("就绪条件"), Ui.weight());
+        if (pending == 0) {
+            head.addView(ui.pill("全部就绪", p.successContainer, p.success));
+        } else {
+            head.addView(ui.pill(pending + " 项待处理", missingRequired > 0 ? p.warningContainer : p.surfaceHigh,
+                    missingRequired > 0 ? p.warning : p.textSecondary));
+        }
+        readinessCard.addView(head);
+        if (pending > 0) {
+            TextView intro = ui.caption("满足这些条件后，AI 可以随时启动游戏，手机重启后也会自动恢复连接。");
+            readinessCard.addView(intro, ui.top(Ui.fill(), 8));
+        }
+
+        // 需要处理的项展开；已满足的折叠成一行，点开查看
+        LinearLayout pendingList = ui.column();
+        LinearLayout satisfiedList = ui.column();
+        int satisfied = 0;
+        for (int index = 0; index < items.length(); index++) {
+            JSONObject item = items.optJSONObject(index);
+            if (item == null) {
+                continue;
+            }
+            String id = item.optString("id");
+            String itemState = item.optString("state");
+            ReadinessUi presentation = ReadinessUi.of(id);
+            boolean ok = "ok".equals(itemState);
+            int statusIcon = ok ? R.drawable.ic_check_circle : "unknown".equals(itemState) ? R.drawable.ic_help : R.drawable.ic_alert;
+            int statusColor = ok ? p.success : item.optBoolean("required") ? p.warning : p.textTertiary;
+            String subtitle = presentation.describe(itemState);
+            if (Readiness.RUNTIME.equals(id) && ok && runtime != null) {
+                subtitle = "dev 版 " + runtime.optString("version") + " · 已确认";
+            }
+            View.OnClickListener fix = ok ? null : v -> {
+                if (Readiness.RUNTIME.equals(id)) {
+                    startActivity(new Intent(this, OnboardingActivity.class));
+                } else {
+                    ReadinessUi.fix(this, id);
+                }
+            };
+            LinearLayout row = ui.listRow(presentation.icon, ok ? p.textSecondary : statusColor, presentation.title, subtitle,
+                    ui.icon(statusIcon, 22, statusColor), fix);
+            if (ok) {
+                satisfied++;
+                satisfiedList.addView(row, Ui.fill());
+            } else {
+                pendingList.addView(row, Ui.fill());
+            }
+        }
+        LinearLayout list = ui.column();
+        list.addView(pendingList, Ui.fill());
+        if (satisfied > 0) {
+            satisfiedList.setVisibility(satisfiedExpanded ? View.VISIBLE : View.GONE);
+            LinearLayout toggle = ui.row();
+            toggle.setPadding(ui.dp(4), ui.dp(12), ui.dp(4), ui.dp(12));
+            toggle.setBackground(ui.pressable(0, 16));
+            toggle.setClickable(true);
+            toggle.addView(ui.icon(R.drawable.ic_check_circle, 24, p.success));
+            TextView label = ui.text("已满足 " + satisfied + " 项", 16, p.text, false);
+            toggle.addView(label, ui.start(Ui.weight(), 16));
+            android.widget.ImageView chevron = ui.icon(R.drawable.ic_chevron_right, 20, p.textTertiary);
+            chevron.setRotation(satisfiedExpanded ? 270 : 90);
+            toggle.addView(chevron, ui.start(new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)), 8));
+            toggle.setOnClickListener(v -> {
+                satisfiedExpanded = !satisfiedExpanded;
+                satisfiedList.setVisibility(satisfiedExpanded ? View.VISIBLE : View.GONE);
+                chevron.animate().rotation(satisfiedExpanded ? 270 : 90).setDuration(150).start();
+            });
+            list.addView(toggle, Ui.fill());
+            list.addView(satisfiedList, Ui.fill());
+        }
+        readinessCard.addView(list, ui.top(Ui.fill(), 8));
+    }
+
+    /** 卡片头部：图标 + 小标签/标题/说明 + 右侧状态胶囊。 */
+    private LinearLayout header(int icon, int badgeBg, int badgeFg, String label, String title, TextView subtitle, TextView pill) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.TOP);
+        row.addView(ui.badge(icon, badgeBg, badgeFg));
+        LinearLayout texts = ui.column();
+        TextView labelView = ui.label(label);
+        labelView.setTextColor(ui.palette.textTertiary);
+        texts.addView(labelView);
+        texts.addView(Ui.singleLine(ui.text(title, 19, ui.palette.text, true)), ui.top(Ui.fill(), 5));
+        texts.addView(Ui.singleLine(subtitle), ui.top(Ui.fill(), 5));
+        row.addView(texts, ui.start(Ui.weight(), 14));
+        if (pill != null) {
+            row.addView(pill, ui.start(Ui.wrap(), 8));
+        }
+        return row;
+    }
+
+    private LinearLayout noticeRow(int icon, int color, int background, String text) {
+        LinearLayout row = ui.row();
+        row.setBackground(ui.pressable(background, 16));
+        row.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        row.setClickable(true);
+        row.addView(ui.icon(icon, 20, color));
+        TextView label = ui.text(text, 14, ui.palette.text, false);
+        row.addView(label, ui.start(Ui.weight(), 12));
+        row.addView(ui.icon(R.drawable.ic_chevron_right, 18, ui.palette.textTertiary));
+        return row;
+    }
+
+    /** 每秒刷新：运行时长、链路延迟等不触发重建的文字。 */
+    private void updateLiveTexts() {
+        if (state == null) {
+            return;
+        }
+        JSONObject link = state.optJSONObject("link");
+        if (pcSubtitle != null && link != null) {
+            String linkState = link.optString("state", "idle");
+            JSONObject transport = link.optJSONObject("transport");
+            if ("online".equals(linkState)) {
+                String remote = transport != null ? transport.optString("remote") : "";
+                Object rtt = link.opt("rtt_ms");
+                pcSubtitle.setText(remote + (rtt instanceof Number ? " · 延迟 " + rtt + " ms" : ""));
+            } else if (link.optBoolean("configured")) {
+                pcSubtitle.setText(link.optString("endpoint").replace("nl+tcp://", "") + " · 已尝试 " + link.optInt("attempts") + " 次");
+            } else {
+                pcSubtitle.setText("手机与电脑需在同一局域网");
+            }
+        }
+        JSONObject game = state.optJSONObject("game");
+        if (gameSubtitle != null && game != null) {
+            gameSubtitle.setText(describeGame(game));
+        }
+    }
+
+    private static String describeGame(JSONObject game) {
+        String phase = game.optString("phase", "none");
+        String world = game.optString("world_name", "");
+        long started = game.optLong("started_at");
+        switch (phase) {
+            case "launching": return "等待游戏进程启动";
+            case "loading": return world.isEmpty() ? "引擎已启动" : world;
+            case "reattaching": return "后台服务刚刚重启";
+            case "in_world": return world + " · 已运行 " + Format.duration(System.currentTimeMillis() - started);
+            default: {
+                JSONObject exit = game.optJSONObject("exit");
+                if (exit == null) {
+                    return "游戏只在 AI 需要时运行";
+                }
+                return "上次" + Format.exitReason(exit) + " · " + Format.ago(exit.optLong("at"));
+            }
+        }
+    }
+
+    private static boolean isAbnormal(String reason) {
+        return "died".equals(reason) || "lost".equals(reason) || "failed_to_start".equals(reason);
+    }
+
+    // ---- 操作 ----------------------------------------------------------------
+
+    private void launchGame() {
+        busy = true;
+        gameKey = null;
+        onState(state);
+        client.call(service -> service.launchGame("{}"), result -> {
+            busy = false;
+            gameKey = null;
+            if (!result.optBoolean("ok")) {
+                showError("无法启动游戏", result);
+            }
+            onState(state);
+        });
+    }
+
+    private void stopGame() {
+        busy = true;
+        gameKey = null;
+        onState(state);
+        client.call(service -> service.stopGame(), result -> {
+            busy = false;
+            gameKey = null;
+            onState(state);
+        });
+    }
+
+    private void confirmDisconnect() {
         new AlertDialog.Builder(this)
-                .setTitle("使用已安装的 dev 版运行游戏？")
-                .setMessage("NetherLink 将在自己的进程中加载以下应用的代码、资源和原生库，不会修改或复制它：\n\n"
-                        + runtime.packageName + "\n版本 " + runtime.versionName
-                        + "\n签名 SHA-256\n" + runtime.signerSha256
-                        + "\n\n版本或签名变化后需要重新确认。")
-                .setPositiveButton("确认", (dialog, which) -> {
-                    DevRuntime.confirm(this, runtime);
-                    refresh();
-                })
+                .setTitle("断开电脑？")
+                .setMessage("断开后手机不再自动连接这台电脑，需要重新配对才能恢复。")
                 .setNegativeButton("取消", null)
+                .setPositiveButton("断开", (dialog, which) -> client.call(service -> {
+                    service.disconnectPc();
+                    return "{\"ok\":true}";
+                }, null))
                 .show();
     }
 
-    private void launchGame() {
-        // 重新解析，避免使用过期路径或未确认的运行时；真正的检查与启动在 AgentService（:agent 进程）中完成
-        refresh();
-        if (runtime == null || !runtime.supported || !DevRuntime.isConfirmed(this, runtime)) {
+    /** 主操作扫码，旁边是手动输入。 */
+    private LinearLayout scanActions(String label) {
+        LinearLayout row = ui.row();
+        TextView scan = ui.button(label, Ui.ButtonStyle.FILLED, v -> openScanner());
+        android.graphics.drawable.Drawable icon = getDrawable(R.drawable.ic_scan);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(ui.palette.onAccent);
+            icon.setBounds(0, 0, ui.dp(20), ui.dp(20));
+            scan.setCompoundDrawables(icon, null, null, null);
+            scan.setCompoundDrawablePadding(ui.dp(8));
+        }
+        row.addView(scan);
+        row.addView(ui.button("手动输入", Ui.ButtonStyle.TEXT, v -> openPairing(null, true)), ui.start(Ui.wrap(), 8));
+        return row;
+    }
+
+    private void openScanner() {
+        startActivityForResult(new Intent(this, ScannerActivity.class), REQUEST_SCAN);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_SCAN) {
             return;
         }
-        Intent intent = new Intent(AgentService.ACTION_LAUNCH_GAME)
-                .putExtra(AgentService.EXTRA_ENGINE_PARAMS, paramsInput.getText().toString());
-        if (debugWorldId != null) {
-            intent.putExtra(AgentService.EXTRA_WORLD_ID, debugWorldId);
-        }
-        if (debugScript != null) {
-            intent.putExtra(AgentService.EXTRA_DEBUG_SCRIPT, debugScript);
-        }
-        AgentService.start(this, intent);
-    }
-
-    private String readLatestSession() {
-        File sessions = getExternalFilesDir("sessions");
-        File[] dirs = sessions == null ? null : sessions.listFiles(File::isDirectory);
-        if (dirs == null || dirs.length == 0) {
-            return "（还没有启动记录）";
-        }
-        Arrays.sort(dirs, (a, b) -> b.getName().compareTo(a.getName()));
-        File log = new File(dirs[0], "bootstrap.jsonl");
-        StringBuilder text = new StringBuilder(dirs[0].getAbsolutePath()).append('\n');
-        if (!log.isFile()) {
-            return text.append("（没有 bootstrap.jsonl：游戏进程可能尚未启动）").toString();
-        }
-        try {
-            String content = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
-            if (content.length() > MAX_LOG_CHARS) {
-                content = "…（只显示末尾）\n" + content.substring(content.length() - MAX_LOG_CHARS);
-            }
-            return text.append(content).toString();
-        } catch (IOException e) {
-            return text.append("读取失败：").append(e).toString();
+        if (resultCode == RESULT_OK && data != null) {
+            openPairing(data.getStringExtra(ScannerActivity.EXTRA_RESULT), false);
+        } else if (resultCode == ScannerActivity.RESULT_MANUAL) {
+            openPairing(null, true);
         }
     }
 
-    private static String agentDescription() {
-        try {
-            return "libnetherlink_agent " + NativeAgent.version() + " (" + NativeAgent.abi() + ")";
-        } catch (UnsatisfiedLinkError error) {
-            return "原生库加载失败：" + error.getMessage();
-        }
+    /** 连接页负责连接过程与结果展示（扫码结果在那里直接连接）。 */
+    private void openPairing(String pairingUri, boolean manual) {
+        startActivity(new Intent(this, OnboardingActivity.class)
+                .putExtra(OnboardingActivity.EXTRA_STEP, OnboardingActivity.STEP_CONNECT)
+                .putExtra(OnboardingActivity.EXTRA_PAIRING_URI, pairingUri)
+                .putExtra(OnboardingActivity.EXTRA_MANUAL, manual));
     }
 
-    private TextView monospace() {
-        TextView view = new TextView(this);
-        view.setTypeface(Typeface.MONOSPACE);
-        view.setTextSize(12);
-        view.setPadding(0, dp(8), 0, dp(8));
-        return view;
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+    private void showError(String title, JSONObject result) {
+        JSONObject error = result.optJSONObject("error");
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(error != null ? error.optString("message") : "未知错误")
+                .setPositiveButton("知道了", null)
+                .show();
     }
 }
