@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 与 dev 版 res/xml/filepaths.xml 一致：CocosWebView.initPath 通过 ${applicationId}.provider 生成 URI。 -->
+<paths>
+    <external-path name="files_root" path="Android/data/dev.netherlink/" />
+    <external-path name="external_storage_root" path="." />
+    <root-path name="files" path="." />
+</paths>

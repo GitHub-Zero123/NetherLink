@@ -10,6 +10,7 @@ compile_commands.json
 # Android
 /android/**/build/
 /android/.gradle/
+/android/**/.cxx/
 /android/local.properties
 # 本机专用资料：dev 版 APK、解包结果等，体积大且有版权，绝不入库
 /local/

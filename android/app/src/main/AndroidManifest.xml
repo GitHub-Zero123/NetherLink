@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 游戏协议只走本机回环；M1 起 agent 与 PC 的链路也需要网络 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- dev 版推送 SDK 会校验 ${applicationId}.permission.ngpush；与 dev 版声明保持一致 -->
+    <permission
+        android:name="${applicationId}.permission.ngpush"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.ngpush" />
+
+    <!-- Android 11+ 包可见性：只声明 dev 版一个包，不需要 QUERY_ALL_PACKAGES -->
+    <queries>
+        <package android:name="com.netease.mctest" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:appComponentFactory="dev.netherlink.game.GameComponentFactory"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="@string/app_name"
+        android:largeHeap="true">
+
+        <!--
+            dev 版 SDK 通过 PackageManager.getApplicationInfo(宿主包名, GET_META_DATA) 读取 application 级 meta-data，
+            缺失时 metaData 为 null 并直接崩溃（SdkNetease.init）。这里只声明不含凭据的项；
+            product_id、client_key 等网易应用凭据不写入本仓库。
+        -->
+        <meta-data android:name="netease_mpay_remove_permission_list" android:value="" />
+        <meta-data android:name="uni_module_deviceInfo" android:value="deviceInfo" />
+        <meta-data android:name="com.netease.mpay.support.EnterGame" android:value="true" />
+        <meta-data android:name="NotifyActivityName" android:value="com.mojang.minecraftpe.MainActivity" />
+        <meta-data android:name="android.max_aspect" android:value="3" />
+        <meta-data android:name="android.notch_support" android:value="true" />
+
+        <activity
+            android:name=".app.LauncherActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.DayNight">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            游戏 Activity：类名与 dev 版一致，实际由 GameComponentFactory 实例化为
+            dev.netherlink.game.NlGameActivity（继承 dev 版 MainActivity 的薄子类）。
+            主题使用平台资源，避免与 dev 版的 0x7f 资源 ID 冲突。
+        -->
+        <activity
+            android:name="com.mojang.minecraftpe.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale|touchscreen"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:process=":game"
+            android:resizeableActivity="true"
+            android:screenOrientation="sensorLandscape"
+            android:taskAffinity="${applicationId}.game"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="minecraftpe" />
+        </activity>
+
+        <!-- dev 版 CocosWebView 需要的 ${applicationId}.provider，见 HostFileProvider -->
+        <provider
+            android:name="dev.netherlink.game.HostFileProvider"
+            android:authorities="${applicationId}.provider"
+            android:exported="false"
+            android:grantUriPermissions="true"
+            android:process=":game">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/nl_file_paths" />
+        </provider>
+
+        <!--
+            以下组件按 dev 版原名声明，只为通过其 SDK 的 Manifest 校验；
+            GameComponentFactory 把它们实例化为 InertComponents 中的空实现。
+        -->
+        <service
+            android:name="com.netease.pushservice.PushService"
+            android:exported="false"
+            android:process=":PushService">
+            <intent-filter>
+                <action android:name="com.netease.push.action.service.PUSHSERVICE3" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name="com.mojang.minecraftpe.mcPushClientReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.netease.push.action.client.MESSAGE" />
+                <action android:name="com.netease.push.action.client.NEWID" />
+                <action android:name="com.netease.push.action.client.METHOD" />
+                <action android:name="com.netease.push.action.client.CHANNLE_NOTI_CLICK" />
+                <action android:name="com.netease.push.action.client.SAVE_TOKEN" />
+                <action android:name="com.netease.push.action.client.CALLBACK_TOKEN" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

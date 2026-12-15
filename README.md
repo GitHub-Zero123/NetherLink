@@ -14,7 +14,7 @@
 | `nl_link`：端点 URI、传输接口、注册表、远程中转占位（返回 `transport_not_available`） | 完成；TCP 传输在 M1 |
 | `nlk`：命令表、`--json` 输出契约、退出码、`version` / `schema` / `guide` / `help` | 完成；其余命令声明为 planned |
 | `nl_spike_safaia_capture`：Safaia 抓包验证工具（Windows / Android） | 完成，见 [tools/spike](tools/spike/README.md) |
-| 安卓宿主 App（`:agent` / `:game`） | 未开始 |
+| 安卓宿主 App：待命页、运行时检测与确认、`:game` 原地加载 dev 版（薄子类）、启动证据记录 | 完成，待真机验证；`:agent` 在 M1 |
 
 ## 构建
 
@@ -34,3 +34,13 @@ cmake --build --preset android-arm64-release
 ```powershell
 .\build\x64-msvc-debug\src\host\cli\nlk.exe schema --json
 ```
+
+Android 宿主（JDK 17，Android SDK 35；Gradle 8.11.1 + AGP 8.7.3）：
+
+```powershell
+cd android
+.\gradlew.bat assembleDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+手机上需要预先安装 dev 版（`com.netease.mctest`，目前适配 3.10.100.301421）。验证步骤见 [docs/spike-results.md](docs/spike-results.md)。

@@ -54,6 +54,9 @@ add_subdirectory(src/link)
 
 if(NETHERLINK_SIDE STREQUAL "host")
     add_subdirectory(src/host/cli)
+else()
+    add_subdirectory(src/agent)
+    add_subdirectory(src/game_bridge)
 endif()
 
 if(NETHERLINK_BUILD_SPIKES)

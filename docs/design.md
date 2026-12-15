@@ -243,9 +243,15 @@ class TransportRegistry;
 1. 在 Manifest 中声明 `<queries><package android:name="com.netease.mctest"/></queries>`（Android 11+ 的包可见性），**不需要** `QUERY_ALL_PACKAGES`。
 2. 运行时读取 `ApplicationInfo`，拿到 `sourceDir`（base.apk）、`nativeLibraryDir` 和 `versionCode`。
 3. **版本固定**：只接受已适配的 versionCode，不认识的版本明确报错（`runtime_version_unsupported`），不尝试运行。
-4. 代码与资源：优先用 `createPackageContext(pkg, CONTEXT_INCLUDE_CODE | CONTEXT_IGNORE_SECURITY)` 拿到它的 ClassLoader 和资源；不行再退回 mcpywrap 的做法，用独立 ClassLoader 加上 `AssetManager` 指向 `sourceDir`。
-5. 原生库直接从 `nativeLibraryDir` 按绝对路径 `System.load`。
-6. **首次使用时向用户确认**：显示检测到的包名、版本和签名证书摘要，用户确认后记录下来。之后签名或版本变化时需要重新确认。这里的"授权"是指这一步用户确认，不是 Android 运行时权限。
+4. **代码（已实现，`android/`）**：`AppComponentFactory` 拦截 Manifest 中声明的 `com.mojang.minecraftpe.MainActivity`，构造游戏类加载器 `DexClassLoader([NetherLink base.apk, dev base.apk(+splits)], 父 = 平台加载器)`，实例化 **`NlGameActivity extends com.mojang.minecraftpe.MainActivity`**。这个薄子类只负责资源、`getClassLoader` 和生命周期证据，其余全部沿用 dev 版自己的实现。
+   - 与 mcpywrap 的区别：mcpywrap 用 903 行的类**整体替换** `MainActivity`，并给几百个 native 回调写桩；薄子类只覆盖几个方法，对版本变化不敏感得多。
+   - 依据：dex 分析显示 dev 版 `MainActivity` 是 public、继承 `GameActivity`、`onCreate` 为 public，且没有 final 方法。
+   - 我们的 APK 不带 AndroidX，避免和 dev 版自带的 AndroidX 同名冲突。
+5. **资源**：`NlGameActivity.attachBaseContext` 用 `ResourcesLoader`（API 30+）加载 dev 版 APK 的资源。
+6. **原生库**：游戏类加载器的库搜索路径为 dev 版的 `nativeLibraryDir`。dev 版 `MainActivity` 的静态初始化会自己 `System.loadLibrary`（`c++_shared`、`HttpClient.Android`、`PlayFabMultiplayer`、`fmod`、`minecraftpe`）。每次启动都在全新的 `:game` 进程中进行，因为同一进程里引擎库不能被第二个类加载器再加载一次。
+7. **跳过网易 SDK、离线进世界（已在模拟器上验证）**：dev 版每次启动都要接受用户协议并登录网易账号，不适合自动化。薄子类覆盖 `unisdkInit()`（不初始化 SDK），覆盖 `setRuntimeMsg()` 识别 `engineIsReady`，覆盖 `tick()` 驱动 `OfflineLauncher`：经 dev 版引擎导出的 `nativeJsCall`（Python 桥，由 `libnetherlink_game.so` 在游戏类加载器的 namespace 内 `dlsym` 取得）执行 `InitOfflinePlayer` + `set_offline_start` + `play_world`。Safaia 在这种模式下照常工作。
+8. **宿主 Manifest 与 dev 版对齐**：targetSdk 28；按 dev 版原名声明 SDK 会校验的组件（`PushService` 等，实例化为空实现）、FileProvider、不含凭据的 application meta-data。细节见 spike-results #8。
+9. **首次使用时向用户确认**：显示检测到的包名、版本和签名证书摘要，用户确认后记录下来。之后签名或版本变化时需要重新确认。这里的"授权"是指这一步用户确认，不是 Android 运行时权限。
 
 dev 版更新后路径会变，所以每次启动都重新解析，不缓存绝对路径。不复制 2 GiB 资源，也不需要存储权限。
 
