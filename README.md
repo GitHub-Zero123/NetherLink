@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="#构建您的-ai-时代工作流">AI 工作流</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#第一次调试">第一次调试</a> ·
   <a href="#同步与热重载">同步与热重载</a> ·
@@ -19,6 +20,20 @@ NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod�
 - **同步 Mod**：只上传有变化的文件。只改行为包里的 Python 时，热重载已加载的模块；资源变化时自动重进存档。
 - **排查问题**：分别在客户端和服务端执行 Python，查看返回值、日志和异常堆栈，把游戏截图保存到电脑。
 - **复现与回归**：为不同 Mod 指定测试存档，重复运行用例。命令支持 `--json`，方便脚本、Codex 和 Claude Code 读取结果。
+
+## 构建您的 AI 时代工作流
+
+用 Codex 或 Claude Code 开发 Mod 时，我们推荐搭配 MCDK Assistant 和 MCDK：**先查文档，在 PC 上快速调试，再到安卓上验证**。NetherLink 也可以独立使用。
+
+| 开发阶段 | 推荐工具 | 能做什么 |
+| --- | --- | --- |
+| 写代码前查资料 | **[MCDK Assistant](https://github.com/GitHub-Zero123/mcdk-assistant)** | 通过 MCP 让 AI 检索网易 ModAPI 文档、查找原版资源、审查 Python 代码。推荐从轻量版 `mcdk-asst-lite` 开始。 |
+| 在 PC 上快速调试 | **[MCDK（MCDevTool）](https://github.com/GitHub-Zero123/MCDevTool)** | 用 `mcdk` 启动本地测试世界、挂载 Mod，支持 Python 热更新和 JSON UI 热重载。 |
+| 在安卓上复测 | **[NetherLink](#快速上手)** | 用 `nlk` 同步同一份 Mod，执行测试、读取日志、截图，排查只在安卓端出现的问题。 |
+
+配置好三款工具后，可以这样给 AI 布置任务：
+
+> 这个按钮在 PC 上正常，手机上却点不动。先用 MCDK Assistant 查 JSON UI 文档，检查按钮的触摸区域和遮挡关系。修改后用 MCDK 在 PC 上验证布局，再用 NetherLink 同步到安卓测试存档。我会在手机上点一次按钮，请对照截图和事件日志判断问题是否解决。
 
 ## 快速上手
 
