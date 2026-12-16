@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [验证记录](spike-results.md)
 
-要跟着首页完成第一次调试，只需要 **Windows 控制台**和 **Android APK**。构建过程不需要游戏 APK；在安卓设备上启动游戏时才需要已适配的《我的世界测试版》。
+要跟着首页完成第一次调试，需要 **Windows 命令行工具 `nlk.exe`** 和 **Android APK**。构建过程不需要游戏 APK；在安卓设备上启动游戏时才需要已适配的《我的世界测试版》。
 
 ## 准备源码
 
@@ -12,16 +12,23 @@
 git submodule update --init --recursive
 ```
 
-## Windows 控制台
+## Windows 命令行工具
 
 安装 Visual Studio 2022 或更新版本的 C++ 桌面开发工具、CMake 3.24+ 和 Ninja。在已加载 MSVC x64 环境的终端（例如 **x64 Native Tools Command Prompt**）中，从仓库根目录执行：
 
 ```powershell
 cmake --preset x64-msvc-debug
-cmake --build --preset x64-msvc-debug --target nl_link_console
+cmake --build --preset x64-msvc-debug --target nlk
 ```
 
-产物：`build\x64-msvc-debug\tools\dev\nl_link_console.exe`。首页的 PowerShell 示例从这个文件所在目录运行。
+产物：`build\x64-msvc-debug\src\host\cli\nlk.exe`。在仓库根目录打开 PowerShell，执行以下命令即可在当前终端使用首页的 `nlk` 示例：
+
+```powershell
+$env:Path = "$(Resolve-Path .\build\x64-msvc-debug\src\host\cli);$env:Path"
+nlk version
+```
+
+如果希望在其他终端或 AI 工具中使用 `nlk`，将 `nlk.exe` 所在目录加入用户的 `PATH`，再重新打开终端或工具。
 
 ## Android APK
 

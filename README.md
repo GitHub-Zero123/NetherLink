@@ -9,100 +9,144 @@
 <p align="center">
   <a href="#快速上手">快速上手</a> ·
   <a href="#第一次调试">第一次调试</a> ·
-  <a href="#常见问题">常见问题</a> ·
-  <a href="docs/build.md">从源码构建</a>
+  <a href="#同步与热重载">同步与热重载</a> ·
+  <a href="#自动化测试">自动化测试</a> ·
+  <a href="#常见问题">常见问题</a>
 </p>
 
-NetherLink 把 Windows 终端连到网易《我的世界》的安卓开发版。你可以在游戏运行时，分别向**客户端**和**服务端**发送 Python 代码。返回值、打印输出和异常堆栈都以 JSON 返回，方便你直接查看，也方便 Codex、Claude Code 等 AI 助手分析。
+NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod。游戏跑在安卓手机或模拟器上。你在电脑上改完脚本，运行一次 `nlk sync`，就能在游戏里验证改动。
 
-比如，玩家明明进了世界，服务端却没触发预期事件。你可以当场对比两端的世界 ID、查看服务端的玩家列表，不必为了加一句 `print` 重启游戏。
-
-> [!NOTE]
-> **开发预览版** · 已在 Android 15 模拟器上验证离线进世界和双端 Python 调试，真机仍待验证。当前使用 `nl_link_console` 连接，正式的 `nlk` 配对、Mod 同步和热重载还未开放。
+- **同步 Mod**：只上传有变化的文件。只改行为包里的 Python 时，热重载已加载的模块；资源变化时自动重进存档。
+- **排查问题**：分别在客户端和服务端执行 Python，查看返回值、日志和异常堆栈，把游戏截图保存到电脑。
+- **复现与回归**：为不同 Mod 指定测试存档，重复运行用例。命令支持 `--json`，方便脚本、Codex 和 Claude Code 读取结果。
 
 ## 快速上手
 
-### 1. 准备游戏和工具
+### 1. 准备电脑和安卓设备
 
-| 你需要 | 要求 |
+| 环境 | 需要准备 |
 | --- | --- |
-| 电脑 | Windows x64，运行 `nl_link_console.exe` |
-| 安卓设备 | Android 11 或更高版本，支持 `arm64-v8a`。没有手机也可以用支持 ARM64 转译的 Android 模拟器 |
-| 游戏 | 在安卓端预装网易《我的世界测试版》**3.10.100.301421**（`com.netease.mctest`） |
-| NetherLink | 在同一台安卓设备安装 `app-debug.apk`。两个工具都可以[从源码构建](docs/build.md) |
+| Windows x64 | `nlk.exe`，将它所在的目录加入 `PATH` |
+| 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装 NetherLink 的 `app-debug.apk` |
+| 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》**3.10.100.301421**（`com.netease.mctest`） |
 
-NetherLink 不包含游戏本体，也不会下载或修改已安装的游戏。打开安卓端，按向导确认游戏版本、设置后台运行权限，停在「连接电脑」这一步。
+[从源码构建 Windows 工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
 
-### 2. 连接电脑
-
-在 `nl_link_console.exe` 所在目录打开 PowerShell。按设备类型选择一种方式，运行后保持窗口打开。
-
-**本机 Android Studio 模拟器** · 安卓端的电脑地址填 `10.0.2.2:47100`。
-
-```powershell
-.\nl_link_console.exe
-```
-
-**同一局域网内的手机** · 地址填电脑的局域网 IPv4 地址加端口，例如 `192.168.1.10:47100`。
-
-```powershell
-.\nl_link_console.exe --listen nl+tcp://0.0.0.0:47100
-```
-
-在安卓端展开「手动输入地址和连接码」，填入对应的地址和终端里 `token` 后面的连接码。点击「连接」，看到终端输出 `device_online` 后，点击「完成」。
+### 2. 首次配对
 
 > [!WARNING]
-> 当前调试连接尚未加密。只在可信的专用网络中使用，不要公开连接码或把端口转发到公网。
+> 当前调试连接尚未加密，配对的电脑可以在游戏中执行代码。只在可信的局域网中使用，不要分享二维码、配对码或将端口开放到公网。
 
-### 3. 进入测试世界
+让手机和电脑接入同一局域网。打开安卓端 NetherLink，按向导确认游戏版本、设置后台运行权限。在电脑的 PowerShell 中运行：
 
-在 NetherLink 主页点击「启动游戏」。首次启动会创建离线世界 **NetherLink Test**，之后会进入同一个存档。等游戏画面出现后，就可以在电脑上调试了。
+```powershell
+nlk pair
+```
+
+在安卓端「连接电脑」页面扫描电脑弹窗中的二维码，或输入下方的 **6 位配对码**。配对码 5 分钟内有效。看到「已连接」后，点击「完成」。
+
+`nlk pair` 打开窗口后会立即返回退出码 `10`，表示等待你在安卓端操作。配对成功后设备会记住这台电脑，以后会自动重连，不需要手动启动后台服务。
+
+### 3. 启动测试世界
+
+```powershell
+nlk devices
+nlk launch --reuse
+nlk status
+```
+
+首次启动会创建默认离线存档 `netherlink_test`。`nlk launch --reuse` 会等到进入世界才返回；游戏已在运行时不会重复启动。看到 `nlk status` 中的 `phase` 为 `in_world` 就可以调试。测试时请保持设备解锁、游戏在前台。
 
 ## 第一次调试
 
-回到刚才的控制台，粘贴下面这行并按回车。看到 `result.in_world` 为 `true`，说明游戏已进入世界。
+玩家明明进了世界，服务端却没触发预期事件？先对比两端的世界 ID，再看服务端的玩家列表。不需要先安装自己的 Mod。
 
-```json
-{"method":"game.ping"}
+```powershell
+nlk exec --side client -c "import mod.client.extraClientApi as c; _result = c.GetLevelId()"
+nlk exec --side server -c "import mod.server.extraServerApi as s; _result = s.GetLevelId()"
+nlk exec --side server -c "s.GetPlayerList()"
 ```
 
-接下来对比两端看到的世界 ID。将下面的请求**逐行**粘贴到控制台，前两行分别导入两端的 ModSDK，后两行调用同一个接口。
+前两条命令应返回相同的世界 ID。客户端和服务端分别保留各自的变量，所以第三条可以直接使用服务端刚导入的 `s`。表达式直接返回值，多条语句用 `_result` 指定返回值；多行脚本用 `-f` 传入文件。
 
-```jsonl
-{"method":"game.exec","params":{"side":"client","code":"import mod.client.extraClientApi as c"}}
-{"method":"game.exec","params":{"side":"server","code":"import mod.server.extraServerApi as s"}}
-{"method":"game.exec","params":{"side":"client","code":"c.GetLevelId()"}}
-{"method":"game.exec","params":{"side":"server","code":"s.GetLevelId()"}}
+```powershell
+nlk logs --limit 50                  # 最近 50 行游戏日志
+nlk shot -o .\game.png               # 把当前游戏画面保存到电脑
+nlk exec --side server -c "s.GetPlayerList()" --json
 ```
 
-后两次返回的 `result.value` 都应该是 `"netherlink_test"`。接着试试列出服务端的在线玩家：
+JSON 输出将返回值、打印输出和异常分开放在 `data.value`、`data.stdout`、`data.exception`。Python 抛异常时退出码为 `6`，即使外层 `ok` 为 `true`，也要检查 `data.exception.traceback`。
 
-```json
-{"method":"game.exec","params":{"side":"server","code":"s.GetPlayerList()"}}
+## 同步与热重载
+
+假设 `.\mods\MyMod` 里有一个行为包和一个资源包，各自包含 `manifest.json`。也可以直接指定单个包目录。下面为这个 Mod 准备一个独立的创造模式超平坦存档：
+
+```powershell
+nlk world create mymod --type flat --mode creative
+nlk sync .\mods\MyMod --world mymod --dry-run
 ```
 
-同一次游戏会话中，每一端都会记住自己导入的模块，所以这里可以直接用上一步的 `s`。表达式会直接返回值；执行多条语句时，把想取回的值赋给 `_result`。
+> [!IMPORTANT]
+> 同步会用本次目录里的包**替换目标存档启用的整套包**，并删除已从本地移除的同步文件。需要同时启用行为包和资源包时，请同步它们的父目录。先用 `--dry-run` 确认变更。
 
-- **看输出**：`result.stdout` 和 `result.stderr` 记录脚本的输出。
-- **查异常**：如果 `result.ok` 为 `false`，查看 `result.exception.traceback`。最外层的 `ok` 只表示请求是否成功。
+确认后执行同步，再进入存档。切换存档会结束之前的游戏会话，第一次进入时才会生成新世界。
+
+```powershell
+nlk sync .\mods\MyMod --world mymod
+nlk launch --world mymod --reuse
+```
+
+之后每次保存改动，重新运行上面的 `nlk sync` 即可。无需重新打包，也不用每次都执行 `launch`。
+
+| 改动 | 默认处理方式 |
+| --- | --- |
+| 只修改或新增行为包里的 `.py` | 热重载已加载的相关模块，不退出世界 |
+| 修改资源、`manifest.json`，删除文件或增删包 | 刷新资源并重新进入存档 |
+| 没有改动 | 不重载 |
+| 游戏不在目标存档中 | 只同步，下次进入时加载 |
+
+不指定 `--world` 时，`nlk sync` 默认同步到当前存档，游戏未运行时则同步到 `netherlink_test`。用 `nlk world list` 可以查看各存档启用的包。需要重新执行初始化逻辑时，运行 `nlk reload world` 重进存档。
+
+## 自动化测试
+
+在电脑上新建 `check_players.py`，检查服务端是否能看到玩家：
+
+```python
+import _netherlink as nl
+import mod.server.extraServerApi as server
+
+players = server.GetPlayerList()
+nl.test('player_joined', len(players) > 0, players=len(players))
+nl.test_done()
+```
+
+保持游戏在世界中，运行：
+
+```powershell
+nlk test .\check_players.py --repeat 3 --json
+```
+
+默认在服务端执行。查看 `data.summary` 获取汇总，`data.runs` 里有每轮结果。异步测试要在最后一个回调里调用 `nl.test_done()`，否则命令会一直等到超时。
+
+调试结束后，运行 `nlk stop` 关闭游戏。下次用 `nlk launch --world mymod --reuse` 回到这个存档。
 
 ## 常见问题
 
-**没有安卓手机，可以只用电脑吗？**
+**没有安卓手机也能用吗？**
 
-可以。已验证的环境是 Android Studio 的 Android 15（API 35）Google APIs x86_64 模拟器，镜像支持 ARM64 转译。游戏仍运行在安卓环境里，不需要安装 PC 版或 MCDK。
+可以。已验证的环境是 Android Studio 的 Android 15（API 35）Google APIs x86_64 模拟器，镜像支持 ARM64 转译。模拟器里选「输入配对码」；如果找不到电脑，可手填 `10.0.2.2:47100`。
 
-**向导提示扫码，为什么电脑没有二维码？**
+**手机找不到电脑怎么办？**
 
-当前控制台使用手动连接。默认等待设备 120 秒，如果看到 `no_device`，重新运行命令并使用新连接码。真机还要确认手机能访问电脑，且 Windows 防火墙允许该程序在专用网络中通信。
+确认两端在同一局域网，Windows 防火墙允许 `nlk.exe` 在专用网络中通信。也可以在「输入配对码」下手填配对窗口显示的电脑地址。配对码过期后重新运行 `nlk pair`。
 
-**电脑已连接，为什么还不能执行代码？**
+**手机主页的「开发者调试」和 `nlk launch` 有什么区别？**
 
-`device_online` 只表示安卓端已连接。遇到 `game_not_running`，先启动游戏并等待引擎加载；遇到 `game_world_not_ready`，等进入世界后再执行服务端代码。
+`nlk launch` 启动离线测试世界，适合从电脑同步本地 Mod。手机上的「开发者调试 → 启动 dev 版」打开原版测试应用，供开发者登录后用悬浮控制台调试已发布的 Mod。切换前先用 `nlk stop` 结束电脑启动的游戏。原版应用登录后的控制台连接仍待验证。
 
 ## 更多文档
 
+- [AI Agent 使用说明](docs/agents.md) · 也可运行 `nlk guide`；用 `nlk schema --json` 查看当前版本可用的命令
 - [构建与测试](docs/build.md) · 编译 Windows 工具和 Android APK
-- [AI Agent 使用说明](docs/agents.md) · 面向 Codex、Claude Code 等工具的 `nlk` 命令约定，以当前版本的 `available` 为准
-- [验证记录](docs/spike-results.md) · 测试环境、已验证的行为和限制
-- [设计文档](docs/design.md) · 架构和开发计划
+- [验证记录](docs/spike-results.md) · 早期原型的测试环境与结果
+- [设计文档](docs/design.md) · 架构、实现细节与开发计划
