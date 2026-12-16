@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 主题图标只使用透明度，用镂空保留终端和传送门。 -->
+    <path android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,24 L81,37.5 L54,51 L27,37.5 Z M26,40.5 L52.5,53.75 V83.25 L26,70 Z M31,48.5 L34.6,50.3 L41,61.5 L34.6,66.3 L31,64.5 L37.4,59.7 Z M43,67.5 L51,71.5 L51,75 L43,71 Z M55.5,53.75 L82,40.5 V70 L76,73 V49 L61.5,56.25 V80.25 L55.5,83.25 Z M65,58 L72.5,54.25 V74.75 L65,78.5 Z" />
+</vector>

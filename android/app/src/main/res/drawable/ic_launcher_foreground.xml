@@ -1,27 +1,119 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 应用图标前景：显示器加叠在右下角的手机，与 PC 配对窗口的标志一致 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M37,38h30a4,4 0 0 1 4,4v20a4,4 0 0 1 -4,4H37a4,4 0 0 1 -4,-4V42a4,4 0 0 1 4,-4z M52,66v7 M44,73h16"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="3.6" />
-    <path
-        android:fillColor="#FF1F5FD6"
-        android:pathData="M62,46h12a4,4 0 0 1 4,4v24a4,4 0 0 1 -4,4H62a4,4 0 0 1 -4,-4V50a4,4 0 0 1 4,-4z"
-        android:strokeColor="#FF1F5FD6"
-        android:strokeWidth="9" />
-    <path
-        android:fillColor="#FF1F5FD6"
-        android:pathData="M62,46h12a4,4 0 0 1 4,4v24a4,4 0 0 1 -4,4H62a4,4 0 0 1 -4,-4V50a4,4 0 0 1 4,-4z M66,72h4"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="3.6" />
+    <!-- 方块的轮廓和两侧暗面。 -->
+    <path android:fillColor="#161445" android:pathData="M54,24 L82,38 V70 L54,84 L26,70 V38 Z" />
+    <path android:pathData="M26,38 L54,52 L54,84 L26,70 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="26" android:startY="48"
+                android:endX="46" android:endY="74"
+                android:startColor="#1463AF"
+                android:endColor="#081439" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M54,52 L82,38 L82,70 L54,84 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54" android:startY="60"
+                android:endX="82" android:endY="68"
+                android:startColor="#210C56"
+                android:endColor="#6945CB" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#1682C7" android:pathData="M26,68 L54,82 L54,84 L26,70 Z" />
+    <path android:fillColor="#229DD0" android:pathData="M26,44 L28,45 L28,69 L26,68 Z" />
+    <path android:fillColor="#112961" android:pathData="M50,74 L54,76 L54,82 L50,80 Z" />
+    <path android:fillColor="#162952" android:pathData="M52,71 L54,72 L54,82 L52,81 Z" />
+    <path android:fillColor="#0F4691" android:pathData="M28,67 L34,70 L34,72 L28,69 Z" />
+    <path android:fillColor="#7E62FF" android:pathData="M54,82 L82,68 L82,70 L54,84 Z" />
+    <path android:fillColor="#7176FA" android:pathData="M80,45 L82,44 L82,68 L80,69 Z" />
+    <path android:fillColor="#4326A0" android:pathData="M54,72 L56,71 L56,81 L54,82 Z" />
+    <path android:fillColor="#553BC5" android:pathData="M76,67 L80,65 L80,69 L76,71 Z" />
+
+    <!-- 右侧：紫色传送门。 -->
+    <path android:pathData="M58,57 L78,47 L78,70 L58,80 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="58" android:startY="55"
+                android:endX="75" android:endY="70"
+                android:startColor="#6E4EFE"
+                android:endColor="#F189FF" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#DAD9FF" android:pathData="M58,57 L78,47 L78,49 L58,59 Z" />
+    <path android:fillColor="#BC9BFF" android:pathData="M58,59 L60,58 L60,72 L58,73 Z" />
+    <path android:pathData="M60,59 L76,51 L76,71 L60,79 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="61" android:startY="70"
+                android:endX="72" android:endY="51"
+                android:startColor="#C24BFF"
+                android:endColor="#5822C8" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M62,60 L74,54 L74,72 L62,78 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="62" android:startY="58"
+                android:endX="67" android:endY="76"
+                android:startColor="#391080"
+                android:endColor="#B446FE" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#5C23D7" android:pathData="M62,60 L74,54 L74,56 L62,62 Z" />
+    <path android:fillColor="#D078FF" android:pathData="M70,58 L72,57 L72,59 L70,60 Z" />
+    <path android:fillColor="#BB57FF" android:pathData="M62,72 L65,70.5 L65,76.5 L62,78 Z" />
+    <path android:fillColor="#A940FF" android:pathData="M71,61.5 L74,60 L74,66 L71,67.5 Z" />
+    <path android:fillColor="#FEEBFF" android:pathData="M66,62h2v2h2v2h-2v2h-2v-2h-2v-2h2Z" />
+    <path android:fillColor="#FFE6FF" android:pathData="M70,69 L72,68 L72,70 L70,71 Z" />
+    <path android:fillColor="#FFD2FF" android:pathData="M58,79 L78,69 L78,70.5 L58,80.5 Z" />
+
+    <!-- 左侧：终端提示符 >_，贴合左面的透视（横移 1、下沉 0.5）：> 用两段平滑笔画，_ 与面的上下边平行。 -->
+    <path android:fillColor="#EEFFFF" android:pathData="M31,48.5 L34.6,50.3 L41,61.5 L34.6,66.3 L31,64.5 L37.4,59.7 Z" />
+    <path android:fillColor="#43FFEF" android:pathData="M43,67.5 L51,71.5 L51,75 L43,71 Z" />
+
+    <!-- 方块边沿的像素高光。 -->
+    <path android:fillColor="#18B8CE" android:pathData="M26,38 L54,52 L54,58 L50,56 L50,54 L46,52 L46,56 L42,54 L42,52 L34,48 L34,46 L30,44 L30,46 L26,44 Z" />
+    <path android:fillColor="#6FFBFF" android:pathData="M26,38 L54,52 L54,54 L26,40 Z" />
+    <path android:fillColor="#23D9E1" android:pathData="M30,42 L34,44 L34,46 L30,44 Z" />
+    <path android:fillColor="#087DAE" android:pathData="M46,50 L50,52 L50,54 L46,52 Z" />
+    <path android:fillColor="#306CC8" android:pathData="M54,52 L82,38 L82,44 L78,46 L78,44 L72,47 L72,49 L66,52 L66,50 L60,53 L60,55 L54,58 Z" />
+    <path android:fillColor="#39DAF6" android:pathData="M54,52 L82,38 L82,40 L54,54 Z" />
+    <path android:fillColor="#1D9BE5" android:pathData="M66,48 L72,45 L72,49 L66,52 Z" />
+
+    <!-- 顶面。 -->
+    <path android:pathData="M54,24 L82,38 L54,52 L26,38 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="66" android:startY="30"
+                android:endX="40" android:endY="44"
+                android:startColor="#1BBDFA"
+                android:endColor="#5EFFF0" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#98FFFF" android:pathData="M54,24 L82,38 L80,39 L52,25 Z" />
+    <path android:fillColor="#A0FFEF" android:pathData="M54,24 L56,25 L28,39 L26,38 Z" />
+    <path android:fillColor="#A3FFF5" android:pathData="M32,37 L42,42 L38,44 L28,39 Z" />
+    <path android:fillColor="#28DEDE" android:pathData="M48,39 L54,42 L48,45 L42,42 Z" />
+    <path android:fillColor="#50EEEF" android:pathData="M50,44 L60,49 L54,52 L44,47 Z" />
+    <path android:fillColor="#24CBF0" android:pathData="M64,43 L68,45 L60,49 L56,47 Z" />
+    <path android:fillColor="#16B5F5" android:pathData="M66,38 L74,42 L68,45 L60,41 Z" />
+    <path android:fillColor="#65FFED" android:pathData="M56,31 L62,34 L58,36 L52,33 Z" />
+    <path android:fillColor="#31DCE9" android:pathData="M46,32 L50,34 L46,36 L42,34 Z" />
+    <path android:fillColor="#3EE8FF" android:pathData="M66,32 L72,35 L68,37 L62,34 Z" />
+    <path android:fillColor="#AEFFF4" android:pathData="M46,36 L48,37 L46,38 L44,37 Z" />
+    <path android:fillColor="#A4FFFE" android:pathData="M56,43 L58,44 L56,45 L54,44 Z" />
+    <path android:fillColor="#CBFFFF" android:pathData="M28,37 L56,51 L54,52 L26,38 Z" />
+    <path android:fillColor="#85FAFF" android:pathData="M80,37 L82,38 L54,52 L52,51 Z" />
 </vector>
