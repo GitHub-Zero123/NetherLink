@@ -654,6 +654,69 @@ class Runtime(object):
 
 
 # ---------------------------------------------------------------------------
+# 普通 .py 的导入器
+#
+# 安卓版只有网易的 McpImporter（sys.path_hooks），它只加载 .mcs（加密的字节码），
+# 所以 PC 同步来的、未打包的 Mod 脚本需要这个导入器。它只在行为包目录（sys.path 里
+# 含 behavior_packs 的条目，进世界时由引擎加入）中找 .py，找不到时交还给原有机制，
+# .mcs 照常由 McpImporter 加载。热更（xupdate / reload）会再次调用 load_module，
+# 在原模块对象上重新执行。
+
+class _PyImporter(object):
+    netherlink = True
+
+    def _locate(self, fullname):
+        relative = fullname.replace('.', '/')
+        for base in sys.path:
+            if not isinstance(base, basestring) or 'behavior_packs' not in base:
+                continue
+            package = os.path.join(base, relative, '__init__.py')
+            if os.path.isfile(package):
+                return package, True
+            module = os.path.join(base, relative + '.py')
+            if os.path.isfile(module):
+                return module, False
+        return None, False
+
+    def find_module(self, fullname, path=None):
+        return self if self._locate(fullname)[0] else None
+
+    def load_module(self, fullname):
+        path, is_package = self._locate(fullname)
+        if path is None:
+            raise ImportError('No module named %s' % fullname)
+        module = sys.modules.get(fullname)
+        created = module is None
+        if created:
+            module = types.ModuleType(fullname)
+            sys.modules[fullname] = module
+        module.__file__ = path
+        module.__loader__ = self
+        if is_package:
+            module.__path__ = [os.path.dirname(path)]
+            module.__package__ = fullname
+        else:
+            module.__package__ = fullname.rpartition('.')[0]
+        try:
+            with open(path, 'rb') as source:
+                code = compile(source.read(), path, 'exec')
+            exec code in module.__dict__
+        except BaseException:
+            if created:
+                sys.modules.pop(fullname, None)
+            raise
+        return sys.modules.get(fullname, module)
+
+
+def _install_importer():
+    for finder in sys.meta_path:
+        if getattr(finder, 'netherlink', False):
+            return False
+    sys.meta_path.append(_PyImporter())
+    return True
+
+
+# ---------------------------------------------------------------------------
 # 安装：同一进程只安装一次
 
 def _install(config):
@@ -669,7 +732,7 @@ def _install(config):
     sys.modules['_netherlink'] = module
     sources = module.RUNTIME.register_ticks()
     module.TICK_SOURCE = sources['tick_source']
-    result = {'installed': True, 'version': VERSION}
+    result = {'installed': True, 'version': VERSION, 'py_importer': _install_importer()}
     result.update(sources)
     return result
 

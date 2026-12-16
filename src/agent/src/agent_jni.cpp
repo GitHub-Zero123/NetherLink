@@ -3,6 +3,7 @@
 // Java 侧经 JNI 调用，所有工作都投递到 io 线程执行。
 
 #include "netherlink/agent/game_methods.hpp"
+#include "netherlink/agent/mod_store.hpp"
 #include "netherlink/agent/pc_link.hpp"
 #include "netherlink/agent/runtime_hub.hpp"
 #include "netherlink/agent/safaia_bridge.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -73,6 +75,12 @@ public:
     }
 
     // 幂等：首次调用时启动 io 线程与运行时接入点，返回监听端口；失败返回 0。
+    // App 私有目录（Context.getFilesDir），Mod 同步写在这里；须在 start 之前设置。
+    void setFilesDir(std::string dir) {
+        std::lock_guard lock(mutex_);
+        filesDir_ = std::move(dir);
+    }
+
     int start() {
         std::lock_guard lock(mutex_);
         if (thread_.joinable()) {
@@ -98,7 +106,13 @@ public:
                 forwardToJava(name, params, reply);
             };
         }
-        // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
+        // Mod 同步：PC 把包写进游戏数据目录（design.md §10）
+        if (!filesDir_.empty()) {
+            nl::agent::addSyncMethods(*methods, std::filesystem::path(filesDir_));
+        } else {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "files dir not set: sync methods are unavailable");
+        }
+                // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
         (*methods)["logs"] = [](const json& params, const nl::link::RpcReply& reply) {
             auto&       bridge = safaia();
             const auto  status = bridge.status();
@@ -311,6 +325,7 @@ private:
     std::thread                                                 thread_;
     std::mutex                                                  mutex_;
     int                                                         port_ = 0;
+    std::string                                                 filesDir_;
     json                                                        appState_ = json::object();
     std::map<std::uint64_t, nl::link::RpcReply>                 javaPending_;
     std::uint64_t                                               nextJavaRequest_ = 0;
@@ -416,6 +431,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_abi(J
 #else
     return toJava(env, "unknown");
 #endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_setFilesDir(JNIEnv* env, jclass, jstring dir) {
+    Agent::instance().setFilesDir(toUtf8(env, dir));
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_start(JNIEnv*, jclass) {

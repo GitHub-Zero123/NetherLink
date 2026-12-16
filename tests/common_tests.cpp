@@ -59,6 +59,26 @@ void encodings() {
     CHECK(nl::toBase64(nl::asBytes("fo")) == "Zm8=");
     CHECK(nl::toBase64(nl::asBytes("foo")) == "Zm9v");
     CHECK(nl::toBase64(nl::asBytes("foobar")) == "Zm9vYmFy");
+    for (const std::string_view text : {"", "f", "fo", "foo", "foob", "fooba", "foobar"}) {
+        const auto decoded = nl::fromBase64(nl::toBase64(nl::asBytes(text)));
+        CHECK(decoded && nl::asText(*decoded) == text);
+    }
+    CHECK(!nl::fromBase64("Zm9"));     // 长度不是 4 的倍数
+    CHECK(!nl::fromBase64("Zm9!"));    // 非法字符
+    CHECK(!nl::fromBase64("Z=9v"));    // 补齐符号不在末尾
+    CHECK(!nl::fromBase64("Zg==Zm9v")); // 补齐只能出现在最后一组
+
+    nl::ContentHasher empty;
+    CHECK(empty.hex() == "cbf29ce484222325"); // FNV-1a 64 的已知值
+    nl::ContentHasher a;
+    a.update(nl::asBytes("a"));
+    CHECK(a.hex() == "af63dc4c8601ec8c");
+    nl::ContentHasher split;
+    split.update(nl::asBytes("fo"));
+    split.update(nl::asBytes("obar"));
+    nl::ContentHasher whole;
+    whole.update(nl::asBytes("foobar"));
+    CHECK(split.hex() == whole.hex());
 }
 
 } // namespace

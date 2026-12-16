@@ -5,6 +5,7 @@ add_library(nl_agent_core STATIC
     src/pc_link.cpp
     src/game_methods.cpp
     src/safaia_bridge.cpp
+    src/mod_store.cpp
 )
 add_library(NetherLink::agent_core ALIAS nl_agent_core)
 netherlink_target_defaults(nl_agent_core)

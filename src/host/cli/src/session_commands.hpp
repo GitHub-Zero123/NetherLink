@@ -17,10 +17,12 @@ struct SessionHandlers {
     CommandHandler logs;
     CommandHandler call;
     CommandHandler reload;
+    CommandHandler sync;
     HumanFormatter humanStatus;
     HumanFormatter humanExec;
     HumanFormatter humanLogs;
     HumanFormatter humanReload;
+    HumanFormatter humanSync;
 };
 
 [[nodiscard]] SessionHandlers sessionHandlers();

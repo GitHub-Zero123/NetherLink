@@ -111,7 +111,7 @@ PC（Windows / MSVC）
 | `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout`；分源（`--source`）随 logcat 接入加入 |
 | `nlk shot` | 截图并保存到文件 | `-o`、`--scale`、`--format png\|jpg` |
 | `nlk reload` | `python`：热更已加载、源文件改过的模块（逐个给出结果，有失败时退出码 6）；`addons` / `world`：重载资源与存档，等到重新进入世界才返回新的 `world_epoch` | `python\|addons\|world`、`--module <名>`（可重复，只用于 python）、`--timeout` |
-| `nlk sync [dir]` | 增量同步 Mod，自动判断重载方式 | `--reload auto\|none\|python\|addons`、`--dry-run` |
+| `nlk sync [dir]` | 增量同步 Mod（只传有变化的文件），再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在世界里时只同步 | `dir`：一个包或一个放包的目录（默认当前目录）、`--reload auto\|none\|python\|addons\|world`、`--dry-run`、`--timeout` |
 | `nlk test` | 运行约定格式的测试入口并汇总结果（M3） | `--repeat`、`--until` |
 | `nlk daemon` | `start\|stop\|status`，一般不需要手动调用 | |
 | `nlk guide` / `schema` / `help` / `version` | 自描述 | |
@@ -467,7 +467,7 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
   - 网易 Mod 模块的 `__file__` 是点分形式，在行为包目录下拼出 `.py`。包目录取自 `<数据目录>` 与 `<数据目录>/games/com.netease` 下的 `behavior_packs`、各存档的 `behavior_packs`，数据目录由宿主在安装运行时时传入。
   - 逐个模块捕获异常，失败的给出类型、消息与 traceback。
   - 不做 MCDevTool 那种文件监听自动热更，由 AI 显式触发；`nlk sync` 知道改了哪些文件，会按模块名精确热更。
-  - **尚未用真实 Mod 验证**：测试世界里没有 Mod；用 `imp.load_source` 加载的临时模块无法经游戏的导入机制重新导入。真实 Mod 随第 3 步的 Mod 部署一起验证。
+  - 已用经 `nlk sync` 部署的真实 Mod 验证：改 `.py` 后同步，热更这一个模块约 0.4 秒，模块与热更前保存的旧引用都换成新代码；改出语法错误时逐模块报错（退出码 6），游戏继续运行旧代码。
 - **addons / world**：**安卓版引擎没有 `restart_local_game`**。Python 层的同名包装存在，但原生的 `_clientlevel` 里没有这个函数，调用即抛 `AttributeError`。所以拆成三步：
   1. 运行时先回复调用方，再 `quit_local_game` 退出到主菜单。
   2. 离开世界后，重载资源时调用一次 `refresh_addons`。
@@ -480,24 +480,28 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
 - `agent.status`：运行时接入点与链路状态，`state` 中是应用状态（游戏会话含时间线、dev 运行时、就绪条件）。
 - `game.launch {world?, world_name?, reuse?}`：由 Java 的 AgentController 处理，原生 io 线程经 JNI 交给 control 线程，完成后异步回复。dev 版未安装或未确认时返回 `needs_user_action`。
 - `game.stop`、`game.exec {side, code, timeout_ms}`、`game.reload {kind: python|addons|world, modules?}`、`game.ping`。
+- `sync.manifest`、`sync.write`、`sync.delete`、`sync.commit`：Mod 同步（§10）。
 - `logs {after | tail, limit}`：读 agent 内 Safaia 的日志环形缓冲。Safaia 在 AI 路线有游戏会话期间、或悬浮控制台开启时运行。
 - 应用状态变化时，手机向 PC 推送通知 `agent.state`；daemon 在设备上线时读一次 `agent.status` 补齐。
 
-## 10. Mod 同步
+## 10. Mod 同步（已实现，模拟器验证，2026-12-16）
 
-PC 是唯一的数据源，设备上的内容可以随时丢弃并重建。
+PC 是唯一的数据源，设备上的内容可以随时丢弃并重建。由 AI 显式调用 `nlk sync`，不做文件监听。
 
-1. PC 生成清单 `{path, size, mtime, xxh3}`，按 mtime+size 缓存哈希；
-2. agent 返回当前快照的清单；
-3. 只发送差异文件（zstd 压缩，走 bulk 通道），存入设备的 `blobs/<xxh3>`；
-4. agent 校验后组装出 `snapshots/<digest>/`，再原子替换 `current`；
-5. 重载分类，结果写在 `nlk sync` 的输出里：
-   - 只改 `.py` → `python`；
-   - 改了资源类文件 → `addons`；
-   - 改了 `manifest.json` 或包结构 → `requires: world_restart`，不会自动执行；
-6. 运行中的会话固定使用启动时的快照，除非显式要求热更。
+**安卓版加载 Mod 的事实**（快速验证得到）：
+- `world.play_world(level_id, name, resource_packs, behavior_packs, ...)` 的两个包参数是**包目录名**列表，对应 App 内部数据目录 `files/games/com.netease/{behavior,resource}_packs/<包名>`；存档里的 `world_behavior_packs.json` 不起作用。
+- 网易的导入器（`sys.path_hooks` 里的 `redirect.McpImporter`）只加载 `.mcs`（加密的字节码），不认普通 `.py`。运行时因此在安装时向 `sys.meta_path` 加一个导入器：只在行为包目录（`sys.path` 里含 `behavior_packs` 的条目，进世界时由引擎加入）里找 `.py`，找不到交还原有机制；热更时在原模块对象上重新执行。
 
-存储放在 App 私有目录（`filesDir/nl/`），不需要任何存储权限。
+**流程**（`nlk` 经 daemon 逐个调用手机 agent 的 `sync.*` 方法）：
+1. PC 扫描目录：目录本身有 `manifest.json` 就是一个包，否则它的直接子目录是包；包类型看 `modules[].type`（`resources` 为资源包，其余为行为包），包名是目录名。跳过隐藏文件、`__pycache__`、`*.pyc`。每个文件算大小与指纹（FNV-1a 64，只用于比对）。
+2. `sync.manifest`：agent 返回手机上这些包的文件清单，以及当前启用的包。
+3. 只上传有变化的文件：每块 512 KiB（base64 后仍在 1 MiB 的 mux 帧以内），按顺序写入 `<文件>.nlpart`，最后一块到达后校验大小与指纹，再改名替换原文件；`sync.delete` 删除本地已经没有的文件。
+4. `sync.commit`：启用的包 = 这次同步的全部包，写入 `files/nl/sync/packs.json`；之前由同步启用、这次不在的包连同目录删除，其他来源的包不动。进世界脚本每次执行时读这个文件，把包名传给 `play_world`，所以下次 `launch` 或重进存档就会带上新的包列表。
+5. 重载（`--reload auto`）：没有变化 → 不重载；只改了（或新增了）行为包里的 `.py` → `reload python`，只热更这些模块；其他变化（资源、`manifest.json`、删文件、增删包）→ `reload addons`（刷新资源后重进存档，约 13 秒）。游戏不在世界里时跳过重载，下次进世界自然加载。
+
+**与最初设计的差别**：没有做 blobs / 快照 / 原子切换 `current`，文件直接写进游戏的包目录（单个文件仍是校验后替换）；没有 zstd 与 bulk 通道，走 control 通道的 RPC。Mod 通常只有几 MB，目前够用；运行中的会话不固定快照，同步即生效（需要时由 AI 选择重载方式）。
+
+存储放在 App 私有目录（`filesDir`），不需要任何存储权限。
 
 ## 11. 远程中转：只预留，不实现
 
@@ -582,7 +586,7 @@ NetherLink/
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
 | **M0 Spike** | §12 的验证项、CMake 骨架、最小 `:game` 宿主 | 确定进世界方案、后台启动方案、执行通道 A/B |
-| **M1 关联与 CLI 骨架** | 进度（2026-12-16）：daemon、配对码配对、`launch / stop / wait / status / exec / call / logs / devices / pair` 已完成，并在模拟器上端到端验证；M2 的 `reload` 与 `world_epoch` 也已完成；信标、Noise XX、`doctor` 未做。原计划分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
+| **M1 关联与 CLI 骨架** | 进度（2026-12-16）：daemon、配对码配对、`launch / stop / wait / status / exec / call / logs / devices / pair` 已完成，并在模拟器上端到端验证；M2 的 `reload` 与 `world_epoch`、M3 的 `sync` 与重载分类也已完成；信标、Noise XX、`doctor` 未做。原计划分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
 | **M2 调试闭环** | `logs`（游标、`--wait-for`）、`shot`、`reload` 与 `world_epoch`、GameBridge 日志、日志续传与落盘 | 双端执行代码拿到结构化结果；拔掉 PC 网线 30 秒再接回，游戏会话不断、日志不丢 |
 | **M3 同步与测试** | `sync`、重载分类、`nlk test`、`docs/agents.md` | Claude Code 或 Codex 只靠 `nlk` 完成"改代码 → 同步 → 热更 → 测试 → 读日志 → 截图"，过程中不需要人碰手机 |
 | **U1 用户调试路线** | agent 内接入 MCDevLink `SafaiaService` 与日志环形缓冲、主页"开发者调试"入口（启动原版 dev 应用）、悬浮控制台（日志、执行） | 开发者登录开发者账号、运行已发布 Mod 时，在手机上实时看到日志并执行代码，全程不需要电脑 |

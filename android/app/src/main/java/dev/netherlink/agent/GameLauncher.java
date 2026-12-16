@@ -81,6 +81,7 @@ public final class GameLauncher {
             if (!DevRuntime.isConfirmed(context, runtime)) {
                 return failure("needs_user_action", "需要先在 NetherLink 中确认使用这个 dev 版（版本或签名已变化时也需要重新确认）");
             }
+            NativeAgent.setFilesDir(context.getFilesDir().getAbsolutePath());
             int port = NativeAgent.start();
             if (port <= 0) {
                 return failure("internal_error", "agent 运行时接入点未能启动");

@@ -1,0 +1,58 @@
+#pragma once
+
+#include "netherlink/common/error.hpp"
+#include "netherlink/common/file_tree.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace nl::host {
+
+// `nlk sync` 的 PC 侧（design.md §10）：扫描 Mod 目录、与手机上的清单比对、给出要传的文件和该用的重载方式。
+
+struct ModPack {
+    std::string            type; // "behavior" | "resource"，取自 manifest.json 的 modules[].type
+    std::string            name; // 目录名，也是手机上的包名
+    std::filesystem::path  dir;
+    std::vector<FileEntry> files; // 不含隐藏文件、__pycache__、*.pyc / *.pyo
+};
+
+// dir 本身是一个包（有 manifest.json），或者它的直接子目录是包（例如 MCDK 工程的 behavior_pack_x、resource_pack_x）。
+[[nodiscard]] Result<std::vector<ModPack>> scanModDir(const std::filesystem::path& dir);
+
+// 发给手机 sync.manifest 的参数，以及同步完成后 sync.commit 的参数（启用的包 = 这次同步的全部包）。
+[[nodiscard]] nlohmann::json manifestRequest(const std::vector<ModPack>& packs);
+[[nodiscard]] nlohmann::json activePacks(const std::vector<ModPack>& packs);
+
+// 行为包内 .py 的相对路径 → 模块名（a/b.py → a.b，a/__init__.py → a）；不是 .py 时返回空。
+[[nodiscard]] std::string pythonModuleName(std::string_view path);
+
+struct PackChanges {
+    std::string              type;
+    std::string              name;
+    bool                     added = false; // 手机上原来没有这个包
+    std::vector<FileEntry>   upload;
+    std::vector<std::string> remove;
+};
+
+struct SyncPlan {
+    std::vector<PackChanges> packs;        // 每个本地包一项（没有变化的也列出）
+    nlohmann::json           removedPacks = nlohmann::json::array(); // 手机上启用、本地已经没有的包 [{type,name}]
+    bool                     activeChanged = false; // 启用的包列表有变化
+    std::uint64_t            uploadBytes   = 0;
+    std::size_t              uploadFiles   = 0;
+    std::size_t              removeFiles   = 0;
+    // 自动判断的重载方式：none（没有变化）| python（只改了行为包里的 .py）| addons（其他变化，重进存档）
+    std::string              reload = "none";
+    std::vector<std::string> pythonModules;
+};
+
+// remote 是 sync.manifest 的结果。
+[[nodiscard]] SyncPlan planSync(const std::vector<ModPack>& local, const nlohmann::json& remote);
+
+[[nodiscard]] nlohmann::json toJson(const SyncPlan& plan);
+
+} // namespace nl::host

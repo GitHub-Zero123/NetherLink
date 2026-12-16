@@ -106,6 +106,7 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
             String worldName = getIntent().getStringExtra(GameContract.EXTRA_WORLD_NAME);
             launcher = OfflineLauncher.create(new File(runtimeLibDir, "libminecraftpe.so").getAbsolutePath(),
                     new File[]{getExternalFilesDir(null), getFilesDir()}, new File(sessionDir),
+                    new File(getFilesDir(), "nl/sync/packs.json"),
                     worldId != null ? worldId : GameContract.DEFAULT_WORLD_ID,
                     worldName != null ? worldName : GameContract.DEFAULT_WORLD_NAME,
                     getIntent().getStringExtra(GameContract.EXTRA_DEBUG_SCRIPT),

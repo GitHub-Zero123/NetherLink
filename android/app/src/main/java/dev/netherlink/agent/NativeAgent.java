@@ -16,6 +16,9 @@ public final class NativeAgent {
     /** 本进程实际运行的 ABI（模拟器上用于确认宿主是否以 arm64 启动）。 */
     public static native String abi();
 
+    /** App 私有目录（Context.getFilesDir），PC 同步来的 Mod 写在这里；须在 start 之前调用。 */
+    public static native void setFilesDir(String dir);
+
     /** 幂等：启动 io 线程与运行时接入点，返回本机回环端口；失败返回 0。 */
     public static native int start();
 

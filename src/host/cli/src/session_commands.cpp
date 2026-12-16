@@ -5,6 +5,10 @@
 
 #include "daemon_client.hpp"
 
+#include "netherlink/common/bytes.hpp"
+#include "netherlink/common/file_tree.hpp"
+#include "netherlink/host/mod_sync.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <fstream>
@@ -381,6 +385,66 @@ void humanStatus(const json& data, std::ostream& out) {
 
 // ---- reload ----------------------------------------------------------------
 
+// 在手机上执行一次重载（reload 与 sync 共用）。python：热更模块，有失败时退出码 6；
+// addons / world：记下当前的 world_epoch，重开存档后等它变大，确认已经重新进入世界。
+CommandOutcome reloadOnDevice(
+    const DaemonConnection& daemon, const std::string& device, const std::string& kind, const json& modules, const milliseconds timeout
+) {
+    if (kind == "python") {
+        const auto response = deviceCall(daemon, device, "game.reload",
+                                         {{"kind", "python"}, {"modules", modules}, {"timeout_ms", timeout.count()}}, timeout + 5s);
+        if (!response.ok) {
+            auto failure = failed(response);
+            if (failure.failure->code == ErrorCode::game_not_running) {
+                failure.details.then = "nlk launch --reuse";
+            }
+            return failure;
+        }
+        CommandOutcome outcome;
+        outcome.data = response.result;
+        // 有模块热更失败（多半是改出了语法错误或导入错误）：与执行的代码抛异常同样处理
+        if (!response.result.value("failed", json::array()).empty()) {
+            outcome.exitCode = 6;
+        }
+        return outcome;
+    }
+
+    const auto before = callDaemon(daemon, "device.state", {{"device", device}}, 10s);
+    if (!before.ok) {
+        return failed(before);
+    }
+    const auto game    = before.result.value("state", json::object()).value("game", json::object());
+    const auto session = game.value("session", "");
+    const auto epoch   = game.value("world_epoch", std::int64_t{0});
+    if (game.value("phase", "none") != "in_world") {
+        CommandOutcome outcome;
+        outcome.failure      = makeError(ErrorCode::game_world_not_ready, "The game is not in a world (phase " + game.value("phase", std::string("none")) + ")");
+        outcome.details.then = "nlk launch --reuse";
+        outcome.details.data = summarize(before.result);
+        return outcome;
+    }
+    const auto started = deviceCall(daemon, device, "game.reload", {{"kind", kind}, {"timeout_ms", 10'000}}, 15s);
+    if (!started.ok) {
+        return failed(started);
+    }
+    const auto reached = callDaemon(daemon, "device.wait",
+                                    {{"device", device}, {"state", "world"}, {"session", session}, {"after_epoch", epoch},
+                                     {"timeout_ms", timeout.count()}},
+                                    timeout + kSlack);
+    if (!reached.ok) {
+        auto failure = failed(reached, "nlk wait world --session " + session + " --after " + std::to_string(epoch) + " --timeout 90");
+        if (failure.details.data.is_object() && failure.details.data.contains("state")) {
+            failure.details.data = summarize(failure.details.data);
+        }
+        return failure;
+    }
+    CommandOutcome outcome;
+    outcome.data                   = summarize(reached.result);
+    outcome.data["kind"]           = kind;
+    outcome.data["previous_epoch"] = epoch;
+    return outcome;
+}
+
 Result<CommandOutcome> runReload(const ParsedArgs& args, Context& context) {
     auto timeout = timeoutArg(args, 90);
     if (!timeout) {
@@ -400,63 +464,147 @@ Result<CommandOutcome> runReload(const ParsedArgs& args, Context& context) {
     if (!daemon) {
         return std::move(daemon).error();
     }
+    return reloadOnDevice(daemon.value(), deviceArg(args), kind, modules, timeout.value());
+}
+
+// ---- sync --------------------------------------------------------------------
+
+// 上传分块：base64 后约 700 KiB，留在 1 MiB 的 mux 帧以内
+constexpr std::size_t kSyncChunkBytes = 512U * 1024U;
+
+Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
+    auto timeout = timeoutArg(args, 90);
+    if (!timeout) {
+        return std::move(timeout).error();
+    }
+    const auto mode = args.value("reload").value_or("auto");
+    const auto dir  = args.positionals.empty() ? std::string(".") : args.positionals.front();
+    auto       packs = host::scanModDir(pathFromUtf8(dir));
+    if (!packs) {
+        return std::move(packs).error();
+    }
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
     const auto device = deviceArg(args);
 
-    if (kind == "python") {
-        const auto response = deviceCall(daemon.value(), device, "game.reload",
-                                         {{"kind", "python"}, {"modules", modules}, {"timeout_ms", timeout.value().count()}},
-                                         timeout.value() + 5s);
-        if (!response.ok) {
-            auto failure = failed(response);
-            if (failure.failure->code == ErrorCode::game_not_running) {
-                failure.details.then = "nlk launch --reuse";
-            }
-            return failure;
-        }
+    const auto remote = deviceCall(daemon.value(), device, "sync.manifest", host::manifestRequest(packs.value()), 60s);
+    if (wantsPairing(remote)) {
+        return needsPairing(daemon.value(), commandLine("sync", args));
+    }
+    if (!remote.ok) {
+        return failed(remote);
+    }
+    const auto plan = host::planSync(packs.value(), remote.result);
+    json       data = host::toJson(plan);
+    std::error_code ignored;
+    data["dir"] = pathToUtf8(std::filesystem::weakly_canonical(pathFromUtf8(dir), ignored));
+    if (args.has("dry-run")) {
+        data["dry_run"] = true;
         CommandOutcome outcome;
-        outcome.data = response.result;
-        // 有模块热更失败（多半是改出了语法错误或导入错误）：与执行的代码抛异常同样处理
-        if (!response.result.value("failed", json::array()).empty()) {
-            outcome.exitCode = 6;
-        }
+        outcome.data = std::move(data);
         return outcome;
     }
 
-    // addons / world：记下当前的 world_epoch，重开存档后等它变大，确认已经重新进入世界
-    const auto before = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
-    if (!before.ok) {
-        return failed(before);
+    // 上传：整个文件读入后按块发送，手机收完最后一块校验指纹再替换原文件
+    for (std::size_t index = 0; index < plan.packs.size(); ++index) {
+        const auto& changes = plan.packs[index];
+        const auto& pack    = packs.value()[index];
+        for (const auto& file : changes.upload) {
+            std::ifstream in(joinRelative(pack.dir, file.path), std::ios::binary);
+            std::string   content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            ContentHasher hasher;
+            hasher.update(asBytes(content));
+            if (content.size() != file.size || hasher.hex() != file.hash) { // 读不出来时长度也对不上
+                return makeError(ErrorCode::invalid_argument, pack.name + "/" + file.path + " changed while syncing",
+                                 "Run nlk sync again once the files are saved");
+            }
+            std::size_t offset = 0;
+            do {
+                const auto length = std::min(kSyncChunkBytes, content.size() - offset);
+                const auto sent   = deviceCall(daemon.value(), device, "sync.write",
+                                               {{"type", pack.type}, {"name", pack.name}, {"path", file.path},
+                                                {"offset", offset}, {"size", file.size}, {"hash", file.hash},
+                                                {"data", toBase64(asBytes(std::string_view(content).substr(offset, length)))}},
+                                               60s);
+                if (!sent.ok) {
+                    return failed(sent, commandLine("sync", args));
+                }
+                offset += length;
+            } while (offset < content.size());
+        }
+        if (!changes.remove.empty()) {
+            const auto removed = deviceCall(daemon.value(), device, "sync.delete",
+                                            {{"type", pack.type}, {"name", pack.name}, {"paths", changes.remove}}, 60s);
+            if (!removed.ok) {
+                return failed(removed, commandLine("sync", args));
+            }
+        }
     }
-    const auto game    = before.result.value("state", json::object()).value("game", json::object());
-    const auto session = game.value("session", "");
-    const auto epoch   = game.value("world_epoch", std::int64_t{0});
-    if (game.value("phase", "none") != "in_world") {
-        CommandOutcome outcome;
-        outcome.failure      = makeError(ErrorCode::game_world_not_ready, "The game is not in a world (phase " + game.value("phase", std::string("none")) + ")");
-        outcome.details.then = "nlk launch --reuse";
-        outcome.details.data = summarize(before.result);
+    const auto committed = deviceCall(daemon.value(), device, "sync.commit", host::activePacks(packs.value()), 60s);
+    if (!committed.ok) {
+        return failed(committed, commandLine("sync", args));
+    }
+    data["active"] = committed.result.value("active", json::object());
+
+    // 重载：auto 按变更类型选择；游戏不在世界里时跳过（下次 nlk launch 进世界时自然带上新文件）
+    const auto kind = mode == "auto" ? plan.reload : mode;
+    CommandOutcome outcome;
+    if (kind == "none") {
+        data["reload"] = {{"kind", "none"}};
+        outcome.data   = std::move(data);
         return outcome;
     }
-    const auto started = deviceCall(daemon.value(), device, "game.reload", {{"kind", kind}, {"timeout_ms", 10'000}}, 15s);
-    if (!started.ok) {
-        return failed(started);
+    const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+    const auto phase = state.ok ? state.result.value("state", json::object()).value("game", json::object()).value("phase", "none")
+                                : std::string("unknown");
+    if (phase != "in_world") {
+        data["reload"] = {{"kind", kind}, {"skipped", true}, {"reason", "the game is not in a world (phase " + phase + "); the next nlk launch loads the synced files"}};
+        outcome.data   = std::move(data);
+        return outcome;
     }
-    const auto reached = callDaemon(daemon.value(), "device.wait",
-                                    {{"device", device}, {"state", "world"}, {"session", session}, {"after_epoch", epoch},
-                                     {"timeout_ms", timeout.value().count()}},
-                                    timeout.value() + kSlack);
-    if (!reached.ok) {
-        auto failure = failed(reached, "nlk wait world --session " + session + " --after " + std::to_string(epoch) + " --timeout 90");
-        if (failure.details.data.is_object() && failure.details.data.contains("state")) {
-            failure.details.data = summarize(failure.details.data);
-        }
-        return failure;
+    auto reloaded = reloadOnDevice(daemon.value(), device, kind, kind == "python" ? json(plan.pythonModules) : json::array(), timeout.value());
+    reloaded.data["kind"] = kind;
+    if (reloaded.failure) {
+        // 文件已经同步完成，只是重载失败：带上同步结果
+        data["reload"]          = {{"kind", kind}, {"error", reloaded.details.data}};
+        reloaded.details.data   = std::move(data);
+        return reloaded;
     }
-    CommandOutcome outcome;
-    outcome.data                 = summarize(reached.result);
-    outcome.data["kind"]         = kind;
-    outcome.data["previous_epoch"] = epoch;
+    data["reload"]   = std::move(reloaded.data);
+    outcome.data     = std::move(data);
+    outcome.exitCode = reloaded.exitCode;
     return outcome;
+}
+
+void humanSync(const json& data, std::ostream& out) {
+    for (const auto& pack : data.value("packs", json::array())) {
+        out << pack.value("type", "") << " pack " << pack.value("name", "") << (pack.value("added", false) ? " (new)" : "") << ": "
+            << pack.value("upload", json::array()).size() << " uploaded, " << pack.value("remove", json::array()).size() << " deleted\n";
+    }
+    for (const auto& pack : data.value("removed_packs", json::array())) {
+        out << "removed " << pack.value("type", "") << " pack " << pack.value("name", "") << '\n';
+    }
+    if (data.value("dry_run", false)) {
+        out << "dry run: would reload " << data.value("reload", "none") << '\n';
+        return;
+    }
+    const auto reload = data.value("reload", json::object());
+    const auto kind   = reload.value("kind", "none");
+    if (kind == "none") {
+        out << "no reload needed\n";
+    } else if (reload.value("skipped", false)) {
+        out << "reload " << kind << " skipped: " << reload.value("reason", "") << '\n';
+    } else if (kind == "python") {
+        out << "reloaded python: " << reload.value("updated", json::array()).size() << " updated, "
+            << reload.value("failed", json::array()).size() << " failed\n";
+        for (const auto& item : reload.value("failed", json::array())) {
+            out << "FAILED   " << item.value("module", "") << ": " << item.value("message", "") << '\n' << item.value("traceback", "") << '\n';
+        }
+    } else {
+        out << "reloaded " << kind << ", world_epoch " << reload.value("previous_epoch", 0) << " -> " << reload.value("world_epoch", 0) << '\n';
+    }
 }
 
 void humanReload(const json& data, std::ostream& out) {
@@ -675,10 +823,12 @@ SessionHandlers sessionHandlers() {
     handlers.logs    = runLogs;
     handlers.call    = runCall;
     handlers.reload  = runReload;
+    handlers.sync    = runSync;
     handlers.humanStatus = humanStatus;
     handlers.humanExec   = humanExec;
     handlers.humanLogs   = humanLogs;
     handlers.humanReload = humanReload;
+    handlers.humanSync   = humanSync;
     return handlers;
 }
 

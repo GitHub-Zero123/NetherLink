@@ -19,6 +19,8 @@ if(TARGET nl_host_core)
     target_link_libraries(link_session_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
     netherlink_add_test(daemon_tests daemon_tests.cpp)
     target_link_libraries(daemon_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
+    netherlink_add_test(mod_sync_tests mod_sync_tests.cpp)
+    target_link_libraries(mod_sync_tests PRIVATE NetherLink::host_core NetherLink::agent_core)
 endif()
 
 if(TARGET nl_cli)

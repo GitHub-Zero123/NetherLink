@@ -93,6 +93,13 @@ void usageErrorsAreJsonWhenRequested() {
     CHECK(singleJson(moduleOnWorld)["error"]["code"] == "invalid_argument");
     const auto badKind = runCli({"--json", "reload", "everything"});
     CHECK(badKind.exitCode == 2);
+
+    // sync 先扫描本地目录，目录不对时不连接 daemon
+    const auto noMod = runCli({"--json", "sync", "no_such_mod_dir_for_tests"});
+    CHECK(noMod.exitCode == 2);
+    CHECK(singleJson(noMod)["error"]["code"] == "invalid_argument");
+    const auto badReload = runCli({"--json", "sync", "--reload", "sometimes"});
+    CHECK(badReload.exitCode == 2);
 }
 
 void plannedCommandsReportNotImplemented() {
@@ -121,7 +128,8 @@ void schemaDescribesEverything() {
     CHECK(available.at("launch"));
     CHECK(available.at("exec"));
     CHECK(available.at("reload"));
-    CHECK(!available.at("sync"));
+    CHECK(available.at("sync"));
+    CHECK(!available.at("test"));
     CHECK(available.count("logs") == 1);
 
     bool hasUserActionCode = false;

@@ -243,13 +243,16 @@ std::vector<CommandSpec> buildCommands() {
     );
     list.push_back(
         {"sync",
-         "Incrementally sync a mod to the phone and pick the reload it needs",
-         {valued("reload", "mode", "Reload policy (default auto)", {"auto", "none", "python", "addons"}),
-          flag("dry-run", "Only report what would change")},
-         {positional("dir", "Mod directory (default: project setting)")},
+         "Sync a mod directory to the phone (only changed files), then reload: python for .py-only changes, addons otherwise",
+         {valued("reload", "mode", "auto (default): python when only .py files in behavior packs changed, addons for anything else, "
+                                   "none when nothing changed; or force none / python / addons / world",
+                 {"auto", "none", "python", "addons", "world"}),
+          flag("dry-run", "Only report what would change"),
+          timeoutOption("90")},
+         {positional("dir", "A pack directory (with manifest.json) or a directory of packs; default: the current directory")},
          "M3",
-         {},
-         {}}
+         session.sync,
+         session.humanSync}
     );
     list.push_back(
         {"test",

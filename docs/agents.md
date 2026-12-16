@@ -34,6 +34,7 @@
 ## 推荐工作流
 
 ```text
+nlk sync .\mods\MyMod --json                                # 同步 Mod 并按改动自动重载（见下）
 nlk launch --reuse --json                                   # 唤起游戏并等到进入世界；已在世界里时直接返回
 nlk exec --side server -f tests/spawn_case.py --json        # 在服务端执行测试入口（-c 只用于单行代码）
 nlk logs --limit 1 --json                                   # 记下游标 data.next
@@ -55,4 +56,11 @@ nlk stop --json                                             # 结束游戏
 - 后台的 `nlk daemon` 由第一条需要它的命令自动拉起，一般不需要手动管理；`nlk daemon status` 查看它的状态。
 - `reload python` 只热更已经加载、并且源文件比上次重载新的模块；只想更新指定模块时用 `--module <名>`（可重复）。
   改了 `manifest.json`、实体或方块定义等资源时用 `reload addons`；改了存档或需要从头初始化时用 `reload world`。安卓上重进存档约需 15–20 秒。
-- `sync`、`shot`、`test` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。
+- **部署 Mod 用 `nlk sync <目录>`**：目录可以是一个包（有 `manifest.json`），也可以是放着若干包的目录（例如 `behavior_pack_x`、`resource_pack_x`）。
+  - 只传有变化的文件；这次同步的包就是手机上启用的全部包，本地删掉的文件和包在手机上也会删掉。
+  - `--reload auto`（默认）：只改了行为包里的 `.py` → 只热更这些模块（`data.reload.updated / failed`，有失败时退出码 6，游戏继续运行旧代码）；
+    其他改动（资源、`manifest.json`、删文件、增删包）→ 重进存档（约 15 秒，`data.reload.world_epoch` 变大）；没有改动 → 不重载。
+  - 游戏没在世界里时只同步、不重载（`data.reload.skipped`），下一次 `nlk launch` 进世界时自动带上这些包。
+  - 想自己决定时用 `--reload none|python|addons|world`；`--dry-run` 只看会改什么。
+  - 不要自己改手机上的文件、也不需要打包成 `.mcs`：普通 `.py` 可以直接加载和热更。
+- `shot`、`test` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。

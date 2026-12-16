@@ -195,6 +195,7 @@ final class AgentController {
     synchronized int start(ChangeListener listener) {
         changeListener = listener;
         if (runtimePort <= 0) {
+            NativeAgent.setFilesDir(app.getFilesDir().getAbsolutePath());
             runtimePort = NativeAgent.start();
         }
         restoreSession();
@@ -321,6 +322,7 @@ final class AgentController {
     synchronized JSONObject attachGame(String sessionId, int pid, IGameClient client) {
         try {
             if (runtimePort <= 0) {
+                NativeAgent.setFilesDir(app.getFilesDir().getAbsolutePath());
                 runtimePort = NativeAgent.start();
                 if (runtimePort <= 0) {
                     return failure("internal_error", "运行时接入点未能启动");
