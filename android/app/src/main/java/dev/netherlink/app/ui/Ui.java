@@ -163,8 +163,33 @@ public final class Ui {
         card.setElevation(dp(palette.dark ? 3 : 8));
         card.setOutlineAmbientShadowColor(palette.shadow);
         card.setOutlineSpotShadowColor(palette.shadow);
+        card.addOnAttachStateChangeListener(SHADOW_UNCLIP);
         return card;
     }
+
+    /**
+     * 阴影画在卡片边界之外，由父容器绘制；任何一层父容器裁剪子视图（clipChildren 默认开启）都会把阴影按自己的边界切掉，
+     * 看起来像被割开。卡片挂上视图树时，向上关闭裁剪，直到滚动容器（滚动容器必须裁剪，它的内容区留了边距）。
+     */
+    private static final View.OnAttachStateChangeListener SHADOW_UNCLIP = new View.OnAttachStateChangeListener() {
+        @Override
+        public void onViewAttachedToWindow(View view) {
+            android.view.ViewParent parent = view.getParent();
+            while (parent instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) parent;
+                if (group instanceof android.widget.ScrollView || group instanceof android.widget.HorizontalScrollView
+                        || group.getId() == android.R.id.content) {
+                    break;
+                }
+                group.setClipChildren(false);
+                group.setClipToPadding(false);
+                parent = group.getParent();
+            }
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View view) {}
+    };
 
     /** 可点击时带水波纹的圆角背景。 */
     public Drawable pressable(int color, float radiusDp) {

@@ -43,7 +43,7 @@ NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod�
 | --- | --- |
 | Windows x64 | `nlk.exe`，将它所在的目录加入 `PATH` |
 | 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装 NetherLink 的 `app-debug.apk` |
-| 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》**3.10.100.301421**（`com.netease.mctest`） |
+| 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》（`com.netease.mctest`）；已验证 **3.10.100.301421**，其他版本由用户在 App 里确认后使用 |
 
 [从源码构建 Windows 工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
 

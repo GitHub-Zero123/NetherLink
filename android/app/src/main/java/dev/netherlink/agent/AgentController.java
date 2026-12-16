@@ -383,8 +383,9 @@ final class AgentController {
     synchronized JSONObject confirmRuntime() {
         try {
             DevRuntime.Info info = DevRuntime.detect(app);
-            if (!info.supported) {
-                return failure("runtime_version_unsupported", "dev 版 " + info.versionName + " 尚未适配");
+            // 未验证的版本也可以确认（向导里已经告知风险）；只有引擎库缺失时无法使用
+            if (!info.engineLibraryPresent) {
+                return failure("runtime_engine_missing", "dev 版 " + info.versionName + " 缺少引擎库 libminecraftpe.so（需要 arm64 版本）");
             }
             DevRuntime.confirm(app, info);
             runtimeCachedAt = 0;
@@ -419,7 +420,9 @@ final class AgentController {
                 .put("version", info.versionName)
                 .put("version_code", info.versionCode)
                 .put("signer", info.signerSha256)
-                .put("supported", info.supported)
+                .put("verified", info.verified)
+                .put("verified_versions", new JSONArray(java.util.Arrays.asList(DevRuntime.VERIFIED_VERSION_NAMES)))
+                .put("usable", info.engineLibraryPresent)
                 .put("engine_present", info.engineLibraryPresent)
                 .put("confirmed", DevRuntime.isConfirmed(app, info));
     }

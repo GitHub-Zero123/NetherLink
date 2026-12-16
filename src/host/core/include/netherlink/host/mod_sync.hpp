@@ -26,6 +26,10 @@ struct ModPack {
 // cache 非空时用它跳过大小与修改时间都没变的文件。
 [[nodiscard]] Result<std::vector<ModPack>> scanModDir(const std::filesystem::path& dir, HashCache* cache = nullptr);
 
+// 多个 Mod 目录（与 MCDevTool 的 included_mod_dirs 相同）：各自按 scanModDir 扫描后合并。
+// 同一个目录给了两次只算一次；不同目录里出现同一个 uuid 的包时报错（否则一个会覆盖另一个）。
+[[nodiscard]] Result<std::vector<ModPack>> scanModDirs(const std::vector<std::filesystem::path>& dirs, HashCache* cache = nullptr);
+
 // 发给手机 sync.manifest 的参数，以及同步完成后 sync.commit 的参数（这个存档启用的包 = 这次同步的全部包）。
 [[nodiscard]] nlohmann::json manifestRequest(const std::vector<ModPack>& packs, const std::string& world);
 [[nodiscard]] nlohmann::json activePacks(const std::vector<ModPack>& packs, const std::string& world);

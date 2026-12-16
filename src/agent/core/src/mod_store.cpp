@@ -254,6 +254,35 @@ public:
                              "Use nlk world reset to recreate its data, or nlk world remove first");
         }
         auto config = defaultWorld(id);
+        if (auto applied = applyWorldOptions(config, params); !applied) {
+            return std::move(applied).error();
+        }
+        if (auto saved = writeJsonFile(worldConfigFile(id), config); !saved) {
+            return std::move(saved).error();
+        }
+        return json{{"world", std::move(config)}};
+    }
+
+    // 有则更新、无则创建存档配置（MCDevTool 工程的 .mcdev.json 每次都会下发）：只改给出的选项，保留启用的包。
+    // 种子与地形类型只在第一次生成存档数据时生效；游戏规则每次进入存档时由进世界脚本写入。
+    Result<json> configureWorld(const json& params) {
+        const auto id = params.value("id", "");
+        if (!isWorldId(id)) {
+            return makeError(ErrorCode::invalid_argument, "World id must be 1-64 letters, digits, '_', '-' or '.': " + id);
+        }
+        std::error_code error;
+        const bool      existed = fs::exists(worldConfigFile(id), error);
+        auto            config  = readWorld(id);
+        if (auto applied = applyWorldOptions(config, params); !applied) {
+            return std::move(applied).error();
+        }
+        if (auto saved = writeJsonFile(worldConfigFile(id), config); !saved) {
+            return std::move(saved).error();
+        }
+        return json{{"world", std::move(config)}, {"created", !existed}};
+    }
+
+    static Result<void> applyWorldOptions(json& config, const json& params) {
         if (const auto name = params.find("name"); name != params.end() && !name->is_null()) {
             if (!name->is_string() || name->get<std::string>().empty()) {
                 return makeError(ErrorCode::invalid_argument, "name must be a non-empty string");
@@ -288,10 +317,7 @@ public:
                 config[key] = *value;
             }
         }
-        if (auto saved = writeJsonFile(worldConfigFile(id), config); !saved) {
-            return std::move(saved).error();
-        }
-        return json{{"world", std::move(config)}};
+        return {};
     }
 
     Result<json> removeWorld(const json& params) {
@@ -897,6 +923,7 @@ link::ChannelAcceptor addStoreMethods(link::RpcMethodTable& table, StoreOptions 
     table["sync.commit"]   = wrap(store, &Store::commit);
     table["world.list"]    = wrap(store, &Store::listWorlds);
     table["world.create"]  = wrap(store, &Store::createWorld);
+    table["world.configure"] = wrap(store, &Store::configureWorld);
     table["world.remove"]  = wrap(store, &Store::removeWorld);
     table["world.reset"]   = wrap(store, &Store::resetWorld);
     return [store](std::weak_ptr<link::MuxSession> mux, const std::uint32_t channel, const json& meta) -> std::optional<link::ChannelHandlers> {

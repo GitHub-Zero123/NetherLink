@@ -72,8 +72,8 @@ public final class GameLauncher {
             } catch (DevRuntime.NotInstalledException e) {
                 return failure("runtime_not_installed", e.getMessage());
             }
-            if (!runtime.supported) {
-                return failure("runtime_version_unsupported", "dev 版 " + runtime.versionName + " 尚未适配");
+            if (!runtime.engineLibraryPresent) {
+                return failure("runtime_engine_missing", "dev 版 " + runtime.versionName + " 缺少引擎库 libminecraftpe.so（需要 arm64 版本）");
             }
             if (!runtime.engineLibraryPresent) {
                 return failure("runtime_not_installed", "未找到 libminecraftpe.so：" + runtime.nativeLibraryDir);

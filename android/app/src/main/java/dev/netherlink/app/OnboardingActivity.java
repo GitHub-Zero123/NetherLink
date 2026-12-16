@@ -235,6 +235,13 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     // ---- 渲染 ----------------------------------------------------------------
 
     @Override
+    public void onUnavailable(String message) {
+        error = message;
+        dynamicKey = null;
+        render();
+    }
+
+    @Override
     public void onState(JSONObject next) {
         state = next;
         render();
@@ -282,25 +289,44 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             setSecondary(single ? "取消" : null);
             return;
         }
-        boolean supported = runtime.optBoolean("supported");
+        boolean verified = runtime.optBoolean("verified");
+        boolean usable = runtime.optBoolean("usable");
         boolean confirmed = runtime.optBoolean("confirmed");
-        card.addView(cardHeader(R.drawable.ic_cube, supported ? p.accentContainer : p.warningContainer,
-                supported ? p.onAccentContainer : p.warning, "我的世界测试版", runtime.optString("package")));
+        card.addView(cardHeader(R.drawable.ic_cube, verified ? p.accentContainer : p.warningContainer,
+                verified ? p.onAccentContainer : p.warning, "我的世界测试版", runtime.optString("package")));
         card.addView(ui.divider(), ui.top(Ui.fill(), 18));
         card.addView(detailRow("版本", runtime.optString("version"),
-                supported ? ui.pill("已适配", p.successContainer, p.success) : ui.pill("尚未适配", p.warningContainer, p.warning)));
+                verified ? ui.pill("已验证", p.successContainer, p.success) : ui.pill("未验证", p.warningContainer, p.warning)));
         card.addView(detailRow("签名", shortSigner(runtime.optString("signer")), null));
         card.addView(detailRow("引擎库", runtime.optBoolean("engine_present") ? "已就绪" : "缺失", null));
         dynamic.addView(card, Ui.fill());
+        if (!verified && usable) {
+            // 未验证的版本：说清楚验证过哪个版本、可能出什么问题，由用户决定
+            JSONArray versions = runtime.optJSONArray("verified_versions");
+            StringBuilder list = new StringBuilder();
+            for (int index = 0; versions != null && index < versions.length(); index++) {
+                list.append(index == 0 ? "" : "、").append(versions.optString(index));
+            }
+            TextView warning = ui.caption("NetherLink 已在 " + list + " 上验证。当前版本 " + runtime.optString("version")
+                    + " 未经验证：引擎接口在版本之间通常不变，但可能出现启动失败、进不了世界或部分功能异常。"
+                    + "确认后可以继续使用；遇到问题请反馈游戏版本号。");
+            warning.setTextColor(p.warning);
+            dynamic.addView(warning, ui.top(Ui.fill(), 12));
+        }
+        if (!usable) {
+            TextView missing = ui.caption("这个 dev 版缺少引擎库 libminecraftpe.so（需要 arm64 版本），无法使用。");
+            missing.setTextColor(p.warning);
+            dynamic.addView(missing, ui.top(Ui.fill(), 12));
+        }
         TextView note = ui.caption(confirmed ? "已确认。dev 版更新或签名变化后会请你重新确认。"
                 : "确认后，只有这个版本和签名会被使用；版本或签名变化时会请你重新确认。");
         note.setTextColor(p.textTertiary);
         dynamic.addView(note, ui.top(Ui.fill(), 12));
         addError();
-        if (!supported) {
+        if (!usable) {
             setPrimary("确认使用", false);
         } else {
-            setPrimary(confirmed ? "继续" : "确认使用", !busy);
+            setPrimary(confirmed ? "继续" : verified ? "确认使用" : "仍然使用此版本", !busy);
         }
         setSecondary(single ? "取消" : null);
     }

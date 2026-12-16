@@ -7,6 +7,7 @@
 
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/file_tree.hpp"
+#include "netherlink/host/mcdev_project.hpp"
 #include "netherlink/host/mod_sync.hpp"
 
 #include <optional>
@@ -231,6 +232,20 @@ std::pair<bool, std::string> currentWorld(const host::ControlResponse& state) {
     return {live, live ? game.value("world_id", "") : std::string()};
 }
 
+struct SyncRequest {
+    std::vector<std::filesystem::path> dirs;
+    std::optional<std::string>         world;   // 没给时：游戏正在运行的存档，否则默认存档
+    std::string                        mode = "auto";
+    std::string                        codec = "zstd";
+    bool                               dryRun = false;
+    milliseconds                       timeout{90'000};
+    std::string                        rerun;   // 失败时 then 里的命令
+    const host::McdevProject*          project = nullptr; // 工程：同步前先下发存档设置
+};
+
+Result<std::optional<host::McdevProject>> projectFor(const ParsedArgs& args, bool implicit);
+Result<CommandOutcome>                    syncToDevice(Context& context, const std::string& device, const SyncRequest& request);
+
 Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     auto timeout = timeoutArg(args, 90);
     if (!timeout) {
@@ -238,6 +253,19 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     }
     if (args.has("fresh") && args.has("reuse")) {
         return makeError(ErrorCode::invalid_argument, "--fresh and --reuse cannot be combined");
+    }
+    // 工程模式（与 mcdk run 相同）：没给 --world 时读当前目录的 .mcdev.json，按它的存档启动，启动前先同步 Mod
+    auto project = projectFor(args, !args.has("world"));
+    if (!project) {
+        return std::move(project).error();
+    }
+    std::optional<std::string> world = args.value("world");
+    bool                       fresh = args.has("fresh");
+    if (project.value()) {
+        if (!world) {
+            world = project.value()->worldId;
+        }
+        fresh = fresh || project.value()->resetWorld;
     }
     auto daemon = ensureDaemon(context);
     if (!daemon) {
@@ -257,11 +285,39 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
         return failed(online, commandLine("launch", args));
     }
 
-    if (args.has("fresh")) {
-        // 重建存档：游戏正在用这个存档时先结束游戏，再删除存档数据，进入时按存档配置重新创建
-        const auto world = args.value("world").value_or(kDefaultWorld);
+    // reset_world 与 --reuse：游戏已经在这个存档里时直接复用（与 mcdk run --reuse 相同），否则重建
+    if (fresh && !args.has("fresh") && args.has("reuse")) {
         const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
-        if (const auto game = currentWorld(state); game.first && game.second == world) {
+        if (const auto game = currentWorld(state); game.first && game.second == world.value_or(kDefaultWorld)) {
+            fresh = false;
+        }
+    }
+    json syncData = nullptr;
+    int  syncExit = 0;
+    if (project.value() && !args.has("no-sync")) {
+        SyncRequest request;
+        request.dirs    = project.value()->modDirs;
+        request.world   = world;
+        request.mode    = fresh ? "none" : "auto"; // 要重建存档时不必先重载
+        request.timeout = timeout.value();
+        request.rerun   = commandLine("launch", args);
+        request.project = &*project.value();
+        auto synced     = syncToDevice(context, device, request);
+        if (!synced) {
+            return std::move(synced).error();
+        }
+        if (synced.value().failure) {
+            return std::move(synced).value();
+        }
+        syncData = std::move(synced.value().data);
+        syncExit = synced.value().exitCode; // 有模块热更失败（6）时照常启动，退出码保留
+    }
+
+    if (fresh) {
+        // 重建存档：游戏正在用这个存档时先结束游戏，再删除存档数据，进入时按存档配置重新创建
+        const auto target = world.value_or(kDefaultWorld);
+        const auto state  = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+        if (const auto game = currentWorld(state); game.first && game.second == target) {
             const auto stopped = deviceCall(daemon.value(), device, "game.stop", json::object(), 15s);
             if (!stopped.ok) {
                 return failed(stopped);
@@ -274,16 +330,16 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
                 return failed(exited);
             }
         }
-        const auto reset = deviceCall(daemon.value(), device, "world.reset", {{"id", world}}, 30s);
+        const auto reset = deviceCall(daemon.value(), device, "world.reset", {{"id", target}}, 30s);
         if (!reset.ok && !(reset.failure.error.code == ErrorCode::invalid_argument && reset.failure.error.message.starts_with("No world named"))) {
             return failed(reset);
         }
     }
 
-    json params{{"reuse", args.has("reuse")}};
-    if (const auto world = args.value("world")) {
+    json params{{"reuse", args.has("reuse") && !fresh}};
+    if (world) {
         params["world"]      = *world;
-        params["world_name"] = *world;
+        params["world_name"] = project.value() ? project.value()->worldSettings.value("name", *world) : *world;
     }
     const auto launched = deviceCall(daemon.value(), device, "game.launch", params, 30s);
     if (!launched.ok) {
@@ -308,6 +364,15 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     }
     outcome.data            = summarize(reached.result);
     outcome.data["reused"]  = launched.result.value("reused", false);
+    if (project.value()) {
+        outcome.data["project"] = project.value()->toJson();
+        outcome.data["fresh"]   = fresh;
+    }
+    if (!syncData.is_null()) {
+        syncData.erase("project");
+        outcome.data["sync"] = std::move(syncData);
+    }
+    outcome.exitCode = syncExit;
     return outcome;
 }
 
@@ -953,23 +1018,32 @@ void humanWorld(const json& data, std::ostream& out) {
 
 // ---- sync --------------------------------------------------------------------
 
-Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
-    auto timeout = timeoutArg(args, 90);
-    if (!timeout) {
-        return std::move(timeout).error();
+// .mcdev.json（MCDevTool 工程）：--project / --config / --set 显式指定时一定读取；
+// implicit 为 true 时还会在当前目录自动发现（没有就当作不是工程）。
+Result<std::optional<host::McdevProject>> projectFor(const ParsedArgs& args, const bool implicit) {
+    host::McdevProjectOptions options;
+    if (const auto project = args.value("project")) {
+        options.project = pathFromUtf8(*project);
     }
-    const auto mode = args.value("reload").value_or("auto");
-    const auto dir  = args.positionals.empty() ? std::string(".") : args.positionals.front();
-    std::error_code ignored;
-    const auto      root = std::filesystem::weakly_canonical(pathFromUtf8(dir), ignored);
+    if (const auto config = args.value("config")) {
+        options.config = pathFromUtf8(*config);
+    }
+    if (const auto found = args.options.find("set"); found != args.options.end()) {
+        options.overrides = found->second;
+    }
+    if (!implicit && !options.project && !options.config && options.overrides.empty()) {
+        return std::optional<host::McdevProject>();
+    }
+    return host::loadMcdevProject(options);
+}
 
-    // 本机指纹缓存：每个 Mod 目录一个文件，大小与修改时间没变的文件不再读取
-    ContentHasher dirKey;
-    dirKey.update(asBytes(pathToUtf8(root)));
-    const auto cacheFile = homeFor(context) / "cache" / ("sync-" + dirKey.hex() + ".txt");
+// 同步若干 Mod 目录到手机上的一个存档，再按 mode 重载（nlk sync 与工程模式的 nlk launch 共用）。
+Result<CommandOutcome> syncToDevice(Context& context, const std::string& device, const SyncRequest& request) {
+    // 本机指纹缓存（所有目录共用一个文件，按绝对路径记录）：大小与修改时间没变的文件不再读取
+    const auto cacheFile = homeFor(context) / "cache" / "sync-hashes.txt";
     HashCache  cache;
     cache.load(cacheFile);
-    auto packs = host::scanModDir(root, &cache);
+    auto packs = host::scanModDirs(request.dirs, &cache);
     if (!packs) {
         return std::move(packs).error();
     }
@@ -979,30 +1053,46 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     if (!daemon) {
         return std::move(daemon).error();
     }
-    const auto device = deviceArg(args);
-
-    // 目标存档：--world；没给时用游戏正在运行的存档，游戏没运行时用默认存档
-    const auto state  = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+    const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
     if (wantsPairing(state)) {
-        return needsPairing(daemon.value(), commandLine("sync", args));
+        return needsPairing(daemon.value(), request.rerun);
     }
-    const auto game   = currentWorld(state);
-    const auto world  = args.value("world").value_or(game.first && !game.second.empty() ? game.second : std::string(kDefaultWorld));
+    const auto game  = currentWorld(state);
+    const auto world = request.world.value_or(game.first && !game.second.empty() ? game.second : std::string(kDefaultWorld));
+
+    json data = json::object();
+    if (request.project != nullptr && !request.dryRun) {
+        auto settings  = request.project->worldSettings;
+        settings["id"] = world;
+        const auto configured = deviceCall(daemon.value(), device, "world.configure", settings, 30s);
+        if (!configured.ok) {
+            return failed(configured, request.rerun);
+        }
+        data["world_created"] = configured.result.value("created", false);
+    }
 
     const auto started = std::chrono::steady_clock::now();
     const auto remote  = deviceCall(daemon.value(), device, "sync.manifest", host::manifestRequest(packs.value(), world), 60s);
     if (wantsPairing(remote)) {
-        return needsPairing(daemon.value(), commandLine("sync", args));
+        return needsPairing(daemon.value(), request.rerun);
     }
     if (!remote.ok) {
         return failed(remote);
     }
     const auto plan = host::planSync(packs.value(), remote.result);
-    json       data = host::toJson(plan);
-    data["dir"]     = pathToUtf8(root);
-    data["world"]   = world;
-    data["cache"]   = {{"local_hits", cache.hits()}, {"local_misses", cache.misses()}, {"device", remote.result.value("cache", json::object())}};
-    if (args.has("dry-run")) {
+    data.update(host::toJson(plan));
+    json dirs = json::array();
+    for (const auto& dir : request.dirs) {
+        std::error_code ignored;
+        dirs.push_back(pathToUtf8(std::filesystem::weakly_canonical(dir, ignored)));
+    }
+    data["dirs"]  = std::move(dirs);
+    data["world"] = world;
+    data["cache"] = {{"local_hits", cache.hits()}, {"local_misses", cache.misses()}, {"device", remote.result.value("cache", json::object())}};
+    if (request.project != nullptr) {
+        data["project"] = request.project->toJson();
+    }
+    if (request.dryRun) {
         data["dry_run"] = true;
         CommandOutcome outcome;
         outcome.data = std::move(data);
@@ -1020,14 +1110,14 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
         }
     }
     if (!files.empty()) {
-        const auto uploadTimeout = std::max(timeout.value(), milliseconds(300'000));
+        const auto uploadTimeout = std::max(request.timeout, milliseconds(300'000));
         const auto uploaded      = callDaemon(daemon.value(), "device.upload",
-                                              {{"device", device}, {"files", std::move(files)}, {"codec", args.value("codec").value_or("zstd")},
+                                              {{"device", device}, {"files", std::move(files)}, {"codec", request.codec},
                                                {"timeout_ms", uploadTimeout.count()}},
                                               uploadTimeout + kSlack);
         ++requests;
         if (!uploaded.ok) {
-            return failed(uploaded, commandLine("sync", args));
+            return failed(uploaded, request.rerun);
         }
         data["upload"] = uploaded.result;
     }
@@ -1039,21 +1129,21 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
                                             {{"type", pack.type}, {"name", pack.name}, {"paths", changes.remove}}, 60s);
             ++requests;
             if (!removed.ok) {
-                return failed(removed, commandLine("sync", args));
+                return failed(removed, request.rerun);
             }
         }
     }
     const auto committed = deviceCall(daemon.value(), device, "sync.commit", host::activePacks(packs.value(), world), 60s);
     if (!committed.ok) {
-        return failed(committed, commandLine("sync", args));
+        return failed(committed, request.rerun);
     }
-    data["active"]        = committed.result.value("active", json::object());
+    data["active"]          = committed.result.value("active", json::object());
     data["collected_packs"] = committed.result.value("removed", json::array());
-    data["transfer"]      = {{"requests", requests + 1},
-                             {"ms", std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - started).count()}};
+    data["transfer"]        = {{"requests", requests + 1},
+                               {"ms", std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - started).count()}};
 
     // 重载：auto 按变更类型选择；只有游戏正在这个存档里时才重载，否则下次进入这个存档时自然加载
-    const auto kind = mode == "auto" ? plan.reload : mode;
+    const auto kind = request.mode == "auto" ? plan.reload : request.mode;
     CommandOutcome outcome;
     if (kind == "none") {
         data["reload"] = {{"kind", "none"}};
@@ -1071,7 +1161,7 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
         outcome.data   = std::move(data);
         return outcome;
     }
-    auto reloaded = reloadOnDevice(daemon.value(), device, kind, kind == "python" ? json(plan.pythonModules) : json::array(), timeout.value());
+    auto reloaded = reloadOnDevice(daemon.value(), device, kind, kind == "python" ? json(plan.pythonModules) : json::array(), request.timeout);
     reloaded.data["kind"] = kind;
     if (reloaded.failure) {
         // 文件已经同步完成，只是重载失败：带上同步结果
@@ -1085,7 +1175,53 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     return outcome;
 }
 
+Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
+    auto timeout = timeoutArg(args, 90);
+    if (!timeout) {
+        return std::move(timeout).error();
+    }
+    // 不给目录时：当前目录有 .mcdev.json 就按工程同步（included_mod_dirs 与 world_folder_name），否则同步当前目录
+    auto project = projectFor(args, args.positionals.empty());
+    if (!project) {
+        return std::move(project).error();
+    }
+    SyncRequest request;
+    request.timeout = timeout.value();
+    request.mode    = args.value("reload").value_or("auto");
+    request.codec   = args.value("codec").value_or("zstd");
+    request.dryRun  = args.has("dry-run");
+    request.rerun   = commandLine("sync", args);
+    if (!args.positionals.empty()) {
+        for (const auto& dir : args.positionals) {
+            request.dirs.push_back(pathFromUtf8(dir));
+        }
+    } else if (project.value()) {
+        request.dirs = project.value()->modDirs;
+    } else {
+        request.dirs.push_back(std::filesystem::path("."));
+    }
+    if (const auto world = args.value("world")) {
+        request.world = *world;
+    } else if (project.value()) {
+        request.world = project.value()->worldId;
+    }
+    if (project.value()) {
+        request.project = &*project.value();
+    }
+    return syncToDevice(context, deviceArg(args), request);
+}
+
 void humanSync(const json& data, std::ostream& out) {
+    if (const auto project = data.find("project"); project != data.end()) {
+        out << "project " << project->value("config", "") << " -> world " << data.value("world", "")
+            << (data.value("world_created", false) ? " (created)" : "") << '\n';
+        for (const auto& key : project->value("unsupported", json::array())) {
+            out << "  not supported on the phone: " << key.get<std::string>() << '\n';
+        }
+        for (const auto& key : project->value("unknown", json::array())) {
+            out << "  unknown --set key: " << key.get<std::string>() << '\n';
+        }
+    }
     for (const auto& pack : data.value("packs", json::array())) {
         out << pack.value("type", "") << " pack " << pack.value("source", "") << " [" << pack.value("name", "") << "]"
             << (pack.value("added", false) ? " (new)" : "") << ": "

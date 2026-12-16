@@ -71,19 +71,31 @@ public final class AgentService extends Service {
     public void onCreate() {
         super.onCreate();
         startForeground(NOTIFICATION_ID, buildNotification("正在启动", null, false));
-        controller = AgentController.get(this);
-        console = new dev.netherlink.agent.console.ConsoleOverlay(this, () -> controller.setConsole(false));
-        int port = controller.start(new AgentController.ChangeListener() {
-            @Override
-            public void onStateChanged(JSONObject state) {
-                updateNotification(state);
-            }
+        int port;
+        try {
+            controller = AgentController.get(this);
+            console = new dev.netherlink.agent.console.ConsoleOverlay(this, () -> controller.setConsole(false));
+            port = controller.start(new AgentController.ChangeListener() {
+                @Override
+                public void onStateChanged(JSONObject state) {
+                    updateNotification(state);
+                }
 
-            @Override
-            public void onConsoleChanged(boolean enabled) {
-                console.setEnabled(enabled);
-            }
-        });
+                @Override
+                public void onConsoleChanged(boolean enabled) {
+                    console.setEnabled(enabled);
+                }
+            });
+        } catch (Throwable error) {
+            // 记下原因给界面显示（例如原生库加载失败），然后照常崩溃，由系统重启
+            AgentStartup.record(this, "后台服务启动时出错", error);
+            throw error;
+        }
+        if (port <= 0) {
+            AgentStartup.record(this, "原生运行时没有启动（本机端口不可用）", null);
+        } else {
+            AgentStartup.clear(this);
+        }
         Log.i(TAG, "agent service started, runtime port " + port);
     }
 

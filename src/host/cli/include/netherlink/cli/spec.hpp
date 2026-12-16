@@ -33,6 +33,7 @@ struct PositionalSpec {
     std::string              help;
     bool                     required = false;
     std::vector<std::string> choices;
+    bool                     variadic = false; // 只能用于最后一个：接收剩下的全部参数
 };
 
 struct ParsedArgs {

@@ -415,6 +415,48 @@ void phoneRejectsBadUploads() {
     CHECK(!fixture.call("sync.commit", {{"world", "../w"}}).ok());
 }
 
+void multipleModDirs() {
+    Fixture fixture;
+    const auto other = fixture.root / "OtherMod";
+    writeFile(other / "manifest.json", manifest("11111111-2222-3333-4444-555555555555", "data"));
+    writeFile(other / "otherScripts" / "modMain.py", "x = 1\n");
+    auto packs = nl::host::scanModDirs({fixture.mod, other, fixture.mod / ".." / "MyMod"}); // 同一目录给两次只算一次
+    CHECK(packs.ok() && packs.value().size() == 3);
+    CHECK(packs.value()[2].name == "11111111222233334444555555555555" && packs.value()[2].source == "OtherMod");
+
+    // 两个目录里有同一个 uuid 的包：报错
+    const auto twin = fixture.root / "Twin";
+    writeFile(twin / "manifest.json", manifest(kBpUuid, "data"));
+    const auto clash = nl::host::scanModDirs({fixture.mod, twin});
+    CHECK(!clash.ok() && clash.error().message.find(kBpUuid) != std::string::npos);
+    CHECK(!nl::host::scanModDirs({}).ok());
+
+    // 多目录一起同步：这个存档启用两个 Mod 的全部包
+    auto remote = fixture.call("sync.manifest", nl::host::manifestRequest(packs.value(), "multi"));
+    CHECK(remote.ok());
+    CHECK(fixture.call("sync.commit", nl::host::activePacks(packs.value(), "multi")).ok());
+    const auto config = fixture.worldConfig("multi");
+    CHECK(config["behavior_packs"].size() == 2 && config["resource_packs"].size() == 1);
+}
+
+void configureWorlds() {
+    Fixture fixture;
+    // 没有配置：创建
+    auto first = fixture.call("world.configure", {{"id", "MC_DEV_WORLD"}, {"name", "Dev"}, {"type", "infinite"}, {"game_mode", "survival"},
+                                                  {"cheats", false}, {"seed", "42"}});
+    CHECK(first.ok() && first.value()["created"] == true);
+    CHECK(fixture.worldConfig("MC_DEV_WORLD")["type"] == "infinite" && fixture.worldConfig("MC_DEV_WORLD")["cheats"] == false);
+    // 已启用的包保留，只改给出的选项
+    fixture.sync("MC_DEV_WORLD");
+    auto second = fixture.call("world.configure", {{"id", "MC_DEV_WORLD"}, {"game_mode", "creative"}});
+    CHECK(second.ok() && second.value()["created"] == false);
+    const auto config = fixture.worldConfig("MC_DEV_WORLD");
+    CHECK(config["game_mode"] == "creative" && config["type"] == "infinite" && config["seed"] == "42" && config["name"] == "Dev");
+    CHECK(config["behavior_packs"] == json::array({kBp}));
+    CHECK(!fixture.call("world.configure", {{"id", "bad id"}}).ok());
+    CHECK(!fixture.call("world.configure", {{"id", "x"}, {"type", "cube"}}).ok());
+}
+
 void fetchFromOutbox() {
     Fixture    fixture;
     const auto outbox = fixture.phoneDir / "nl" / "outbox";
@@ -456,5 +498,7 @@ int main() {
     cacheForgetsDeletedFiles();
     phoneRejectsBadUploads();
     fetchFromOutbox();
+    multipleModDirs();
+    configureWorlds();
     return nl::test::finish("mod_sync_tests");
 }

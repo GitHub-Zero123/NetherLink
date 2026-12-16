@@ -275,7 +275,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             game = new JSONObject();
         }
         String phase = game.optString("phase", "none");
-        boolean runtimeReady = runtime != null && runtime.optBoolean("confirmed") && runtime.optBoolean("supported");
+        boolean runtimeReady = runtime != null && runtime.optBoolean("confirmed") && runtime.optBoolean("usable");
         JSONObject exit = game.optJSONObject("exit");
         String key = phase + "|" + game.optString("session") + "|" + runtimeReady + "|" + busy
                 + "|" + (exit != null ? exit.optString("reason") + exit.optString("system_reason") : "");

@@ -102,7 +102,7 @@ PC（Windows / MSVC）
 | `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--name`、`--qr <png>`（备用路径） |
 | `nlk devices` | 已配对设备、在线状态、链路质量、就绪条件 | `remove <设备>` |
 | `nlk doctor` | 逐项检查就绪条件（§7），一次性报出所有缺项和对应的 `user_steps` | `-d` |
-| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）、`--fresh`（先删除存档数据，按存档设置重新生成；游戏正在这个存档里时先结束游戏） |
+| `nlk launch` | 唤起游戏并进入世界；没给 `--world` 且找到 `.mcdev.json` 时按工程配置先同步再进入（见下方"MCDevTool 工程"） | `--project`、`--config`、`--set`、`--no-sync`、`--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）、`--fresh`（先删除存档数据，按存档设置重新生成；游戏正在这个存档里时先结束游戏） |
 | `nlk wait` | 等到某个状态：`device`（有设备在线）、`process`、`world`、`exited` | `--session <id>`、`--after <epoch>`、`--timeout` |
 | `nlk status` | 设备、链路、游戏阶段、`world_epoch`、时间线、就绪条件。只读 daemon 的状态，不往手机发请求 | |
 | `nlk stop` | 结束游戏并等到退出（目前直接结束进程；保存退出随 M2 加入） | `--timeout` |
@@ -111,7 +111,7 @@ PC（Windows / MSVC）
 | `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout`；分源（`--source`）随 logcat 接入加入 |
 | `nlk shot` | 截取游戏画面保存到 PC 上的文件，`data.path` 是文件路径；同时返回原始画面尺寸与区域对应的像素矩形，便于把图上位置换算回全屏 | `--max-edge`（长边上限，默认 960，只缩不放）或 `--scale`（二选一）、`--region 左,上,宽,高`（占画面的比例，先按原始分辨率裁剪再缩放）、`-o`（默认当前目录下 `.netherlink/shots/shot-<时间>.<格式>`）、`--format png\|jpg`、`--quality`、`--timeout` |
 | `nlk reload` | `python`：热更已加载、源文件改过的模块（逐个给出结果，有失败时退出码 6）；`addons` / `world`：重载资源与存档，等到重新进入世界才返回新的 `world_epoch` | `python\|addons\|world`、`--module <名>`（可重复，只用于 python）、`--timeout` |
-| `nlk sync [dir]` | 增量同步 Mod（只传有变化的文件），作为某个存档启用的包；再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在这个存档里时只同步 | `dir`：一个包或一个放包的目录（默认当前目录）、`--world`（默认游戏所在的存档，游戏没运行时为 `netherlink_test`）、`--reload auto\|none\|python\|addons\|world`、`--codec zstd\|none`（默认 zstd）、`--dry-run`、`--timeout` |
+| `nlk sync [dir...]` | 增量同步 Mod（只传有变化的文件），作为某个存档启用的包；再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在这个存档里时只同步 | `dir`：一个或多个目录，每个是一个包或一个放包的目录（不给时用 `.mcdev.json` 的 `included_mod_dirs`，没有工程配置时为当前目录；多个目录里有相同 uuid 的包时报错）、`--project`、`--config`、`--set`、`--world`（默认游戏所在的存档，游戏没运行时为 `netherlink_test`）、`--reload auto\|none\|python\|addons\|world`、`--codec zstd\|none`（默认 zstd）、`--dry-run`、`--timeout` |
 | `nlk world` | 手机上的存档：`list`、`create <id>`、`remove <id>`、`reset <id>`。每个存档有自己的设置和启用的包，可以用不同存档跑不同 Mod 的测试 | `create` 的 `--name`、`--seed`、`--type flat\|infinite\|old`、`--mode creative\|survival\|adventure`、`--difficulty`、`--cheats`、`--keep-inventory`、`--daylight-cycle`、`--weather-cycle`、`--mob-spawn` |
 | `nlk test` | 在游戏里执行测试代码，收集 `[NL_TEST] {"case":..,"ok":..}` 结果行，直到 `{"done":true}`；全部通过退出码 0，有失败 6，没等到结束 5 | `<文件>` / `-` / `-c`、`--side`（默认 server）、`--repeat`（汇总并标出不稳定）、`--until <正则>`（代替 done 行）、`--timeout`（默认 60） |
 | `nlk daemon` | `start\|stop\|status`，一般不需要手动调用 | |
@@ -140,6 +140,19 @@ nlk shot -o .netherlink\tmp\after.png --scale 0.5
 | `call <工具> --args` | `call <方法> --args` | 方法定义由手机上的 agent 公布 |
 | `ps` | `status` / `devices` | 多一层设备 |
 | `stop` | `stop` | |
+| `run`（读 `.mcdev.json`） | `launch`（同一份 `.mcdev.json`） | 先把 `included_mod_dirs` 同步到手机，再按配置进入存档 |
+
+**MCDevTool 工程**（`host/mcdev_project.hpp`）：开发主力仍在 PC 上，工程里通常已经有 `.mcdev.json`，`nlk launch` / `nlk sync` 直接读它，行为与 `mcdk run` 一致：
+
+- 查找：`--config <文件>`（相对当前目录）> `--project <目录>/.mcdev.json` > 当前目录的 `.mcdev.json`。允许注释。显式给了却找不到时报错；`launch` 给了 `--world` 时不读工程。
+- 覆盖：`--set 键=值`（可重复，点号表示嵌套键，值按 JSON 解析、失败时当字符串）。
+- `included_mod_dirs`（字符串或 `{path, enabled}`，默认 `["./"]`，相对工程目录）→ 同步目录；每个目录自己是包（有 `manifest.json`）就用它，否则用它的直接子目录里的包，与 MCDevTool 一致。
+- `world_folder_name`（默认 `MC_DEV_WORLD`）→ 存档 id；`world_name`、`world_type`（0 旧版 / 1 无限 / 2 平坦）、`game_mode`（0 生存 / 1 创造 / 2 冒险）、`world_seed`（null 随机）、
+  `enable_cheats`、`keep_inventory`、`do_weather_cycle`、`do_daylight_cycle` → 存档设置（agent `world.configure`：有则更新、无则创建，不动已启用的包）。
+  规则类设置在**每次**进入存档时写入（`set_world_info` 只改给出的字段），种子和类型只在生成时生效——与 mcdk 每次启动改写 level.dat 一致。
+- `reset_world` → `launch` 时重新生成存档（`--reuse` 且游戏已在这个存档里时不重置）。
+- PC 专用的键（游戏路径、调试器、日志、插件、`auto_hot_reload_mods` 等）列在结果的 `ignored` 里；地图工程（`world_source_path`）、实验玩法、`auto_join_game: false`
+  列在 `unsupported` 里，不报错；不认识的键列在 `unknown` 里。
 
 ### 4.5 JSON 输出格式
 
@@ -369,7 +382,9 @@ AI   nlk launch      → 之后与 MCDK 的体感一致
 
 1. 在 Manifest 中声明 `<queries><package android:name="com.netease.mctest"/></queries>`（Android 11+ 的包可见性），**不需要** `QUERY_ALL_PACKAGES`。
 2. 运行时读取 `ApplicationInfo`，拿到 `sourceDir`（base.apk）、`nativeLibraryDir` 和 `versionCode`。
-3. **版本固定**：只接受已适配的 versionCode，不认识的版本明确报错（`runtime_version_unsupported`），不尝试运行。
+3. **版本确认**：已验证的 versionCode 记在 `DevRuntime.VERIFIED_VERSION_CODES`（当前 3.10.100.301421）。其他版本不拒绝——引擎接口在版本之间通常不变——
+   向导里标为"未验证"，写明已验证的版本和可能的兼容问题，由用户确认后使用。确认记录绑定 versionCode 与签名，任一变化都需要重新确认。
+   唯一的硬条件是引擎库 `libminecraftpe.so`（arm64）存在，缺失时为 `runtime_engine_missing`。`runtime` 状态里有 `verified`、`verified_versions`、`usable`。
 4. **代码（已实现，`android/`）**：`AppComponentFactory` 拦截 Manifest 中声明的 `com.mojang.minecraftpe.MainActivity`，构造游戏类加载器 `DexClassLoader([NetherLink base.apk, dev base.apk(+splits)], 父 = 平台加载器)`，实例化 **`NlGameActivity extends com.mojang.minecraftpe.MainActivity`**。这个薄子类只负责资源、`getClassLoader` 和生命周期证据，其余全部沿用 dev 版自己的实现。
    - 与 mcpywrap 的区别：mcpywrap 用 903 行的类**整体替换** `MainActivity`，并给几百个 native 回调写桩；薄子类只覆盖几个方法，对版本变化不敏感得多。
    - 依据：dex 分析显示 dev 版 `MainActivity` 是 public、继承 `GameActivity`、`onCreate` 为 public，且没有 final 方法。
@@ -427,7 +442,7 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
 | 电池优化豁免 | 防止后台被杀、网络被限制 | `PowerManager.isIgnoringBatteryOptimizations` | 在设置中把 NetherLink 设为"不优化"（App 内直接跳转） |
 | 后台启动游戏 | AI 随时拉起游戏 | `Settings.canDrawOverlays`，或待命页正在前台；同时检查小米 AppOp 10021 这类厂商限制 | 授予"显示在其他应用上层" |
 | 屏幕可用 | 游戏只在可见时渲染和 tick | `PowerManager.isInteractive`、`KeyguardManager.isKeyguardLocked` | 解锁手机；建议关闭锁屏，并打开"充电时保持唤醒" |
-| dev 版已确认 | 版本固定（见上文"加载方式"第 3 条） | 确认记录与当前版本、签名一致 | 在 App 中确认 dev 版 |
+| dev 版已确认 | 版本确认（见上文"加载方式"第 3 条） | 确认记录与当前版本、签名一致 | 在 App 中确认 dev 版 |
 
 补充：
 

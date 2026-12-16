@@ -7,7 +7,8 @@
 #   WORLDS_DIR   存档配置目录（agent 维护，<id>.json：名称、创建选项、启用的包）
 #   NL_CONFIG    {world_id, world_name, behavior_packs, resource_packs}：启动参数与固定启用的包
 #
-# 存档不存在时按配置创建；每次执行都重新读取配置，所以同步 Mod 后重进存档就会带上新的包列表。
+# 存档不存在时按配置创建；已存在且有配置时写入配置里的游戏规则。每次执行都重新读取配置，
+# 所以同步 Mod 后重进存档就会带上新的包列表，改了 .mcdev.json 的规则下次进入就生效。
 import json
 import os
 import traceback
@@ -46,24 +47,31 @@ try:
     _level_name = _utf8(_opt('name', None) or _cfg['world_name'])
     # 世界目录由引擎决定（实测在外部私有目录），内部与外部都检查
     _exists = any(os.path.isfile(os.path.join(r, 'minecraftWorlds', _level_id, 'level.dat')) for r in DATA_ROOTS)
-    if not _exists and world.create_world(_level_id, _GENERATOR.get(_opt('type', 'flat'), 2), False, False,
-                                          _utf8(_opt('seed', '20261216'))):
-        world.set_world_info(_level_id, {
-            'basic_info': {
-                'game_type': _GAME_MODE.get(_opt('game_mode', 'creative'), 1),
-                'difficulty': _DIFFICULTY.get(_opt('difficulty', 'peaceful'), 0),
-                'level_name': _level_name,
-                'player_permission_level': 1,
-            },
-            'option_info': {},
-            'cheat_info': {
-                'enable': bool(_opt('cheats', True)),
-                'keep_inventory': bool(_opt('keep_inventory', True)),
-                'daylight_cycle': bool(_opt('daylight_cycle', True)),
-                'weather_cycle': bool(_opt('weather_cycle', True)),
-                'mob_spawn': bool(_opt('mob_spawn', True)),
-            },
-        })
+    _rules = {
+        'basic_info': {
+            'game_type': _GAME_MODE.get(_opt('game_mode', 'creative'), 1),
+            'difficulty': _DIFFICULTY.get(_opt('difficulty', 'peaceful'), 0),
+            'level_name': _level_name,
+            'player_permission_level': 1,
+        },
+        'option_info': {},
+        'cheat_info': {
+            'enable': bool(_opt('cheats', True)),
+            'keep_inventory': bool(_opt('keep_inventory', True)),
+            'daylight_cycle': bool(_opt('daylight_cycle', True)),
+            'weather_cycle': bool(_opt('weather_cycle', True)),
+            'mob_spawn': bool(_opt('mob_spawn', True)),
+        },
+    }
+    if not _exists:
+        # 种子与地形类型只在生成存档时生效
+        if world.create_world(_level_id, _GENERATOR.get(_opt('type', 'flat'), 2), False, False,
+                              _utf8(_opt('seed', '20261216'))):
+            world.set_world_info(_level_id, _rules)
+    elif _world:
+        # 有存档配置时每次进入都写入游戏规则（与 MCDevTool 每次启动更新 level.dat 相同）；
+        # set_world_info 只改给出的字段，其他设置保留
+        world.set_world_info(_level_id, _rules)
     application.instance.InitOfflinePlayer(0, 'NetherLink')
     engine_notify_handler.instance.set_offline_start('1')
     # 启用的包：NL_CONFIG 里固定的 + 这个存档配置里的（按包名在 games/com.netease 的行为包 / 资源包目录里找）

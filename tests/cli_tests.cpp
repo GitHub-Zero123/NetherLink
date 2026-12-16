@@ -122,6 +122,12 @@ void usageErrorsAreJsonWhenRequested() {
     CHECK(runCli({"--json", "test", "-c", "x", "--repeat", "0"}).exitCode == 2);
     CHECK(runCli({"--json", "test", "-c", "x", "--until", "("}).exitCode == 2);
     CHECK(runCli({"--json", "test", "no_such_test_file.py"}).exitCode == 2);
+
+    // 多目录：任何一个不对都在连接 daemon 之前报错；.mcdev.json 显式指定却找不到也一样
+    CHECK(runCli({"--json", "sync", ".", "no_such_mod_dir_for_tests"}).exitCode == 2);
+    CHECK(runCli({"--json", "sync", "--config", "no_such_config.json"}).exitCode == 2);
+    CHECK(runCli({"--json", "launch", "--set", "reset_world=true"}).exitCode == 2); // 当前目录没有 .mcdev.json
+    CHECK(runCli({"--json", "launch", "--project", "no_such_project_dir"}).exitCode == 2);
 }
 
 void plannedCommandsReportNotImplemented() {

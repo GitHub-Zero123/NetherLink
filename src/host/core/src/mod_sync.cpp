@@ -134,6 +134,38 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input, HashCache* cache)
     return packs;
 }
 
+Result<std::vector<ModPack>> scanModDirs(const std::vector<fs::path>& dirs, HashCache* cache) {
+    if (dirs.empty()) {
+        return makeError(ErrorCode::invalid_argument, "No mod directory given");
+    }
+    std::vector<ModPack>                   packs;
+    std::set<std::string>                  seenDirs;
+    std::map<std::string, std::string>     owners; // type/name → 来源（目录/包目录名）
+    for (const auto& input : dirs) {
+        std::error_code error;
+        const auto      dir = pathToUtf8(fs::weakly_canonical(input, error));
+        if (!seenDirs.insert(dir).second) {
+            continue;
+        }
+        auto scanned = scanModDir(input, cache);
+        if (!scanned) {
+            return std::move(scanned).error();
+        }
+        for (auto& pack : scanned.value()) {
+            const auto id     = key(pack.type, pack.name);
+            const auto source = pathToUtf8(pack.dir);
+            if (const auto found = owners.find(id); found != owners.end()) {
+                return makeError(ErrorCode::invalid_argument,
+                                 "Two packs share the uuid " + pack.uuid + ": " + found->second + " and " + source,
+                                 "Each pack needs its own header.uuid in manifest.json");
+            }
+            owners.emplace(id, source);
+            packs.push_back(std::move(pack));
+        }
+    }
+    return packs;
+}
+
 json manifestRequest(const std::vector<ModPack>& packs, const std::string& world) {
     json list = json::array();
     for (const auto& pack : packs) {

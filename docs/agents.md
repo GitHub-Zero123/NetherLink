@@ -66,6 +66,16 @@ nlk stop --json                                             # 结束游戏
   - 游戏不在目标存档里时只同步、不重载（`data.reload.skipped`），下一次 `nlk launch --world <id>` 进入时自动带上这些包。
   - 想自己决定时用 `--reload none|python|addons|world`；`--dry-run` 只看会改什么。
   - 不要自己改手机上的文件、也不需要打包成 `.mcs`：普通 `.py` 可以直接加载和热更。
+  - 可以一次给多个目录：`nlk sync .\mods\A .\mods\B --world x`，它们的包合起来是存档启用的全部包；不同目录里有相同 uuid 的包时报错（退出码 2）。
+- **MCDevTool 工程**：工程目录里有 `.mcdev.json` 时，不带 `--world` 的 `nlk launch` 和不带目录的 `nlk sync` 都按它工作，等同 `mcdk run`：
+  ```text
+  nlk launch --json                     # 同步 included_mod_dirs 的全部 Mod，按配置设置并进入存档 world_folder_name
+  nlk sync --json                       # 改完代码后增量同步 + 自动重载
+  nlk launch --set game_mode=0 --json   # 临时覆盖配置（可重复；值按 JSON 解析）
+  ```
+  - 结果里 `data.project` 给出读取的配置文件、存档、Mod 目录，以及 `ignored`（PC 专用的键）、`unsupported`（地图工程、实验玩法等，未生效）、`unknown`。
+  - `reset_world: true` 时每次 `launch` 都重新生成存档；想保留当前进度用 `--reuse`（游戏已在这个存档里时不重置）。
+  - 配置不在当前目录时用 `--project <目录>` 或 `--config <文件>`；`--no-sync` 只进入存档不同步。
 - **存档**：不同 Mod 的测试用不同存档，互不影响。
   ```text
   nlk world create titan --type flat --mode creative --json   # 只写设置，第一次进入时生成

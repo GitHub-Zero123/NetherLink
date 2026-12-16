@@ -42,6 +42,21 @@ OptionSpec timeoutOption(const std::string& defaultText) {
     return valued("timeout", "seconds", "Give up after this many seconds (default " + defaultText + ")");
 }
 
+// MCDevTool 工程（.mcdev.json）的选项，与 mcdk run 相同
+OptionSpec projectOption() {
+    return valued("project", "dir", "MCDevTool project directory: .mcdev.json and its relative paths (default: the current directory)");
+}
+
+OptionSpec configOption() {
+    return valued("config", "file", "MCDevTool config to read (default: <project>/.mcdev.json)");
+}
+
+OptionSpec setOption() {
+    auto option       = valued("set", "key=value", "Override a .mcdev.json key, e.g. reset_world=true or world_folder_name=smoke (repeatable)");
+    option.repeatable = true;
+    return option;
+}
+
 PositionalSpec positional(
     std::string name, std::string help, const bool required = false, std::vector<std::string> choices = {}
 ) {
@@ -157,9 +172,11 @@ std::vector<CommandSpec> buildCommands() {
     list.push_back(
         {"launch",
          "Launch the game on the phone and wait until it is in a world",
-         {valued("world", "id", "World to enter (created from its nlk world settings if missing; default netherlink_test)"),
+         {valued("world", "id", "World to enter (created from its nlk world settings if missing; default: the .mcdev.json world, else netherlink_test)"),
           flag("reuse", "Return the running session when it is already in this world"),
           flag("fresh", "Delete the world's data first (stopping the game if it is in that world) so it is generated anew"),
+          flag("no-sync", "With a .mcdev.json project: do not sync its mods before launching"),
+          projectOption(), configOption(), setOption(),
           valued("wait", "state", "Return once this state is reached (default world)", {"process", "world", "none"}),
           timeoutOption("90")},
          {},
@@ -252,11 +269,17 @@ std::vector<CommandSpec> buildCommands() {
          {valued("reload", "mode", "auto (default): python when only .py files in behavior packs changed, addons for anything else, "
                                    "none when nothing changed; or force none / python / addons / world",
                  {"auto", "none", "python", "addons", "world"}),
-          valued("world", "id", "World whose enabled packs become these packs (default: the world the game is in, else netherlink_test)"),
+          valued("world", "id", "World whose enabled packs become these packs (default: the .mcdev.json world, else the world the game is in, else netherlink_test)"),
+          projectOption(), configOption(), setOption(),
           valued("codec", "codec", "Compression of the upload stream (default zstd)", {"zstd", "none"}),
           flag("dry-run", "Only report what would change"),
           timeoutOption("90")},
-         {positional("dir", "A pack directory (with manifest.json) or a directory of packs; default: the current directory")},
+         {[] {
+             auto dirs     = positional("dir", "Pack directories (with manifest.json) or directories of packs, synced together; "
+                                               "default: included_mod_dirs of .mcdev.json in the current directory, else the current directory");
+             dirs.variadic = true;
+             return dirs;
+         }()},
          "M3",
          session.sync,
          session.humanSync}
@@ -379,7 +402,7 @@ nlohmann::json commandSchema(const CommandSpec& command) {
     }
     nlohmann::json positionals = nlohmann::json::array();
     for (const auto& item : command.positionals) {
-        nlohmann::json object{{"name", item.name}, {"help", item.help}, {"required", item.required}};
+        nlohmann::json object{{"name", item.name}, {"help", item.help}, {"required", item.required}, {"variadic", item.variadic}};
         if (!item.choices.empty()) {
             object["choices"] = item.choices;
         }
@@ -453,7 +476,7 @@ std::string usageText(const CommandSpec* command) {
         text << " [options]";
     }
     for (const auto& item : command->positionals) {
-        text << (item.required ? " <" : " [") << item.name << (item.required ? ">" : "]");
+        text << (item.required ? " <" : " [") << item.name << (item.required ? ">" : "]") << (item.variadic ? "..." : "");
     }
     text << "\n\n" << command->summary << '\n';
     if (!command->available()) {

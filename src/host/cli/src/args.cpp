@@ -142,7 +142,8 @@ Result<ParsedArgs> parseArgs(const std::span<const std::string> args) {
     }
 
     if (command != nullptr && !parsed.has("help")) {
-        if (parsed.positionals.size() > command->positionals.size()) {
+        const bool variadic = !command->positionals.empty() && command->positionals.back().variadic;
+        if (!variadic && parsed.positionals.size() > command->positionals.size()) {
             return usage("Too many arguments for '" + parsed.command + "'", parsed.command);
         }
         for (std::size_t index = 0; index < command->positionals.size(); ++index) {
@@ -150,6 +151,16 @@ Result<ParsedArgs> parseArgs(const std::span<const std::string> args) {
             if (index >= parsed.positionals.size()) {
                 if (positional.required) {
                     return usage("Missing required argument <" + positional.name + ">", parsed.command);
+                }
+                continue;
+            }
+            if (positional.variadic) {
+                for (std::size_t rest = index; rest < parsed.positionals.size(); ++rest) {
+                    if (!isChoice(positional.choices, parsed.positionals[rest])) {
+                        return usage("Invalid value '" + parsed.positionals[rest] + "' for <" + positional.name + "> (expected "
+                                         + joinChoices(positional.choices) + ")",
+                                     parsed.command);
+                    }
                 }
                 continue;
             }

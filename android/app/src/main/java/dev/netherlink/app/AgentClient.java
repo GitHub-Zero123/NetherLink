@@ -26,7 +26,13 @@ import dev.netherlink.agent.IAgentService;
 public final class AgentClient implements ServiceConnection {
     public interface Observer {
         void onState(JSONObject state);
+
+        /** 绑定后台服务超时：message 说明原因与设备信息，供用户截图反馈。 */
+        default void onUnavailable(String message) {}
     }
+
+    // 后台服务正常几百毫秒内就能连上；超过这个时间仍未连上，按启动失败提示
+    private static final long CONNECT_GRACE_MS = 8_000;
 
     public interface Callback {
         void onResult(JSONObject result);
@@ -42,6 +48,8 @@ public final class AgentClient implements ServiceConnection {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile IAgentService service;
     private boolean bound;
+    private long connectStartedAt;
+    private final Runnable connectCheck = this::checkConnected;
 
     private final IAgentListener.Stub listener = new IAgentListener.Stub() {
         @Override
@@ -59,8 +67,10 @@ public final class AgentClient implements ServiceConnection {
         if (bound) {
             return;
         }
+        connectStartedAt = android.os.SystemClock.uptimeMillis();
         AgentService.start(context, new Intent(AgentService.ACTION_START));
         bound = context.bindService(new Intent(context, AgentService.class), this, Context.BIND_AUTO_CREATE);
+        main.postDelayed(connectCheck, CONNECT_GRACE_MS);
     }
 
     public void disconnect() {
@@ -73,6 +83,7 @@ public final class AgentClient implements ServiceConnection {
             }
         }
         service = null;
+        main.removeCallbacks(connectCheck);
         if (bound) {
             bound = false;
             context.unbindService(this);
@@ -84,7 +95,8 @@ public final class AgentClient implements ServiceConnection {
             JSONObject result;
             IAgentService current = service;
             if (current == null) {
-                result = error("agent_unavailable", "后台服务尚未就绪，请稍候");
+                result = error("agent_unavailable", android.os.SystemClock.uptimeMillis() - connectStartedAt < CONNECT_GRACE_MS
+                        ? "后台服务正在启动，请稍候再试" : unavailableMessage());
             } else {
                 try {
                     String text = call.invoke(current);
@@ -128,6 +140,30 @@ public final class AgentClient implements ServiceConnection {
         } catch (JSONException ignored) {
             // 忽略损坏的快照
         }
+    }
+
+    private void checkConnected() {
+        if (bound && service == null) {
+            observer.onUnavailable(unavailableMessage());
+        }
+    }
+
+    /** 后台服务没有连上：上次启动失败的原因（:agent 进程记录）与设备信息。 */
+    private String unavailableMessage() {
+        String failure = dev.netherlink.agent.AgentStartup.lastFailure(context);
+        StringBuilder message = new StringBuilder("后台服务没有启动成功。");
+        if (failure != null && !failure.isEmpty()) {
+            String[] lines = failure.split("\n");
+            message.append("\n原因：").append(lines[0]);
+            for (int index = 1; index < Math.min(lines.length, 3); index++) {
+                message.append("\n").append(lines[index].trim());
+            }
+        } else {
+            message.append("\n可能被系统限制了后台运行：请在系统设置里允许 NetherLink 自启动、不限制电池，然后重新打开。");
+        }
+        message.append("\n设备：").append(dev.netherlink.agent.AgentStartup.deviceSummary());
+        message.append("\n请把这段信息截图反馈。");
+        return message.toString();
     }
 
     private static JSONObject error(String code, String message) {

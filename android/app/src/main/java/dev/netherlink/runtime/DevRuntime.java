@@ -24,9 +24,15 @@ public final class DevRuntime {
     public static final String PACKAGE = "com.netease.mctest";
     public static final String GAME_ACTIVITY = "com.mojang.minecraftpe.MainActivity";
 
-    /** 已适配的 versionCode。未知版本明确拒绝，不尝试运行。 */
-    private static final long[] SUPPORTED_VERSION_CODES = {
-            840301421L, // 3.10.100.301421
+    /**
+     * NetherLink 实际验证过的版本（versionCode 与对应的版本名）。其他版本不拒绝：引擎接口在版本之间通常不变，
+     * 但没有验证过，向导里明确告知用户已验证的是哪个版本、可能存在兼容问题，由用户自己确认是否使用。
+     */
+    private static final long[] VERIFIED_VERSION_CODES = {
+            840301421L,
+    };
+    public static final String[] VERIFIED_VERSION_NAMES = {
+            "3.10.100.301421",
     };
 
     /**
@@ -43,7 +49,9 @@ public final class DevRuntime {
         public String[] splitSourceDirs;
         public String nativeLibraryDir;
         public String signerSha256;
-        public boolean supported;
+        /** 在已验证名单里 */
+        public boolean verified;
+        /** 引擎库存在（arm64 的 libminecraftpe.so），这是能否使用的底线；版本是否验证过由用户确认 */
         public boolean engineLibraryPresent;
         /** dev 版 MainActivity 在其 Manifest 中声明的主题（GameActivity 要求 AppCompat 主题）；0 表示未声明。 */
         public int gameActivityTheme;
@@ -74,7 +82,7 @@ public final class DevRuntime {
         result.splitSourceDirs = app.splitSourceDirs == null ? new String[0] : app.splitSourceDirs;
         result.nativeLibraryDir = app.nativeLibraryDir;
         result.signerSha256 = signerDigest(info.signingInfo);
-        result.supported = isSupported(result.versionCode);
+        result.verified = isVerified(result.versionCode);
         result.engineLibraryPresent = app.nativeLibraryDir != null
                 && new File(app.nativeLibraryDir, "libminecraftpe.so").isFile();
         result.gameActivityTheme = resolveGameActivityTheme(pm, app);
@@ -90,9 +98,9 @@ public final class DevRuntime {
         }
     }
 
-    public static boolean isSupported(long versionCode) {
-        for (long supported : SUPPORTED_VERSION_CODES) {
-            if (supported == versionCode) {
+    public static boolean isVerified(long versionCode) {
+        for (long verified : VERIFIED_VERSION_CODES) {
+            if (verified == versionCode) {
                 return true;
             }
         }

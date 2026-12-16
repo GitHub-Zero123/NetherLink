@@ -42,6 +42,7 @@ inline constexpr const char* kDefaultWorldName = "NetherLink Test";
 //   world.list    {}                            → {default_world, worlds:[...]}
 //   world.create  {id, name?, seed?, type?, game_mode?, difficulty?, cheats?, keep_inventory?, daylight_cycle?,
 //                  weather_cycle?, mob_spawn?}   → {world}；数据在下次进入这个存档时由引擎创建
+//   world.configure {id, 同上的选项} → {world, created}：有则只改给出的选项（保留启用的包），无则创建
 //   world.remove  {id}                          → 删除存档数据与配置，回收不再有存档启用的包
 //   world.reset   {id}                          → 只删除存档数据，下次进入时按配置重新创建
 // 返回接收上传通道的 acceptor，交给 PcLinkOptions::acceptChannel。
