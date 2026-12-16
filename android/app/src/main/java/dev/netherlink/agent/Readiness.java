@@ -21,7 +21,6 @@ public final class Readiness {
     public static final String OVERLAY = "background_launch";
     public static final String BATTERY = "battery_unrestricted";
     public static final String NOTIFICATIONS = "notifications";
-    public static final String AUTOSTART = "autostart";
     public static final String SCREEN_LOCK = "no_screen_lock";
 
     private Readiness() {}
@@ -35,8 +34,6 @@ public final class Readiness {
         items.put(item(OVERLAY, Settings.canDrawOverlays(context) ? "ok" : "missing", true));
         items.put(item(BATTERY, power.isIgnoringBatteryOptimizations(context.getPackageName()) ? "ok" : "missing", true));
         items.put(item(NOTIFICATIONS, notifications.areNotificationsEnabled() ? "ok" : "missing", false));
-        // 厂商的自启动开关大多无法查询：收到过开机或更新广播才能确认
-        items.put(item(AUTOSTART, AgentPrefs.bootSeen(context) ? "ok" : "unknown", false));
         items.put(item(SCREEN_LOCK, keyguard.isDeviceSecure() ? "missing" : "ok", false));
         return items;
     }

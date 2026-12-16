@@ -41,6 +41,8 @@ struct PcLinkOptions {
     // 上限 10 秒：daemon 重新拉起后，需要设备的命令最多等 15 秒让手机重新拨入（design.md §4.7）
     std::chrono::milliseconds maxBackoff{10'000};
     std::chrono::milliseconds helloTimeout{10'000};
+    // 仅新配对设置总时限；首次成功后取消，已保存的连接始终自动重试。
+    std::chrono::milliseconds pairingTimeout{0};
     std::chrono::milliseconds usbProbeInterval{5'000}; // 0 表示不试
     link::MuxSessionOptions   mux;
     link::ChannelAcceptor     acceptChannel; // PC 打开的数据通道（例如 Mod 上传）；为空时全部拒绝
@@ -56,6 +58,7 @@ public:
 
     virtual void start() = 0;
     virtual void stop()  = 0;
+    virtual void retryIfWaiting() = 0;
 
     // {state, endpoint, endpoints, route, attempts, last_error, pc, connected_ms, transport, rtt_ms}（不含任何令牌）
     // route：usb（回环端点）或 lan

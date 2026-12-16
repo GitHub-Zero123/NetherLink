@@ -2,6 +2,7 @@
 
 #include "netherlink/common/error.hpp"
 #include "netherlink/link/endpoint.hpp"
+#include "netherlink/link/tcp_transport.hpp"
 #include "netherlink/link/transport.hpp"
 
 #include <asio/io_context.hpp>
@@ -29,6 +30,6 @@ private:
 [[nodiscard]] std::unique_ptr<ITransport> makeReservedRelayTransport();
 
 // 构造 v1 默认注册表：局域网 TCP（nl+tcp://）与中转占位（nl+relay://）。
-[[nodiscard]] TransportRegistry makeDefaultTransportRegistry(asio::io_context& io);
+[[nodiscard]] TransportRegistry makeDefaultTransportRegistry(asio::io_context& io, TcpTransportOptions tcp = {});
 
 } // namespace nl::link

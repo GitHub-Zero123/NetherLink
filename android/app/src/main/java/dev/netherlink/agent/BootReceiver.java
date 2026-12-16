@@ -1,23 +1,45 @@
 package dev.netherlink.agent;
 
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.util.Log;
 
-/**
- * 开机、应用更新后拉起 agent，保证"每次会话零人工"：手机重启后自动恢复与电脑的关联。
- * 开机广播属于允许从后台启动前台服务的豁免场景。部分厂商还需要用户在系统设置中允许自启动，
- * 由就绪条件提示（design.md §7）。
- */
+/** 组件启用状态就是用户的选择。默认禁用，不从旧版的广播记录或手动确认推断授权。 */
 public final class BootReceiver extends BroadcastReceiver {
+    public static boolean isEnabled(Context context) {
+        return context.getPackageManager().getComponentEnabledSetting(new ComponentName(context, BootReceiver.class))
+                == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+    }
+
+    public static void setEnabled(Context context, boolean enabled) {
+        // 在工作线程同步落盘，避免用户切换后马上重启时丢失选择。
+        int flags = PackageManager.DONT_KILL_APP;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            flags |= PackageManager.SYNCHRONOUS;
+        }
+        context.getPackageManager().setComponentEnabledSetting(new ComponentName(context, BootReceiver.class),
+                enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                flags);
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent == null ? null : intent.getAction();
-        if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(action) && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            return;
+        }
+        if (!isEnabled(context) || !AgentController.hasSavedPc(context)) {
+            return;
+        }
+        try {
             Log.i("NetherLink", "agent autostart: " + action);
-            AgentPrefs.markBootSeen(context);
             AgentService.start(context, new Intent(AgentService.ACTION_START));
+        } catch (IllegalStateException | SecurityException error) {
+            Log.w("NetherLink", "Cannot auto-connect; open NetherLink to retry", error);
         }
     }
 }

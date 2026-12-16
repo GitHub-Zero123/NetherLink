@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- 保活：开机与更新后自启动、游戏运行期间保持唤醒、引导用户豁免电池优化、后台启动游戏（悬浮窗权限） -->
+    <!-- 保活：可选的开机自启、游戏运行期间保持唤醒、引导用户豁免电池优化、后台启动游戏（悬浮窗权限） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -111,10 +111,11 @@
             android:exported="false"
             android:process=":agent" />
 
-        <!-- 开机、应用更新后拉起 agent -->
+        <!-- 只有在设置中主动开启后才接收开机和更新广播。 -->
         <receiver
             android:name="dev.netherlink.agent.BootReceiver"
-            android:exported="true"
+            android:enabled="false"
+            android:exported="false"
             android:process=":agent">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

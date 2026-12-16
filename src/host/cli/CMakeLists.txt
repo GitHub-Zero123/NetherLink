@@ -2,6 +2,7 @@ add_library(nl_cli STATIC
     src/args.cpp
     src/commands.cpp
     src/exit_codes.cpp
+    src/log_output.cpp
     src/output.cpp
     src/app.cpp
     src/daemon_client.cpp

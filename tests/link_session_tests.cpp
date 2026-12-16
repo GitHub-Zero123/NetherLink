@@ -246,7 +246,7 @@ struct DeviceSide {
         : DeviceSide(std::vector<nl::link::Endpoint>{endpoint}, std::move(token), std::move(id), std::move(methods)) {}
 
     DeviceSide(std::vector<nl::link::Endpoint> endpoints, std::string token, std::string id = "device-1",
-               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr)
+               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr, std::chrono::milliseconds pairingTimeout = 0ms)
         : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         if (!methods) {
             methods = std::make_shared<nl::link::RpcMethodTable>();
@@ -263,6 +263,7 @@ struct DeviceSide {
         options.minBackoff   = 50ms;
         options.maxBackoff   = 200ms;
         options.helloTimeout = 1s;
+        options.pairingTimeout = pairingTimeout;
         link = nl::agent::PcLink::create(io.io(), registry, options, methods);
         io.call([&] { link->start(); });
     }
@@ -324,6 +325,28 @@ void triesEndpointsInOrder() {
     CHECK(skipped.status().value("endpoint", "") == nl::link::toUri(pc.endpoint));
 }
 
+void pairingDeadlineAndRecovery() {
+    // TCP 接受了连接，但不回应 hello。总期限必须能打断握手，网络变化不能重启已过期的配对。
+    asio::io_context io;
+    asio::ip::tcp::acceptor silent(io, {asio::ip::address_v4::loopback(), 0});
+    DeviceSide stuck({loopback(silent.local_endpoint().port())}, "482193", "silent", nullptr, 350ms);
+    CHECK(waitUntil([&] { return stuck.state() == "handshaking"; }));
+    CHECK(waitUntil([&] { return stuck.state() == "timed_out"; }));
+    stuck.io.call([&] { stuck.link->retryIfWaiting(); });
+    CHECK(stuck.state() == "timed_out");
+    CHECK(stuck.status()["attempts"] == 1);
+
+    PcSide pc("secret-token");
+    auto unavailable = pc.endpoint;
+    unavailable.port = 1;
+    auto alternate = pc.endpoint;
+    alternate.host = "127.0.0.2";
+    DeviceSide device({unavailable, pc.endpoint, alternate}, "secret-token", "fallback", nullptr, 4s);
+    CHECK(waitUntil([&] { return device.state() == "online"; }));
+    CHECK(device.status()["endpoint"] == nl::link::toUri(pc.endpoint));
+    CHECK(device.status()["endpoints"] == json::array({nl::link::toUri(pc.endpoint), nl::link::toUri(alternate)}));
+}
+
 void wrongTokenIsRejected() {
     PcSide     pc("right");
     DeviceSide device(pc.endpoint, "wrong");
@@ -352,13 +375,16 @@ void reconnectsAfterPcRestart() {
     std::uint16_t port = 0;
     auto          first = std::make_unique<PcSide>("token");
     port                = first->endpoint.port;
-    DeviceSide device(first->endpoint, "token");
+    DeviceSide device({first->endpoint}, "token", "device-1", nullptr, 500ms);
     CHECK(waitUntil([&] { return device.state() == "online"; }));
+    std::this_thread::sleep_for(550ms); // 首次握手成功后配对时限不再影响链路
+    CHECK(device.state() == "online");
 
     first.reset(); // PC 侧停止：设备进入退避
     CHECK(waitUntil([&] { return device.state() == "backoff" || device.state() == "connecting"; }));
 
     PcSide second("token", port); // 同一端口重新监听
+    device.io.call([&] { device.link->retryIfWaiting(); });
     CHECK(waitUntil([&] { return device.state() == "online"; }));
     CHECK(second.request("echo", json::object()).ok());
     CHECK(device.status().value("connects", 0) == 2);
@@ -551,6 +577,7 @@ void execReachesTheRuntime() {
 
 int main() {
     triesEndpointsInOrder();
+    pairingDeadlineAndRecovery();
     rpcPeerSemantics();
     muxIdleTimeout();
     handshakeAndRequest();

@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Process;
@@ -25,7 +27,7 @@ import dev.netherlink.app.LauncherActivity;
  *
  * - 本应用的其他进程经 IAgentService（AIDL）绑定它：主界面读取状态与操作，:game 登记会话（见 AgentController）；
  * - 常驻通知显示 PC 链路与游戏状态，游戏运行时带"停止游戏"按钮；
- * - START_STICKY：被系统回收后自动重启；开机、应用更新后由 BootReceiver 拉起。
+ * - START_STICKY：被系统回收后自动重启；开机与更新后重连仅在用户主动开启时生效。
  *
  * 不导出（exported=false）。下列意图只供本应用与开发机上 root 身份的 am 使用（开发自动化）：
  * ACTION_START、ACTION_LAUNCH_GAME、ACTION_STOP_GAME、ACTION_REQUEST、ACTION_CONNECT_PC、ACTION_DISCONNECT_PC。
@@ -59,6 +61,7 @@ public final class AgentService extends Service {
 
     private final ExecutorService requests = Executors.newCachedThreadPool();
     private AgentController controller;
+    private ConnectivityManager.NetworkCallback networkCallback;
     private String notificationKey;
     private dev.netherlink.agent.console.ConsoleOverlay console;
 
@@ -96,6 +99,20 @@ public final class AgentService extends Service {
         } else {
             AgentStartup.clear(this);
         }
+        if (port > 0) {
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    NativeAgent.retryPcIfWaiting();
+                }
+            };
+            try {
+                getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networkCallback);
+            } catch (RuntimeException e) {
+                networkCallback = null;
+                Log.w(TAG, "network callback unavailable, using timed retries", e);
+            }
+        }
         Log.i(TAG, "agent service started, runtime port " + port);
     }
 
@@ -109,7 +126,7 @@ public final class AgentService extends Service {
         } else if (ACTION_REQUEST.equals(action)) {
             forwardRequest(intent);
         } else if (ACTION_CONNECT_PC.equals(action)) {
-            controller.connectPc(intent.getStringExtra(EXTRA_ENDPOINT), intent.getStringExtra(EXTRA_TOKEN), true);
+            controller.connectPc(intent.getStringExtra(EXTRA_ENDPOINT), intent.getStringExtra(EXTRA_TOKEN), AgentController.LinkMode.SAVE);
         } else if (ACTION_CONSOLE_OFF.equals(action)) {
             controller.setConsole(false);
         } else if (ACTION_DUMP_STATE.equals(action)) {
@@ -165,12 +182,12 @@ public final class AgentService extends Service {
 
         @Override
         public String connectPc(String endpoint, String token) {
-            return controller.connectPc(endpoint, token, true).toString();
+            return controller.connectPc(endpoint, token, AgentController.LinkMode.SAVE).toString();
         }
 
         @Override
         public String pairPc(String endpoint, String code) {
-            return controller.connectPc(endpoint, code, false).toString();
+            return controller.connectPc(endpoint, code, AgentController.LinkMode.PAIR).toString();
         }
 
         @Override
@@ -251,6 +268,7 @@ public final class AgentService extends Service {
             case "connecting":
             case "handshaking": return "正在连接电脑";
             case "backoff": return "电脑离线，正在重试";
+            case "timed_out": return "配对超时，请重新配对";
             case "rejected": return "电脑拒绝连接，需要重新配对";
             default: return link.optBoolean("configured") ? "正在连接电脑" : "未连接电脑";
         }
@@ -315,6 +333,9 @@ public final class AgentService extends Service {
 
     @Override
     public void onDestroy() {
+        if (networkCallback != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+        }
         requests.shutdownNow();
         if (console != null) {
             console.destroy();

@@ -34,7 +34,8 @@ public:
         asio::io_context& io, link::TransportRegistry& registry, PcLinkOptions options,
         std::shared_ptr<const link::RpcMethodTable> methods
     )
-        : io_(io), registry_(registry), options_(std::move(options)), methods_(std::move(methods)), timer_(io), probeTimer_(io) {}
+        : io_(io), registry_(registry), options_(std::move(options)), methods_(std::move(methods)),
+          timer_(io), probeTimer_(io), pairingTimer_(io) {}
 
     void start() override {
         if (state_ != State::idle && state_ != State::stopped) {
@@ -47,8 +48,31 @@ public:
             state_     = State::rejected;
             return;
         }
+        if (options_.pairingTimeout.count() > 0) {
+            pairingTimer_.expires_after(options_.pairingTimeout);
+            pairingTimer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+                auto self = weak.lock();
+                if (error || !self || self->options_.pairingTimeout.count() == 0 ||
+                    self->state_ == State::rejected || self->state_ == State::stopped) {
+                    return;
+                }
+                self->stop(); // 使在途的拨号、握手和退避回调失效
+                self->state_ = State::timedOut;
+                if (!self->lastError_) {
+                    self->lastError_ = makeError(ErrorCode::timeout, "PC pairing timed out");
+                }
+            });
+        }
         beginRound();
         dial();
+    }
+
+    void retryIfWaiting() override {
+        if (state_ == State::backoff) {
+            timer_.cancel();
+            backoff_ = options_.minBackoff;
+            dial();
+        }
     }
 
     void stop() override {
@@ -56,6 +80,8 @@ public:
         state_ = State::stopped;
         timer_.cancel();
         probeTimer_.cancel();
+        pairingTimer_.cancel();
+        online_ = switching_ = false;
         if (link_) {
             auto previous = std::move(*link_);
             link_.reset();
@@ -103,7 +129,7 @@ public:
     }
 
 private:
-    enum class State { idle, connecting, handshaking, online, backoff, rejected, stopped };
+    enum class State { idle, connecting, handshaking, online, backoff, rejected, timedOut, stopped };
 
     static std::string_view stateName(const State state) noexcept {
         switch (state) {
@@ -113,6 +139,7 @@ private:
             case State::online: return "online";
             case State::backoff: return "backoff";
             case State::rejected: return "rejected";
+            case State::timedOut: return "timed_out";
             case State::stopped: return "stopped";
         }
         return "idle";
@@ -200,6 +227,7 @@ private:
                     return;
                 }
                 lastError_ = error;
+                pairingTimer_.cancel();
                 state_     = State::rejected;
                 return;
             }
@@ -207,6 +235,11 @@ private:
                 link_->close(error); // onLinkClosed 负责退避重连
             }
             return;
+        }
+        if (options_.pairingTimeout.count() > 0) {
+            pairingTimer_.cancel();
+            options_.pairingTimeout = std::chrono::milliseconds::zero();
+            keepPairedRoutes();
         }
         state_   = State::online;
         since_   = Clock::now();
@@ -223,6 +256,29 @@ private:
         online_    = true;
         switching_ = false;
         scheduleUsbProbe();
+    }
+
+    // 二维码中的备选地址只在配对时尝试，不把长期凭据轮流发送给所有网卡。
+    // 走 USB 时保留手机预选的首个 LAN 地址；走 LAN 时只保留握手成功的地址和 USB。
+    void keepPairedRoutes() {
+        const auto active = current();
+        const bool usb    = isLoopbackHost(active.host);
+        std::vector<link::Endpoint> routes;
+        if (const auto* loopback = usbEndpoint()) {
+            routes.push_back(usb ? active : *loopback);
+        }
+        index_ = usb ? 0 : routes.size();
+        if (!usb) {
+            routes.push_back(active);
+        } else {
+            for (const auto& endpoint : options_.endpoints) {
+                if (!isLoopbackHost(endpoint.host)) {
+                    routes.push_back(endpoint);
+                    break;
+                }
+            }
+        }
+        options_.endpoints = std::move(routes);
     }
 
     // ---- 插上线后改走 USB ----------------------------------------------------------
@@ -267,7 +323,7 @@ private:
             *endpoint,
             [weak = weak_from_this(), generation = generation_, serial = linkSerial_](Result<std::unique_ptr<link::IByteStream>> stream) {
                 auto self = weak.lock();
-                if (!self || generation != self->generation_ || serial != self->linkSerial_) {
+                if (!self || generation != self->generation_ || serial != self->linkSerial_ || self->state_ != State::online) {
                     if (stream) {
                         stream.value()->close();
                     }
@@ -288,6 +344,7 @@ private:
     }
 
     void onLinkClosed(const Error& reason) {
+        probeTimer_.cancel();
         link_.reset();
         if (state_ == State::stopped || state_ == State::rejected) {
             return;
@@ -334,7 +391,7 @@ private:
         backoff_ = std::min(backoff_ * 2, options_.maxBackoff);
         timer_.async_wait([weak = weak_from_this(), generation = generation_](const asio::error_code& error) {
             auto self = weak.lock();
-            if (error || !self || generation != self->generation_) {
+            if (error || !self || generation != self->generation_ || self->state_ != State::backoff) {
                 return;
             }
             self->dial();
@@ -347,6 +404,7 @@ private:
     std::shared_ptr<const link::RpcMethodTable> methods_;
     asio::steady_timer                         timer_;
     asio::steady_timer                         probeTimer_;
+    asio::steady_timer                         pairingTimer_;
     Clock::time_point                          probeSuppressedUntil_{};
     bool                                       switching_ = false;
     std::optional<link::RpcLink>               link_;

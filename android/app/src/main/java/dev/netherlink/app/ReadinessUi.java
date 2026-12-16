@@ -16,44 +16,35 @@ final class ReadinessUi {
     final String title;
     final String okText;
     final String missingText;
-    final String unknownText;
 
-    private ReadinessUi(int icon, String title, String okText, String missingText, String unknownText) {
+    private ReadinessUi(int icon, String title, String okText, String missingText) {
         this.icon = icon;
         this.title = title;
         this.okText = okText;
         this.missingText = missingText;
-        this.unknownText = unknownText;
     }
 
     static ReadinessUi of(String id) {
         switch (id) {
             case Readiness.RUNTIME:
-                return new ReadinessUi(R.drawable.ic_cube, "游戏运行时", "已确认使用手机上的 dev 版", "需要确认使用手机上的 dev 版", null);
+                return new ReadinessUi(R.drawable.ic_cube, "游戏运行时", "已确认使用手机上的 dev 版", "需要确认使用手机上的 dev 版");
             case Readiness.OVERLAY:
                 return new ReadinessUi(R.drawable.ic_layers, "后台启动游戏", "AI 可以随时启动游戏",
-                        "授予“显示在其他应用上层”，AI 才能在后台启动游戏", null);
+                        "授予“显示在其他应用上层”，AI 才能在后台启动游戏");
             case Readiness.BATTERY:
                 return new ReadinessUi(R.drawable.ic_battery, "不受电池优化限制", "后台服务不会被省电策略清理",
-                        "允许后台运行，避免与电脑的连接被系统切断", null);
+                        "允许后台运行，避免与电脑的连接被系统切断");
             case Readiness.NOTIFICATIONS:
-                return new ReadinessUi(R.drawable.ic_bell, "通知", "在通知栏显示连接与游戏状态", "用于显示后台服务状态和“停止游戏”按钮", null);
-            case Readiness.AUTOSTART:
-                return new ReadinessUi(R.drawable.ic_power, "开机自启", "手机重启后会自动恢复连接", null,
-                        "部分系统需要在设置中允许自启动，手机重启后才能自动恢复连接");
+                return new ReadinessUi(R.drawable.ic_bell, "通知", "在通知栏显示连接与游戏状态", "用于显示后台服务状态和“停止游戏”按钮");
             case Readiness.SCREEN_LOCK:
-                return new ReadinessUi(R.drawable.ic_lock, "无锁屏", "游戏可以随时显示", "测试机建议关闭锁屏：游戏只有在屏幕上可见时才会运行", null);
+                return new ReadinessUi(R.drawable.ic_lock, "无锁屏", "游戏可以随时显示", "测试机建议关闭锁屏：游戏只有在屏幕上可见时才会运行");
             default:
-                return new ReadinessUi(R.drawable.ic_help, id, "", "", "");
+                return new ReadinessUi(R.drawable.ic_help, id, "", "");
         }
     }
 
     String describe(String state) {
-        switch (state) {
-            case "ok": return okText;
-            case "unknown": return unknownText != null ? unknownText : missingText;
-            default: return missingText != null ? missingText : unknownText;
-        }
+        return "ok".equals(state) ? okText : missingText;
     }
 
     /** 打开能修复这一项的系统页面；返回是否有可用的入口。runtime 由调用方处理（进入确认流程）。 */
@@ -68,19 +59,20 @@ final class ReadinessUi {
             case Readiness.NOTIFICATIONS:
                 return start(activity, new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName()));
-            case Readiness.AUTOSTART:
-                // 各厂商的自启动管理页；都不可用时打开应用详情
-                for (ComponentName component : AUTOSTART_PAGES) {
-                    if (start(activity, new Intent().setComponent(component))) {
-                        return true;
-                    }
-                }
-                return start(activity, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri));
             case Readiness.SCREEN_LOCK:
                 return start(activity, new Intent(Settings.ACTION_SECURITY_SETTINGS));
             default:
                 return false;
         }
+    }
+
+    static void openAutostart(Activity activity) {
+        for (ComponentName component : AUTOSTART_PAGES) {
+            if (start(activity, new Intent().setComponent(component))) {
+                return;
+            }
+        }
+        start(activity, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + activity.getPackageName())));
     }
 
     private static final ComponentName[] AUTOSTART_PAGES = {

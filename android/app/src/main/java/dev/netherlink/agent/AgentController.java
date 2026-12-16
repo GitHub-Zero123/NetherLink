@@ -142,7 +142,7 @@ final class AgentController {
         }
         JSONObject saved = readJson(new File(app.getFilesDir(), LINK_SETTINGS));
         if (saved != null && runtimePort > 0) {
-            connectPc(saved.optString("endpoint"), saved.optString("token"), false);
+            connectPc(saved.optString("endpoint"), saved.optString("token"), LinkMode.RESTORE);
         }
         scheduleTick();
         changed();
@@ -429,22 +429,25 @@ final class AgentController {
 
     // ---- PC 链路设置 ---------------------------------------------------------
 
-    /**
-     * save=true：token 是长期令牌，连接请求被接受就保存。
-     * save=false：token 是配对码或一次性令牌，只有电脑签发长期令牌后才保存（见 collectIssuedToken），
-     * 配对失败不会留下一个以后注定被拒绝的设置。
-     */
-    synchronized JSONObject connectPc(String endpoint, String token, boolean save) {
+    static boolean hasSavedPc(Context context) {
+        return new File(context.getFilesDir(), LINK_SETTINGS).isFile();
+    }
+
+    // 配对码有总时限；恢复和直接设置长期凭据时不能因为电脑暂时离线而停止重连。
+    enum LinkMode { PAIR, RESTORE, SAVE }
+
+    synchronized JSONObject connectPc(String endpoint, String token, LinkMode mode) {
         if (endpoint == null || endpoint.isEmpty() || token == null || token.isEmpty()) {
             return failure("invalid_argument", "需要 endpoint 与 token");
         }
         String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
         endpoint = withUsbFirst(endpoint);
-        String raw = NativeAgent.connectPc(endpoint, token, deviceId(), deviceName);
+        collectIssuedPairing(); // 切换链路前不要丢掉上一次已签发、还没轮询到的凭据
+        String raw = NativeAgent.connectPc(endpoint, token, deviceId(), deviceName, mode == LinkMode.PAIR);
         Log.i(TAG, "pc_link " + raw);
         try {
             JSONObject result = new JSONObject(raw);
-            if (result.optBoolean("ok") && save) {
+            if (result.optBoolean("ok") && mode == LinkMode.SAVE) {
                 write(new File(app.getFilesDir(), LINK_SETTINGS),
                         new JSONObject().put("endpoint", endpoint).put("token", token).toString());
             }
@@ -559,17 +562,17 @@ final class AgentController {
     }
 
     /** 配对成功后原生链路会带回电脑签发的长期令牌：与当前端点一起保存，之后重启也能自动连上。 */
-    private synchronized void collectIssuedToken() {
-        String token = NativeAgent.takeIssuedToken();
-        if (token == null || linkEndpoint == null) {
+    private synchronized void collectIssuedPairing() {
+        String pairing = NativeAgent.takeIssuedPairing();
+        if (pairing == null || linkEndpoint == null) {
             return;
         }
         try {
-            write(new File(app.getFilesDir(), LINK_SETTINGS),
-                    new JSONObject().put("endpoint", linkEndpoint).put("token", token).toString());
+            linkEndpoint = new JSONObject(pairing).getString("endpoint");
+            write(new File(app.getFilesDir(), LINK_SETTINGS), pairing);
             Log.i(TAG, "pc_link paired, long-term token saved for " + linkEndpoint);
         } catch (JSONException e) {
-            Log.w(TAG, "cannot save issued token", e);
+            Log.w(TAG, "cannot parse issued pairing");
         }
     }
 
@@ -741,6 +744,10 @@ final class AgentController {
             if (link == null) {
                 link = new JSONObject().put("state", "idle");
             }
+            if ("timed_out".equals(link.optString("state")) && linkEndpoint != null) {
+                linkEndpoint = null;
+                updateLocks();
+            }
             link.put("configured", linkEndpoint != null);
             JSONObject runtime = runtimeJson();
             return new JSONObject()
@@ -790,7 +797,7 @@ final class AgentController {
             @Override
             public void run() {
                 // 链路状态在原生侧变化，没有回调：定期取回新签发的令牌并刷新
-                collectIssuedToken();
+                collectIssuedPairing();
                 push(false);
                 handler.postDelayed(this, PUSH_INTERVAL_MS);
             }

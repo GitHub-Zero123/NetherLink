@@ -44,7 +44,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     static final int STEP_CONNECT = 2;
     private static final int STEPS = 3;
     private static final String[] BACKGROUND_ITEMS = {
-            Readiness.OVERLAY, Readiness.BATTERY, Readiness.NOTIFICATIONS, Readiness.AUTOSTART};
+            Readiness.OVERLAY, Readiness.BATTERY, Readiness.NOTIFICATIONS};
 
     private Ui ui;
     private AgentClient client;
@@ -80,6 +80,8 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     /** 最近一次连接用的是 "code"（配对码）还是 "scan"（二维码），决定被拒绝时的提示。 */
     private String lastAttempt;
     private String rejectedFor;
+    // 填满 6 位已自动提交；Binder 返回只表示开始拨号，不能立刻再提交同一次配对。
+    private boolean codePending;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -264,6 +266,11 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     @Override
     public void onState(JSONObject next) {
         state = next;
+        JSONObject link = next.optJSONObject("link");
+        String status = link != null ? link.optString("state") : "";
+        if ("online".equals(status) || "timed_out".equals(status) || "rejected".equals(status)) {
+            codePending = false;
+        }
         render();
         startPendingPairing();
     }
@@ -397,7 +404,8 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         boolean configured = link != null && link.optBoolean("configured");
         JSONObject lastError = link != null ? link.optJSONObject("last_error") : null;
         String key = linkState + configured + (pc != null ? pc.optString("name") : "") + busy + error
-                + (lastError != null ? lastError.optString("code") : "") + lastAttempt;
+                + (lastError != null ? lastError.optString("code") : "") + lastAttempt
+                + (link != null ? "|" + link.optInt("attempts") + "|" + link.optString("endpoint") : "");
         if (key.equals(dynamicKey)) {
             return;
         }
@@ -410,6 +418,12 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             card = ui.card();
             card.addView(cardHeader(R.drawable.ic_check_circle, p.successContainer, p.success,
                     "已连接 " + (pc != null ? pc.optString("name", "电脑") : "电脑"), "手机会自动保持连接，电脑上的 AI 现在可以驱动游戏了"));
+        } else if (busy) {
+            card = ui.card();
+            card.addView(cardHeader(R.drawable.ic_computer, p.accentContainer, p.onAccentContainer, "正在准备连接", "正在检查电脑地址"));
+        } else if ("timed_out".equals(linkState)) {
+            card = ui.card();
+            card.addView(cardHeader(R.drawable.ic_alert, p.dangerContainer, p.danger, Format.linkTitle(linkState), Format.linkDetail(link)));
         } else if ("rejected".equals(linkState) && lastAttempt != null) {
             // 只提示本页发起的配对结果；进入本页前旧链路就被拒绝的状态在主页已经说明，这里再显示会误以为输错了
             card = ui.card();
@@ -426,11 +440,13 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
                         "配对窗口可能已经过期，请在电脑上重新发起配对后再扫码或输入配对码"));
             }
             rejectedFor = lastAttempt;
-        } else if ((configured && !"rejected".equals(linkState)) || busy) {
+        } else if (configured && !"rejected".equals(linkState)) {
             card = ui.card();
-            String address = link != null ? link.optString("endpoint").replace("nl+tcp://", "") : "";
-            LinearLayout row = cardHeader(R.drawable.ic_computer, p.accentContainer, p.onAccentContainer, "正在连接电脑", address);
-            row.addView(ui.spinner(24, p.accent), ui.start(new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)), 8));
+            LinearLayout row = cardHeader(R.drawable.ic_computer, p.accentContainer, p.onAccentContainer,
+                    Format.linkTitle(linkState), Format.linkDetail(link));
+            if (!"backoff".equals(linkState)) {
+                row.addView(ui.spinner(24, p.accent), ui.start(new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)), 8));
+            }
             card.addView(row);
         }
         if (card != null) {
@@ -468,7 +484,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             return;
         }
         if (codeExpanded && codeInput != null) {
-            setPrimary("配对", !busy && codeReady());
+            setPrimary(codePending ? "配对中" : "配对", !busy && !codePending && codeReady());
         } else {
             setPrimary("扫码连接", !busy);
         }
@@ -547,6 +563,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         card.addView(codeBody, Ui.fill());
 
         codeInput.addTextChangedListener(new SimpleWatcher(() -> {
+            codePending = false;
             updateConnectPrimary();
             // 填满 6 位且已经有地址：直接配对，不必再点按钮
             if (codeInput.length() == 6 && codeReady() && !busy) {
@@ -556,6 +573,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         addressInput.addTextChangedListener(new SimpleWatcher(() -> {
             if (addressInput.hasFocus()) {
                 addressEdited = true;
+                codePending = false;
             }
             updateConnectPrimary();
         }));
@@ -845,13 +863,14 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
      * 同时保存一个局域网端点，拔线后还能连上。
      */
     private void connectPairing(PairingUri pairing) {
+        codePending = false;
         busy = true;
         error = null;
         lastAttempt = "scan";
         dynamicKey = null;
         render();
         client.call(service -> {
-            // USB 端点（如有）在前，再加一个连得上的局域网端点；不可达时 firstReachable 退回第一个
+            // 预探测仅决定顺序。TCP 可达不代表握手成功，配对期间保留其他网卡作为候选。
             java.util.List<String> chosen = new java.util.ArrayList<>();
             for (String endpoint : pairing.endpoints) {
                 if (PairingUri.isLoopback(endpoint)) {
@@ -859,8 +878,14 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
                 }
             }
             java.util.List<String> lan = pairing.lanEndpoints();
+            if (!PcFinder.isEmulator() && lan.size() > 1) {
+                lan.removeIf(endpoint -> endpoint.startsWith("nl+tcp://10.0.2.2:"));
+            }
             if (!lan.isEmpty()) {
-                chosen.add(PcFinder.firstReachable(lan));
+                String first = PcFinder.firstReachable(lan);
+                chosen.add(first);
+                lan.remove(first);
+                chosen.addAll(lan);
             }
             return service.pairPc(String.join(",", chosen), pairing.token);
         }, result -> {
@@ -875,7 +900,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     }
 
     private void submitCode() {
-        if (busy || codeInput == null) {
+        if (busy || codePending || codeInput == null) {
             return;
         }
         String code = codeInput.getText().toString().trim();
@@ -903,12 +928,14 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         busy = true;
         error = null;
         lastAttempt = "code";
+        codePending = true;
         rejectedFor = null;
         dynamicKey = null;
         render();
         client.call(service -> service.pairPc(endpoint, code), result -> {
             busy = false;
             if (!result.optBoolean("ok")) {
+                codePending = false;
                 JSONObject failure = result.optJSONObject("error");
                 error = failure != null ? failure.optString("message") : "无法连接";
             }

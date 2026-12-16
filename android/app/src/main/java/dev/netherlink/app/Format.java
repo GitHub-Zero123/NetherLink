@@ -68,10 +68,33 @@ final class Format {
             case "connecting": return "正在连接";
             case "handshaking": return "正在握手";
             case "backoff": return "等待重试";
+            case "timed_out": return "配对超时";
             case "rejected": return "被电脑拒绝";
             case "stopped": return "已断开";
             default: return "未配置";
         }
+    }
+
+    static String linkTitle(String state) {
+        switch (state) {
+            case "handshaking": return "正在与电脑握手";
+            case "backoff": return "电脑暂时离线，等待重试";
+            case "timed_out": return "配对超时";
+            default: return "正在连接电脑";
+        }
+    }
+
+    static String linkDetail(JSONObject link) {
+        String state = link.optString("state");
+        if ("timed_out".equals(state)) {
+            return "15 秒内未能连接。请检查网络和电脑地址，运行 nlk pair 后重新配对。";
+        }
+        if ("backoff".equals(state)) {
+            return "请检查网络和电脑上的 nlk 服务 · 已尝试 " + link.optInt("attempts") + " 次";
+        }
+        String address = "usb".equals(link.optString("route")) ? "USB 数据线"
+                : link.optString("endpoint").replace("nl+tcp://", "");
+        return address + " · 已尝试 " + link.optInt("attempts") + " 次";
     }
 
     static String phase(String phase) {

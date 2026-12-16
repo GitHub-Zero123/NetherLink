@@ -43,10 +43,12 @@ public final class NativeAgent {
      * 连接（或改连）PC：设备主动拨号 endpoint（nl+tcp://host:port），以 token 完成握手，断线后自动重连。
      * 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
      */
-    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName);
+    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName, boolean pairing);
 
-    /** 取走配对时电脑签发的长期令牌（只返回一次）；没有新令牌时返回 null。 */
-    public static native String takeIssuedToken();
+    public static native void retryPcIfWaiting();
+
+    /** 取走配对成功后的地址和长期令牌（只返回一次）；没有新令牌时返回 null。 */
+    public static native String takeIssuedPairing();
 
     /** 断开 PC 链路并停止重连。 */
     public static native void disconnectPc();

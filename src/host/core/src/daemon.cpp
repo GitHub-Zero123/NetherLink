@@ -4,6 +4,7 @@
 #include "netherlink/host/control.hpp"
 #include "netherlink/host/device_hub.hpp"
 #include "netherlink/host/local_machine.hpp"
+#include "netherlink/host/log_filter.hpp"
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
@@ -958,6 +959,7 @@ private:
     struct LogWait {
         std::string                         device;
         std::regex                          pattern;
+        LogFilter                           filter;
         std::uint64_t                       after = 0;
         Clock::time_point                   deadline;
         std::shared_ptr<asio::steady_timer> timer;
@@ -967,6 +969,15 @@ private:
 
     void waitLogs(const std::string& device, const json& params, ControlRespond respond) {
         auto wait = std::make_shared<LogWait>();
+        const auto pattern = [&](const char* key) -> std::optional<std::string> {
+            return params.contains(key) ? std::optional(params.value(key, "")) : std::nullopt;
+        };
+        auto filter = LogFilter::compile(params.value("grep", ""), pattern("include"), pattern("exclude"));
+        if (!filter) {
+            respond(controlFail(std::move(filter).error()));
+            return;
+        }
+        wait->filter = std::move(filter).value();
         try {
             wait->pattern = std::regex(params.value("regex", ""), std::regex::ECMAScript);
         } catch (const std::regex_error& error) {
@@ -1002,13 +1013,22 @@ private:
                               return;
                           }
                           const auto& value = result.value();
-                          for (const auto& line : value.value("lines", json::array())) {
-                              wait->scanned.push_back(line);
-                              if (std::regex_search(line.value("text", ""), wait->pattern)) {
-                                  wait->respond(controlOk({{"matched", true}, {"line", line},
-                                                           {"next", line.value("seq", wait->after)}}));
-                                  return;
+                          try {
+                              for (const auto& line : value.value("lines", json::array())) {
+                                  const auto text = line.value("text", "");
+                                  if (!wait->filter.accepts(text)) {
+                                      continue;
+                                  }
+                                  wait->scanned.push_back(line);
+                                  if (std::regex_search(text, wait->pattern)) {
+                                      wait->respond(controlOk({{"matched", true}, {"line", line},
+                                                               {"next", line.value("seq", wait->after)}}));
+                                      return;
+                                  }
                               }
+                          } catch (const std::regex_error& error) {
+                              wait->respond(controlFail(makeError(ErrorCode::invalid_argument, error.what())));
+                              return;
                           }
                           wait->after = value.value("next", wait->after);
                           // 超时时只带回最后 30 行：够看出卡在哪，又不会把 agent 的上下文塞满

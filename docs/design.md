@@ -57,7 +57,7 @@ PC（Windows / MSVC）
                            │ 局域网 TCP（v1），设备主动拨号；未来可换中转
 ┌──────────────────────────▼────────────────────────────────────┐
 │ Android：NetherLink App                                         │
-│  :agent  前台服务（开机自启）libnetherlink_agent.so（C++20）     │
+│  :agent  前台服务（可选自启）libnetherlink_agent.so（C++20）     │
 │    ├─ 就绪条件上报（§7）                                         │
 │    ├─ Link（与 PC 同一份代码）                                   │
 │    ├─ GameBridge：MCDevLink Safaia ＋ 执行通道（§8），只在本机    │
@@ -110,7 +110,7 @@ PC（Windows / MSVC）
 | `nlk stop` | 结束游戏并等到退出（目前直接结束进程；保存退出随 M2 加入） | `--timeout` |
 | `nlk exec` | 在客户端或服务端执行 Python，结果分开给出 `value`、`stdout`、`exception` | `--side client\|server`、`-f <文件>` / `-` / `-c <代码>`、`--timeout` |
 | `nlk call <方法>` | 通用入口，直接调用 agent 的 RPC 方法 | `--args <JSON>`、`--args-file`、`--output`、`--timeout` |
-| `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout`；分源（`--source`）随 logcat 接入加入 |
+| `nlk logs` | 按游标读取日志；超过 50 行或 8 KiB 自动落盘 | `--since`、`--limit`、`--grep` / `--regex`、`--exclude`、`--mode auto/inline/file`、`--wait-for <正则>`、`--timeout` |
 | `nlk shot` | 截取游戏画面保存到 PC 上的文件，`data.path` 是文件路径；同时返回原始画面尺寸与区域对应的像素矩形，便于把图上位置换算回全屏 | `--max-edge`（长边上限，默认 960，只缩不放）或 `--scale`（二选一）、`--region 左,上,宽,高`（占画面的比例，先按原始分辨率裁剪再缩放）、`-o`（默认当前目录下 `.netherlink/shots/shot-<时间>.<格式>`）、`--format png\|jpg`、`--quality`、`--timeout` |
 | `nlk reload` | `python`：热更已加载、源文件改过的模块（逐个给出结果，有失败时退出码 6）；`addons` / `world`：重载资源与存档，等到重新进入世界才返回新的 `world_epoch` | `python\|addons\|world`、`--module <名>`（可重复，只用于 python）、`--timeout` |
 | `nlk sync [dir...]` | 增量同步 Mod（只传有变化的文件），作为某个存档启用的包；再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在这个存档里时只同步 | `dir`：一个或多个目录，每个是一个包或一个放包的目录（不给时用 `.mcdev.json` 的 `included_mod_dirs`，没有工程配置时为当前目录；多个目录里有相同 uuid 的包时报错）、`--project`、`--config`、`--set`、`--world`（默认游戏所在的存档，游戏没运行时为 `netherlink_test`）、`--reload auto\|none\|python\|addons\|world`、`--codec zstd\|none`（默认 zstd）、`--dry-run`、`--timeout` |
@@ -294,11 +294,11 @@ MCDK 由 AI 自己拉起游戏进程，没有"连接"这一步；安卓上第一
 
 | 档 | 频率 | 内容 |
 | --- | --- | --- |
-| 一次性 | 每台手机、每台电脑各一次 | 安装 NetherLink App 并打开；确认 dev 版（§7）；配对：在手机上点一下（§6.2）；授予"显示在其他应用上层"（后台启动游戏）；加入自启动白名单和电池优化豁免；PC 首次监听时允许 Windows 防火墙（专用网络） |
+| 一次性 | 每台手机、每台电脑各一次 | 安装 NetherLink App 并打开；确认 dev 版（§7）；配对：在手机上点一下（§6.2）；授予"显示在其他应用上层"（后台启动游戏）及电池优化豁免；PC 首次监听时允许 Windows 防火墙（专用网络） |
 | 环境 | 测试机摆好后通常不再变 | 插电；开发者选项中打开"充电时保持唤醒"；测试机不设锁屏；与 PC 在同一个局域网 |
-| 每次会话 | **0** | 手机重启后由开机广播自动启动 agent 并重连；PC 重启后由 `nlk` 自动拉起 daemon；游戏的启动、重启、退出全部由 AI 完成 |
+| 每次会话 | 通常为 0 | 手机重启后默认打开一次 App，可选开启「开机自动连接电脑」；PC 重启后由 `nlk` 自动拉起 daemon；游戏的启动、重启、退出由 AI 完成 |
 
-手机首次打开 App 时用一个向导把"一次性"的几项一次走完：确认 dev 版、配对、权限，以及厂商的自启动和电池设置（能跳转就直接跳到对应的设置页）。缺项不会阻塞配对，之后由 `nlk doctor` 和就绪条件（§7）继续报告。
+手机首次打开 App 时用向导确认 dev 版、后台权限、电池设置和配对。开机自动连接仅在设置页提供，不属于就绪条件（§7），也不阻塞配对。
 
 ### 6.2 首次连接由 AI 发起
 
@@ -372,7 +372,7 @@ AI   nlk launch      → 之后与 MCDK 的体感一致
 
 | 进程 | 职责 | 语言 |
 | --- | --- | --- |
-| `:agent` | 前台服务（开机自启）；链路；GameBridge；文件仓库；本进程 logcat；`ApplicationExitInfo`；就绪条件上报 | Java 外壳 + `libnetherlink_agent.so`（C++20，大部分逻辑在这里） |
+| `:agent` | 前台服务（开机自启可选）；链路；GameBridge；文件仓库；本进程 logcat；`ApplicationExitInfo`；就绪条件上报 | Java 外壳 + `libnetherlink_agent.so`（C++20，大部分逻辑在这里） |
 | `:game` | 读取启动配置 → `Os.setenv(NL_*)` → 加载 dev libmc.so；PixelCopy；退出证据 | Java（参考 mcpywrap 的 game-host，不做 Python 注入） |
 | 主界面 | 首次向导（确认 dev 版、配对、权限）、可连接的电脑列表、扫码、待命页、就绪条件 | Java，几个页面即可 |
 
@@ -439,7 +439,7 @@ dev 版更新后路径会变，所以每次启动都重新解析，不缓存绝�
 | 兜底 | agent 20 秒内没有回来：游戏记录 `agent_lost` 证据后自行退出 |
 | 游戏退出检测 | agent 监听游戏 binder 的死亡通知，立即记录退出，并读取系统的退出原因（`ApplicationExitInfo`：crash、signaled、low_memory……） |
 | agent 重启恢复会话 | 会话（含时间线）持久化；agent 重启时若游戏进程已不在，立即判定结束，否则等待游戏重新登记 |
-| 常驻 | 前台服务 + 常驻通知（显示电脑与游戏状态，游戏运行时带“停止游戏”）、`START_STICKY`、开机与应用更新后由 `BootReceiver` 拉起 |
+| 常驻 | 前台服务 + 常驻通知（显示电脑与游戏状态，游戏运行时带“停止游戏”）、`START_STICKY`。`BootReceiver` 默认禁用，用户主动开启且已有配对时才在开机或更新后拉起服务 |
 | 锁 | 游戏运行期间持有 CPU 唤醒锁；配置了电脑链路时持有 Wi‑Fi 低延迟锁 |
 
 主界面、`:game` 与 agent 之间经 AIDL（`IAgentService` / `IAgentListener` / `IGameClient`）通信，状态以 agent 为准，主界面只展示和转发操作。
@@ -457,7 +457,6 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
 | 条件 | 为什么需要 | 怎么判断 | 缺少时请用户做什么 |
 | --- | --- | --- | --- |
 | agent 在运行 | 长连接的手机端 | 设备是否在线（daemon 直接知道） | 打开 NetherLink |
-| 开机自启 | 手机重启后自动恢复关联 | `BOOT_COMPLETED` 接收器是否触发过；厂商的自启动开关大多无法检测，标为 `unknown` | 在系统设置中允许 NetherLink 自启动 |
 | 电池优化豁免 | 防止后台被杀、网络被限制 | `PowerManager.isIgnoringBatteryOptimizations` | 在设置中把 NetherLink 设为"不优化"（App 内直接跳转） |
 | 后台启动游戏 | AI 随时拉起游戏 | `Settings.canDrawOverlays`，或待命页正在前台；同时检查小米 AppOp 10021 这类厂商限制 | 授予"显示在其他应用上层" |
 | 屏幕可用 | 游戏只在可见时渲染和 tick | `PowerManager.isInteractive`、`KeyguardManager.isKeyguardLocked` | 解锁手机；建议关闭锁屏，并打开"充电时保持唤醒" |
@@ -658,7 +657,7 @@ NetherLink/
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
 | **M0 Spike** | §12 的验证项、CMake 骨架、最小 `:game` 宿主 | 确定进世界方案、后台启动方案、执行通道 A/B |
-| **M1 关联与 CLI 骨架** | 进度（2026-12-16）：daemon、配对码配对、`launch / stop / wait / status / exec / call / logs / devices / pair` 已完成，并在模拟器上端到端验证；M2 的 `reload` 与 `world_epoch`、M3 的 `sync` 与重载分类也已完成；信标、Noise XX、`doctor` 未做。原计划分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
+| **M1 关联与 CLI 骨架** | 进度（2026-12-16）：daemon、配对码配对、`launch / stop / wait / status / exec / call / logs / devices / pair` 已完成，并在模拟器上端到端验证；M2 的 `reload` 与 `world_epoch`、M3 的 `sync` 与重载分类也已完成；信标、Noise XX、`doctor` 未做。原计划分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与可选的开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；开启自动连接后手机重启、PC 重启无需再次配对，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
 | **M2 调试闭环** | `logs`（游标、`--wait-for`）、`shot`、`reload` 与 `world_epoch`、GameBridge 日志、日志续传与落盘 | 双端执行代码拿到结构化结果；拔掉 PC 网线 30 秒再接回，游戏会话不断、日志不丢 |
 | **M3 同步与测试** | `sync`、重载分类、`nlk test`、`docs/agents.md` | Claude Code 或 Codex 只靠 `nlk` 完成"改代码 → 同步 → 热更 → 测试 → 读日志 → 截图"，过程中不需要人碰手机 |
 | **U1 用户调试路线** | agent 内接入 MCDevLink `SafaiaService` 与日志环形缓冲、主页"开发者调试"入口（启动原版 dev 应用）、悬浮控制台（日志、执行） | 开发者登录开发者账号、运行已发布 Mod 时，在手机上实时看到日志并执行代码，全程不需要电脑 |

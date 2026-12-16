@@ -125,7 +125,8 @@ public:
             }
             forwardEventToJava(method, params);
         });
-        registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
+        registry_ = std::make_unique<nl::link::TransportRegistry>(
+            nl::link::makeDefaultTransportRegistry(io_, {std::chrono::seconds(3)}));
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
         // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）；
@@ -203,7 +204,7 @@ public:
 
     // 连接（或改连）PC。uri 可以是逗号分隔的多个端点，按优先顺序（USB 的回环端点在前）。
     // 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
-    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName) {
+    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing) {
         std::vector<nl::link::Endpoint> endpoints;
         std::size_t                     begin = 0;
         while (begin <= uri.size()) {
@@ -235,6 +236,10 @@ public:
             options.deviceId     = std::move(deviceId);
             options.deviceName   = std::move(deviceName);
             options.agentVersion = NETHERLINK_VERSION;
+            options.helloTimeout = std::chrono::seconds(4);
+            if (pairing) {
+                options.pairingTimeout = std::chrono::seconds(15);
+            }
             options.acceptChannel = acceptChannel_; // Mod 上传的数据通道
             link_ = nl::agent::PcLink::create(io_, *registry_, std::move(options), methods_);
             link_->start();
@@ -243,14 +248,33 @@ public:
         });
     }
 
-    // 配对时 PC 发放的长期凭据（只返回一次），没有时返回空串
-    std::string takeIssuedToken() {
+    void retryPcIfWaiting() {
+        asio::post(io_, [this] {
+            if (link_) {
+                link_->retryIfWaiting();
+            }
+        });
+    }
+
+    // 同一次握手选定的地址和长期凭据一起取走；不得写入日志。
+    std::string takeIssuedPairing() {
         return call([this] {
             if (!link_) {
                 return std::string();
             }
             auto token = link_->takeIssuedToken();
-            return token ? *token : std::string();
+            if (!token) {
+                return std::string();
+            }
+            std::string uri;
+            const auto status = link_->status();
+            for (const auto& endpoint : status.at("endpoints")) {
+                if (!uri.empty()) {
+                    uri += ',';
+                }
+                uri += endpoint.get<std::string>();
+            }
+            return json{{"endpoint", uri}, {"token", *token}}.dump();
         });
     }
 
@@ -607,12 +631,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_reque
 
 // 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
 extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_connectPc(
-    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName) {
+    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing) {
     if (!Agent::instance().started()) {
         return notStarted(env);
     }
     return toJava(env, Agent::instance().connectPc(toString(env, endpoint), toString(env, token),
-                                                   toString(env, deviceId), toString(env, deviceName)));
+                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_retryPcIfWaiting(JNIEnv*, jclass) {
+    if (Agent::instance().started()) {
+        Agent::instance().retryPcIfWaiting();
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_disconnectPc(JNIEnv*, jclass) {
@@ -622,12 +652,12 @@ extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_disconne
 }
 
 // 配对时 PC 发放的长期凭据；没有时返回 null。Java 侧取走后保存，用于之后的自动重连。
-extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_takeIssuedToken(JNIEnv* env, jclass) {
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_takeIssuedPairing(JNIEnv* env, jclass) {
     if (!Agent::instance().started()) {
         return nullptr;
     }
-    const auto token = Agent::instance().takeIssuedToken();
-    return token.empty() ? nullptr : toJava(env, token);
+    const auto pairing = Agent::instance().takeIssuedPairing();
+    return pairing.empty() ? nullptr : toJava(env, pairing);
 }
 
 // ---- Safaia（用户调试路线的日志与执行，design.md §16） ------------------------

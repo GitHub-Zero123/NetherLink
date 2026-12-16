@@ -183,7 +183,7 @@ public final class AgentClient implements ServiceConnection {
                 message.append("\n").append(lines[index].trim());
             }
         } else {
-            message.append("\n可能被系统限制了后台运行：请在系统设置里允许 NetherLink 自启动、不限制电池，然后重新打开。");
+            message.append("\n可能被系统限制了后台运行：请在系统设置里取消 NetherLink 的电池限制，然后重新打开。");
         }
         message.append("\n设备：").append(dev.netherlink.agent.AgentStartup.deviceSummary());
         message.append("\n请把这段信息截图反馈。");

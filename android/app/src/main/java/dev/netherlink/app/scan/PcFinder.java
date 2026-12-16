@@ -135,7 +135,7 @@ public final class PcFinder {
         AtomicReference<String> winner = new AtomicReference<>();
         CountDownLatch done = new CountDownLatch(1);
         AtomicInteger remaining = new AtomicInteger(endpoints.size());
-        ExecutorService executor = Executors.newFixedThreadPool(endpoints.size());
+        ExecutorService executor = Executors.newFixedThreadPool(Math.min(8, endpoints.size()));
         for (String endpoint : endpoints) {
             executor.execute(() -> {
                 String address = endpoint.replace("nl+tcp://", "");

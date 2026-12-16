@@ -263,13 +263,13 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             badgeBg = p.successContainer;
             badgeFg = p.success;
             pill = ui.pill("在线", p.successContainer, p.success);
-        } else if ("rejected".equals(linkState)) {
-            title = "电脑拒绝了连接";
+        } else if ("rejected".equals(linkState) || "timed_out".equals(linkState)) {
+            title = "timed_out".equals(linkState) ? Format.linkTitle(linkState) : "电脑拒绝了连接";
             badgeBg = p.dangerContainer;
             badgeFg = p.danger;
             pill = ui.pill("需要重新配对", p.dangerContainer, p.danger);
         } else if (configured) {
-            title = "正在连接电脑";
+            title = Format.linkTitle(linkState);
             badgeBg = p.surfaceHigh;
             badgeFg = p.textSecondary;
             pill = ui.pill("离线", p.warningContainer, p.warning);
@@ -279,7 +279,9 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         pcSubtitle = ui.caption("");
         pcCard.addView(header(R.drawable.ic_computer, badgeBg, badgeFg, "电脑", title, pcSubtitle, pill));
 
-        if (!configured) {
+        if ("timed_out".equals(linkState)) {
+            pcCard.addView(scanActions("重新扫码"), ui.top(Ui.fill(), 16));
+        } else if (!configured) {
             TextView hint = ui.body("在电脑上让 AI 运行 nlk pair，扫描弹出窗口里的二维码，或输入窗口下方的配对码。之后手机会自动连接，不需要再操作。");
             pcCard.addView(hint, ui.top(Ui.fill(), 16));
             pcCard.addView(scanActions("扫码连接"), ui.top(Ui.fill(), 16));
@@ -491,7 +493,8 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         int pending = 0;
         for (int index = 0; index < items.length(); index++) {
             JSONObject item = items.optJSONObject(index);
-            if (item != null && !"ok".equals(item.optString("state"))) {
+            if (item != null && !"ok".equals(item.optString("state"))
+                    && (item.optBoolean("required") || !"unknown".equals(item.optString("state")))) {
                 pending++;
                 if (item.optBoolean("required")) {
                     missingRequired++;
@@ -501,14 +504,14 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         LinearLayout head = ui.row();
         head.addView(ui.title("就绪条件"), Ui.weight());
         if (pending == 0) {
-            head.addView(ui.pill("全部就绪", p.successContainer, p.success));
+            head.addView(ui.pill("已就绪", p.successContainer, p.success));
         } else {
             head.addView(ui.pill(pending + " 项待处理", missingRequired > 0 ? p.warningContainer : p.surfaceHigh,
                     missingRequired > 0 ? p.warning : p.textSecondary));
         }
         readinessCard.addView(head);
         if (pending > 0) {
-            TextView intro = ui.caption("满足这些条件后，AI 可以随时启动游戏，手机重启后也会自动恢复连接。");
+            TextView intro = ui.caption("建议检查以下设置，方便后台运行和启动游戏。");
             readinessCard.addView(intro, ui.top(Ui.fill(), 8));
         }
 
@@ -616,8 +619,8 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
                 Object rtt = link.opt("rtt_ms");
                 String route = "usb".equals(link.optString("route")) ? "USB 数据线" : remote;
                 pcSubtitle.setText(route + (rtt instanceof Number ? " · 延迟 " + rtt + " ms" : ""));
-            } else if (link.optBoolean("configured")) {
-                pcSubtitle.setText(link.optString("endpoint").replace("nl+tcp://", "") + " · 已尝试 " + link.optInt("attempts") + " 次");
+            } else if (link.optBoolean("configured") || "timed_out".equals(linkState)) {
+                pcSubtitle.setText(Format.linkDetail(link));
             } else {
                 pcSubtitle.setText("手机与电脑需在同一局域网");
             }

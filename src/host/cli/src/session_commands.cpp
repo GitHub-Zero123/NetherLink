@@ -4,10 +4,12 @@
 #include "session_commands.hpp"
 
 #include "daemon_client.hpp"
+#include "log_output.hpp"
 
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/file_tree.hpp"
 #include "netherlink/host/adb.hpp"
+#include "netherlink/host/log_filter.hpp"
 #include "netherlink/host/mcdev_project.hpp"
 #include "netherlink/host/mod_sync.hpp"
 
@@ -1486,14 +1488,15 @@ Result<CommandOutcome> runLogs(const ParsedArgs& args, Context& context) {
     if (!since || !limit) {
         return (since ? std::move(limit) : std::move(since)).error();
     }
-    std::optional<std::regex> filter;
-    if (const auto pattern = args.value("regex")) {
-        try {
-            filter = std::regex(*pattern, std::regex::ECMAScript);
-        } catch (const std::regex_error& error) {
-            return makeError(ErrorCode::invalid_argument, std::string("Invalid --regex: ") + error.what());
-        }
+    if (limit.value() > 2000) {
+        return makeError(ErrorCode::invalid_argument, "--limit cannot exceed 2000; use --since with the returned next cursor");
     }
+    auto filter = host::LogFilter::compile(args.value("grep").value_or(""), args.value("regex"), args.value("exclude"));
+    if (!filter) {
+        return std::move(filter).error();
+    }
+    const auto mode = args.value("mode").value_or("auto");
+    pruneLogs(homeFor(context));
     auto daemon = ensureDaemon(context);
     if (!daemon) {
         return std::move(daemon).error();
@@ -1510,17 +1513,22 @@ Result<CommandOutcome> runLogs(const ParsedArgs& args, Context& context) {
             }
             after = head.result.value("last_seq", std::int64_t{0});
         }
-        const auto matched = callDaemon(daemon.value(), "logs.wait",
-                                        {{"device", device}, {"after", after}, {"regex", *waitFor},
-                                         {"timeout_ms", timeout.value().count()}},
-                                        timeout.value() + kSlack);
+        json params{{"device", device}, {"after", after}, {"regex", *waitFor}, {"timeout_ms", timeout.value().count()}};
+        for (const auto* key : {"grep", "regex", "exclude"}) {
+            if (auto value = args.value(key)) {
+                params[std::string_view(key) == "regex" ? "include" : key] = *value;
+            }
+        }
+        const auto matched = callDaemon(daemon.value(), "logs.wait", params, timeout.value() + kSlack);
         if (!matched.ok) {
             const auto next = matched.failure.data.is_object() ? matched.failure.data.value("next", after) : after;
-            return failed(matched, "nlk logs --since " + std::to_string(next) + " --wait-for " + shellQuote(*waitFor));
+            auto retry = args;
+            retry.options["since"] = {std::to_string(next)};
+            return deliverLogs(failed(matched, commandLine("logs", retry)), daemon.value().home, mode);
         }
         CommandOutcome outcome;
         outcome.data = matched.result;
-        return outcome;
+        return deliverLogs(std::move(outcome), daemon.value().home, mode);
     }
 
     json params{{"limit", limit.value()}};
@@ -1533,23 +1541,28 @@ Result<CommandOutcome> runLogs(const ParsedArgs& args, Context& context) {
     if (!response.ok) {
         return failed(response);
     }
-    const auto grep  = args.value("grep");
-    json       lines = json::array();
-    for (const auto& line : response.result.value("lines", json::array())) {
-        const auto text = line.value("text", "");
-        if ((grep && text.find(*grep) == std::string::npos) || (filter && !std::regex_search(text, *filter))) {
-            continue;
-        }
-        lines.push_back(line);
+    json lines = response.result.value("lines", json::array());
+    const auto scanned = lines.size();
+    try {
+        lines.erase(std::remove_if(lines.begin(), lines.end(), [&](const json& line) {
+            return !filter.value().accepts(line.value("text", ""));
+        }), lines.end());
+    } catch (const std::regex_error& error) {
+        return makeError(ErrorCode::invalid_argument, error.what());
     }
     CommandOutcome outcome;
-    outcome.data = {{"lines", std::move(lines)}, {"next", response.result.value("next", 0)},
-                    {"last_seq", response.result.value("last_seq", 0)}, {"connected", response.result.value("connected", false)},
-                    {"dropped", response.result.value("dropped", 0)}};
-    return outcome;
+    outcome.data = {{"lines", std::move(lines)}, {"scanned", scanned}, {"next", response.result.value("next", std::uint64_t{0})},
+                    {"last_seq", response.result.value("last_seq", std::uint64_t{0})}, {"connected", response.result.value("connected", false)},
+                    {"dropped", response.result.value("dropped", std::uint64_t{0})}};
+    return deliverLogs(std::move(outcome), daemon.value().home, mode);
 }
 
 void humanLogs(const json& data, std::ostream& out) {
+    if (data.contains("file")) {
+        out << data.at("count") << " records, " << data.at("bytes") << " bytes, next=" << data.at("next")
+            << "\n" << data.at("file").get<std::string>() << "\n" << data.at("hint").get<std::string>() << '\n';
+        return;
+    }
     if (data.contains("matched")) {
         out << data.value("line", json::object()).value("text", "") << '\n';
         return;

@@ -34,9 +34,9 @@ Result<ITransport*> TransportRegistry::find(const Endpoint& endpoint) const {
     );
 }
 
-TransportRegistry makeDefaultTransportRegistry(asio::io_context& io) {
+TransportRegistry makeDefaultTransportRegistry(asio::io_context& io, TcpTransportOptions tcp) {
     TransportRegistry registry;
-    (void)registry.add(makeTcpTransport(io));
+    (void)registry.add(makeTcpTransport(io, tcp));
     (void)registry.add(makeReservedRelayTransport());
     return registry;
 }

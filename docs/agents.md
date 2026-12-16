@@ -38,6 +38,7 @@ nlk sync .\mods\MyMod --json                                # 同步 Mod 到当�
 nlk launch --reuse --json                                   # 唤起游戏并等到进入世界；已在世界里时直接返回
 nlk exec --side server -f tests/spawn_case.py --json        # 在服务端执行测试入口（-c 只用于单行代码）
 nlk logs --limit 1 --json                                   # 记下游标 data.next
+nlk logs --since <next> --regex 'Error|Traceback' --exclude 'heartbeat|DEBUG' --json
 nlk logs --since <next> --wait-for "\[NL_TEST\]" --timeout 30 --json   # 等到结构化结果出现
 nlk reload python --json                                    # 热更改过的 Python 模块；data.failed 里是热更失败的模块（退出码 6）
 nlk reload world --json                                     # 重进存档（addons：先重载资源）；返回时已重新进入，world_epoch 变大
@@ -47,10 +48,15 @@ nlk stop --json                                             # 结束游戏
 
 - **第一次连接手机**：`nlk launch` 等需要设备的命令在还没有配对过手机时，会在电脑上弹出配对窗口，并以退出码 10 返回。
   把 `error.user_steps` 原样转告用户（扫码，或在手机上输入 6 位配对码），用户做完后执行 `error.then`。之后手机重启、电脑重启都不需要再配对。
+  手机重启后默认请用户打开一次 NetherLink，已配对设备会自动重连。开机自动连接是可选设置，不是调试前提。
 - **`exec` 的结果**：`data.value`（表达式的值，或语句里赋给 `_result` 的值）、`data.stdout`、`data.exception`（含 traceback）分开给出。
   代码抛异常时外层仍是 `ok:true`，退出码 6；游戏没运行时退出码 4，按 `error.then` 先 `nlk launch --reuse`。
-- **日志**：按序号游标读取。`--since N` 只看 N 之后的行，结果里的 `next` 是下一次的游标；不带 `--since` 时 `--wait-for` 只看命令开始之后的新行。
-  等不到时退出码 5，`data.recent` 是最近读到的几行，`error.then` 是接着等的命令。
+- **日志**：先用 `--regex` 命中、`--exclude` 剔除噪声，也可用 `--grep` 匹配字面量。多个条件须同时满足，排除优先。
+  `--limit` 是过滤前扫描条数（默认 200，最多 2000）。即使没有命中，也用 `data.next` 作为下次的 `--since`，避免重复读取。
+  默认 `--mode auto`：过滤结果不超过 50 行且 JSONL 不超过 8 KiB 时直接返回；否则只返回摘要和 `data.file` 绝对路径。
+  看到文件时，优先用 `rg -m 10 --max-columns 300 'Error|Exception' <文件>` 定位，**不要把整个文件读进上下文**。文件满 24 小时后在后续读取日志时自动清理，不需要手动删除。
+  `--mode file` 强制落盘；只有明确需要全部输出时才用 `--mode inline`。不带 `--since` 时 `--wait-for` 只看命令开始后的新行。
+  等不到时退出码 5，`data.recent` 或 `data.file` 提供最近记录，`error.then` 是接着等的命令。
 - 在 Mod 里预留测试入口，用一行 `[NL_TEST] {"case":"...","ok":true,...}` 输出结果，比看截图、模拟点击可靠得多。
 - 手机上的游戏日志同时显示在手机的悬浮控制台里（开发者调试路线），两边读的是同一份缓冲。
 - 后台的 `nlk daemon` 由第一条需要它的命令自动拉起，一般不需要手动管理；`nlk daemon status` 查看它的状态。

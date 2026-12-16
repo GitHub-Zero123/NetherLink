@@ -7,14 +7,17 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
+import dev.netherlink.agent.BootReceiver;
 import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
 
-/** 设置：外观（主题、强调色），以及诊断信息、首次向导与版本。 */
+/** 设置：外观、连接偏好、诊断信息、首次向导与版本。 */
 public final class SettingsActivity extends NlActivity {
     private static final String[] THEMES = {"跟随系统", "浅色", "深色"};
     private static final String[] ACCENTS = {"跟随壁纸", "经典蓝"};
@@ -63,6 +66,9 @@ public final class SettingsActivity extends NlActivity {
         appearance.addView(swatches(), ui.top(Ui.fill(), 16));
         body.addView(appearance, ui.top(Ui.fill(), 8));
 
+        body.addView(sectionLabel("连接"), ui.top(Ui.fill(), 20));
+        body.addView(connectionCard(), ui.top(Ui.fill(), 8));
+
         body.addView(sectionLabel("其他"), ui.top(Ui.fill(), 20));
         LinearLayout other = ui.card();
         other.setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4));
@@ -74,6 +80,46 @@ public final class SettingsActivity extends NlActivity {
         other.addView(ui.listRow(R.drawable.ic_help, p.textSecondary, "版本", "Android " + Build.VERSION.RELEASE, version, null), Ui.fill());
         body.addView(other, ui.top(Ui.fill(), 8));
         return root;
+    }
+
+    private LinearLayout connectionCard() {
+        Palette p = ui.palette;
+        LinearLayout card = ui.card();
+        card.setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4));
+        Switch toggle = new Switch(this);
+        toggle.setContentDescription("开机自动连接电脑");
+        toggle.setChecked(BootReceiver.isEnabled(this));
+        card.addView(ui.listRow(R.drawable.ic_power, p.textSecondary, "开机自动连接电脑",
+                "手机重启或应用更新后，自动连接已配对的电脑。关闭不影响手动打开后的重连。",
+                toggle, v -> {
+                    if (toggle.isEnabled()) toggle.performClick();
+                }), Ui.fill());
+        View systemSettings = ui.listRow(R.drawable.ic_activity, p.textSecondary, "系统自启动设置",
+                "部分手机还需在系统中允许自启动", null, v -> ReadinessUi.openAutostart(this));
+        systemSettings.setVisibility(toggle.isChecked() ? View.VISIBLE : View.GONE);
+        card.addView(systemSettings, Ui.fill());
+        toggle.setOnCheckedChangeListener((button, enabled) -> {
+            if (!button.isEnabled()) return;
+            button.setEnabled(false);
+            new Thread(() -> {
+                try {
+                    BootReceiver.setEnabled(getApplicationContext(), enabled);
+                } catch (SecurityException | IllegalArgumentException e) {
+                    android.util.Log.w("NetherLink", "Cannot update boot receiver", e);
+                }
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    boolean saved = BootReceiver.isEnabled(this);
+                    if (saved != enabled) {
+                        button.setChecked(saved);
+                        Toast.makeText(this, "未能更改开机自动连接设置", Toast.LENGTH_SHORT).show();
+                    }
+                    button.setEnabled(true);
+                    systemSettings.setVisibility(saved ? View.VISIBLE : View.GONE);
+                });
+            }, "save-boot-setting").start();
+        });
+        return card;
     }
 
     private TextView sectionLabel(String text) {

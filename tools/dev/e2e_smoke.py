@@ -121,6 +121,9 @@ class Smoke:
         epoch = data.get('world_epoch', 0)
 
         state = self.state()
+        readiness = state.get('readiness', [])
+        self.check('autostart is not a readiness condition',
+                   readiness and all(item.get('id') != 'autostart' for item in readiness), readiness)
         stages = self.stages(state)
         self.check('timeline', all(stage in stages for stage in ('launch_requested', 'game_attached', 'runtime_installed', 'world_entered')),
                    stages)

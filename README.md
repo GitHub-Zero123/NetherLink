@@ -60,7 +60,7 @@ nlk pair
 
 在安卓端「连接电脑」页面扫描电脑弹窗中的二维码，或输入下方的 **6 位配对码**。配对码 5 分钟内有效。看到「已连接」后，点击「完成」。
 
-`nlk pair` 打开窗口后会立即返回退出码 `10`，表示等待你在安卓端操作。配对成功后设备会记住这台电脑，以后会自动重连，不需要手动启动后台服务。
+`nlk pair` 打开窗口后会立即返回退出码 `10`，表示等待你在安卓端操作。配对成功后设备会记住这台电脑，打开 App 后自动连接，断线会重试。手机重启后默认需要打开一次 App；需要无人值守时，可在「设置 → 连接」开启「开机自动连接电脑」。
 
 ### 3. 启动测试世界
 
@@ -86,11 +86,14 @@ nlk exec --side server -c "s.GetPlayerList()"
 
 ```powershell
 nlk logs --limit 50                  # 最近 50 行游戏日志
+nlk logs --regex 'Error|Traceback' --exclude 'DEBUG|heartbeat' --json
 nlk shot -o .\game.png               # 把当前游戏画面保存到电脑
 nlk exec --side server -c "s.GetPlayerList()" --json
 ```
 
 JSON 输出将返回值、打印输出和异常分开放在 `data.value`、`data.stdout`、`data.exception`。Python 抛异常时退出码为 `6`，即使外层 `ok` 为 `true`，也要检查 `data.exception.traceback`。
+
+`nlk logs` 默认过滤后超过 50 行或 8 KiB 就写入临时 JSONL 文件，只返回摘要和路径。用 `--mode file` 强制写文件，或用 `--mode inline` 直接输出全部结果。临时文件满 24 小时后在下次读取日志时清理。
 
 ## 同步与热重载
 
