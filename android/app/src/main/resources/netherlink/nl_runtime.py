@@ -234,6 +234,7 @@ class Runtime(object):
         self.start_world = config.get('start_world')  # {'script', 'globals'}：重新进入世界用（见 _reload_world）
         self._world_reload = None  # 进行中的存档重载：{'phase': leaving|entering, 'addons', 'since', 'left_at'}
         self.launcher_hidden = False  # 网易启动画面是否已被隐藏（见 _sync_launcher_scene）
+        self._settings_level = None   # 已检查过通用设置的世界（见 _ensure_offline_general_settings）
         self._thread = threading.Thread(target=self._connection_loop, name='netherlink-runtime')
         self._thread.daemon = True
         self._thread.start()
@@ -384,6 +385,9 @@ class Runtime(object):
             self._fail_server_queue('world unloaded before the server task ran')
         in_world = level is not None  # 引擎层面已有世界（地形与界面可能还在加载）
         self._sync_launcher_scene(in_world)
+        if ready and level != self._settings_level:
+            self._settings_level = level
+            _ensure_offline_general_settings()
         if ready != self._last_in_world:
             # 进出世界（包括重载存档）都通知 agent：它据此更新游戏阶段与 world_epoch。
             # "进入"以玩家加载完成为准，这时截图、测试才有意义
@@ -700,6 +704,68 @@ class Runtime(object):
 # .mcs 照常由 McpImporter 加载。热更（xupdate / reload）会再次调用 load_module，
 # 在原模块对象上重新执行。
 
+# ---------------------------------------------------------------------------
+# 通用设置（Mod 设置界面）的离线兼容
+#
+# GeneralSettingsClientSystem（Minecraft/GeneralSetting）有两套实现，由 common.gameConfig.B_COCOS_ENABLED 决定：
+# - cocos（dev 版默认）：用云端下发的 itemId（_getItemId → GetIIDByMcp）区分 Mod，界面是网易大厅的 cocos 资源窗口。
+#   离线启动没有登录，拿不到 itemId，大厅的事件分发器也是空的：RegisterSettingInst 返回 None、OpenSettingUI 打不开；
+# - 非 cocos：用 Mod 自己的 modNamespace 区分设置页，界面是引擎自带的 Python 版 SettingScreen，不需要登录。
+# 离线时让这个系统走非 cocos 实现：每个 Mod 仍然各自一页（不伪造 itemId，否则所有 Mod 会挤进同一个设置实例），
+# 不改全局的 B_COCOS_ENABLED（大厅的其他部分依赖它）。系统随世界创建，所以补丁打在类上，之后每个世界都生效。
+
+_GENERAL_SETTINGS = 'mod.client.plugin.generalSetting.generalSettingsClientSystem'
+
+
+def _offline_general_settings(system, ui_ready):
+    """把一个按 cocos 创建的通用设置系统切到非 cocos 实现。ui_ready：界面已初始化（UiInitFinished 已经过去）。"""
+    if not getattr(system, '_hasCocos', False):
+        return False
+    import mod.client.extraClientApi as client_api
+    system._hasCocos = False
+    system._RegisterProxy()  # 暂停界面里的"设置"入口
+    if ui_ready:
+        system._RegisterUI()
+    else:
+        system.ListenForEvent(client_api.GetEngineNamespace(), client_api.GetEngineSystemName(),
+                              'UiInitFinished', system, system._RegisterUI)
+    return True
+
+
+def _patch_general_settings():
+    try:
+        module = __import__(_GENERAL_SETTINGS, fromlist=['GeneralSettingsClientSystem'])
+        cls = module.GeneralSettingsClientSystem
+    except Exception as error:
+        return 'unavailable: %s' % _safe_repr(error)
+    if getattr(cls, '_netherlink_offline', False):
+        return 'patched'
+    original_init = cls.__init__
+
+    def __init__(self, namespace, system_name):
+        original_init(self, namespace, system_name)
+        try:
+            _offline_general_settings(self, False)
+        except Exception:
+            traceback.print_exc()
+
+    cls.__init__ = __init__
+    cls._netherlink_offline = True
+    return 'patched'
+
+
+def _ensure_offline_general_settings():
+    """进入世界时检查一次：补丁打晚了、系统已按 cocos 创建时，把现有实例也切过去（Mod 之前注册失败的需要重进世界）。"""
+    _patch_general_settings()
+    try:
+        import mod.client.extraClientApi as client_api
+        system = client_api.GetSystem('Minecraft', 'GeneralSetting')
+        if system is not None:
+            _offline_general_settings(system, True)
+    except Exception:
+        traceback.print_exc()
+
+
 class _PyImporter(object):
     netherlink = True
 
@@ -801,7 +867,8 @@ def _install(config):
     sys.modules['_netherlink'] = module
     sources = module.RUNTIME.register_ticks()
     module.TICK_SOURCE = sources['tick_source']
-    result = {'installed': True, 'version': VERSION, 'py_importer': _install_importer()}
+    result = {'installed': True, 'version': VERSION, 'py_importer': _install_importer(),
+              'general_settings': _patch_general_settings()}
     result.update(sources)
     return result
 

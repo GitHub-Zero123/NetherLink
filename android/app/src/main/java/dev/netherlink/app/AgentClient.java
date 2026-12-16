@@ -47,8 +47,8 @@ public final class AgentClient implements ServiceConnection {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile IAgentService service;
+    private final Object serviceLock = new Object();
     private boolean bound;
-    private long connectStartedAt;
     private final Runnable connectCheck = this::checkConnected;
 
     private final IAgentListener.Stub listener = new IAgentListener.Stub() {
@@ -67,7 +67,6 @@ public final class AgentClient implements ServiceConnection {
         if (bound) {
             return;
         }
-        connectStartedAt = android.os.SystemClock.uptimeMillis();
         AgentService.start(context, new Intent(AgentService.ACTION_START));
         bound = context.bindService(new Intent(context, AgentService.class), this, Context.BIND_AUTO_CREATE);
         main.postDelayed(connectCheck, CONNECT_GRACE_MS);
@@ -93,10 +92,9 @@ public final class AgentClient implements ServiceConnection {
     public void call(Call call, Callback callback) {
         worker.execute(() -> {
             JSONObject result;
-            IAgentService current = service;
+            IAgentService current = awaitService();
             if (current == null) {
-                result = error("agent_unavailable", android.os.SystemClock.uptimeMillis() - connectStartedAt < CONNECT_GRACE_MS
-                        ? "后台服务正在启动，请稍候再试" : unavailableMessage());
+                result = error("agent_unavailable", unavailableMessage());
             } else {
                 try {
                     String text = call.invoke(current);
@@ -117,7 +115,10 @@ public final class AgentClient implements ServiceConnection {
     @Override
     public void onServiceConnected(ComponentName name, IBinder binder) {
         IAgentService connected = IAgentService.Stub.asInterface(binder);
-        service = connected;
+        synchronized (serviceLock) {
+            service = connected;
+            serviceLock.notifyAll();
+        }
         worker.execute(() -> {
             try {
                 connected.registerListener(listener);
@@ -139,6 +140,29 @@ public final class AgentClient implements ServiceConnection {
             main.post(() -> observer.onState(state));
         } catch (JSONException ignored) {
             // 忽略损坏的快照
+        }
+    }
+
+    /**
+     * 正在连接（或重新连接）后台服务时先等它连上再调用，而不是直接失败：例如从扫码页返回时，界面在 onStart 里才重新绑定，
+     * 扫码结果却紧接着就要配对。最多等 CONNECT_GRACE_MS；仍连不上时返回 null，由调用方报告原因。
+     */
+    private IAgentService awaitService() {
+        long deadline = android.os.SystemClock.uptimeMillis() + CONNECT_GRACE_MS;
+        synchronized (serviceLock) {
+            while (service == null) {
+                long remaining = deadline - android.os.SystemClock.uptimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    serviceLock.wait(remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return service;
         }
     }
 

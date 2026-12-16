@@ -410,6 +410,7 @@ AI   nlk launch      → 之后与 MCDK 的体感一致
 5. **资源**：`NlGameActivity.attachBaseContext` 用 `ResourcesLoader`（API 30+）加载 dev 版 APK 的资源。
 6. **原生库**：游戏类加载器的库搜索路径为 dev 版的 `nativeLibraryDir`。dev 版 `MainActivity` 的静态初始化会自己 `System.loadLibrary`（`c++_shared`、`HttpClient.Android`、`PlayFabMultiplayer`、`fmod`、`minecraftpe`）。每次启动都在全新的 `:game` 进程中进行，因为同一进程里引擎库不能被第二个类加载器再加载一次。
 7. **跳过网易 SDK、离线进世界（已在模拟器上验证）**：dev 版每次启动都要接受用户协议并登录网易账号，不适合自动化。薄子类覆盖 `unisdkInit()`（不初始化 SDK），覆盖 `setRuntimeMsg()` 识别 `engineIsReady`，覆盖 `tick()` 驱动 `OfflineLauncher`：经 dev 版引擎导出的 `nativeJsCall`（Python 桥，由 `libnetherlink_game.so` 在游戏类加载器的 namespace 内 `dlsym` 取得）执行 `InitOfflinePlayer` + `set_offline_start` + `play_world`。Safaia 在这种模式下照常工作。
+8. **离线兼容：通用设置（Mod 设置界面，2026-12-17 模拟器验证）**：`Minecraft/GeneralSetting` 在 dev 版默认走 cocos 实现，靠登录后云端下发的 itemId 区分 Mod，界面是网易大厅的资源窗口；离线没有登录，`RegisterSettingInst` 返回 None、`OpenSettingUI` 打不开。游戏内运行时（`nl_runtime.py`）在类上打补丁，让这个系统走引擎自带的非 cocos 实现：按 Mod 的 `modNamespace` 分页，`OpenSettingUI` 打开 Python 版 `SettingScreen`。不伪造 itemId（否则所有 Mod 挤进同一个设置实例），也不改全局的 `B_COCOS_ENABLED`。只影响 AI 路线的离线启动，用户调试路线（原版 dev 应用、已登录）不受影响。
 8. **宿主 Manifest 与 dev 版对齐**：targetSdk 28；按 dev 版原名声明 SDK 会校验的组件（`PushService` 等，实例化为空实现）、FileProvider、不含凭据的 application meta-data。细节见 spike-results #8。
 9. **首次使用时向用户确认**：显示检测到的包名、版本和签名证书摘要，用户确认后记录下来。之后签名或版本变化时需要重新确认。这里的"授权"是指这一步用户确认，不是 Android 运行时权限。
 
