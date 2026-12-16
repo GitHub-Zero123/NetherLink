@@ -34,9 +34,6 @@ std::optional<std::string> env(const Context& context, const std::string_view na
     return context.environment != nullptr && context.environment->get ? context.environment->get(name) : std::nullopt;
 }
 
-std::filesystem::path homeFor(const Context& context) {
-    return host::defaultHome([&context](std::string_view name) { return env(context, name); });
-}
 
 // daemon 日志的最后几行，放进"拉起失败"的提示里，省得 agent 自己去翻。
 std::string logTail(const std::filesystem::path& home) {
@@ -146,6 +143,10 @@ Result<void> spawnDaemon() {
 }
 
 } // namespace
+
+std::filesystem::path homeFor(const Context& context) {
+    return host::defaultHome([&context](std::string_view name) { return env(context, name); });
+}
 
 Result<DaemonConnection> ensureDaemon(const Context& context, const bool autostart) {
     DaemonConnection connection;

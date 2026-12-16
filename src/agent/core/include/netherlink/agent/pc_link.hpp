@@ -32,6 +32,7 @@ struct PcLinkOptions {
     std::chrono::milliseconds maxBackoff{10'000};
     std::chrono::milliseconds helloTimeout{10'000};
     link::MuxSessionOptions   mux;
+    link::ChannelAcceptor     acceptChannel; // PC 打开的数据通道（例如 Mod 上传）；为空时全部拒绝
 };
 
 class PcLink {

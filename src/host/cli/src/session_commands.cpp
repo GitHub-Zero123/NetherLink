@@ -9,7 +9,10 @@
 #include "netherlink/common/file_tree.hpp"
 #include "netherlink/host/mod_sync.hpp"
 
+#include <optional>
+
 #include <algorithm>
+#include <ctime>
 #include <charconv>
 #include <fstream>
 #include <iostream>
@@ -215,10 +218,26 @@ Result<CommandOutcome> runPair(const ParsedArgs&, Context& context) {
 
 // ---- launch / stop / wait / status -------------------------------------------
 
+constexpr const char* kDefaultWorld = "netherlink_test";
+
+// {游戏是否在运行, 所在存档}
+std::pair<bool, std::string> currentWorld(const host::ControlResponse& state) {
+    if (!state.ok) {
+        return {false, {}};
+    }
+    const auto game  = state.result.value("state", json::object()).value("game", json::object());
+    const auto phase = game.value("phase", "none");
+    const bool live  = phase != "none" && phase != "exited";
+    return {live, live ? game.value("world_id", "") : std::string()};
+}
+
 Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     auto timeout = timeoutArg(args, 90);
     if (!timeout) {
         return std::move(timeout).error();
+    }
+    if (args.has("fresh") && args.has("reuse")) {
+        return makeError(ErrorCode::invalid_argument, "--fresh and --reuse cannot be combined");
     }
     auto daemon = ensureDaemon(context);
     if (!daemon) {
@@ -236,6 +255,29 @@ Result<CommandOutcome> runLaunch(const ParsedArgs& args, Context& context) {
     }
     if (!online.ok) {
         return failed(online, commandLine("launch", args));
+    }
+
+    if (args.has("fresh")) {
+        // 重建存档：游戏正在用这个存档时先结束游戏，再删除存档数据，进入时按存档配置重新创建
+        const auto world = args.value("world").value_or(kDefaultWorld);
+        const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+        if (const auto game = currentWorld(state); game.first && game.second == world) {
+            const auto stopped = deviceCall(daemon.value(), device, "game.stop", json::object(), 15s);
+            if (!stopped.ok) {
+                return failed(stopped);
+            }
+            const auto exited = callDaemon(daemon.value(), "device.wait",
+                                           {{"device", device}, {"state", "exited"}, {"session", stopped.result.value("session", "")},
+                                            {"timeout_ms", 30'000}},
+                                           30s + kSlack);
+            if (!exited.ok) {
+                return failed(exited);
+            }
+        }
+        const auto reset = deviceCall(daemon.value(), device, "world.reset", {{"id", world}}, 30s);
+        if (!reset.ok && !(reset.failure.error.code == ErrorCode::invalid_argument && reset.failure.error.message.starts_with("No world named"))) {
+            return failed(reset);
+        }
     }
 
     json params{{"reuse", args.has("reuse")}};
@@ -467,10 +509,449 @@ Result<CommandOutcome> runReload(const ParsedArgs& args, Context& context) {
     return reloadOnDevice(daemon.value(), deviceArg(args), kind, modules, timeout.value());
 }
 
-// ---- sync --------------------------------------------------------------------
+// ---- shot --------------------------------------------------------------------
 
-// 上传分块：base64 后约 700 KiB，留在 1 MiB 的 mux 帧以内
-constexpr std::size_t kSyncChunkBytes = 512U * 1024U;
+// 默认长边：1080p 横屏截出 960x432，够看清界面，又不会占太多上下文
+constexpr std::int64_t kDefaultShotEdge = 960;
+
+// 默认输出：<当前目录>/.netherlink/shots/shot-<本地时间>.<格式>
+std::filesystem::path defaultShotPath(const std::string& format) {
+    const auto now  = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm    local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char name[64];
+    std::strftime(name, sizeof(name), "shot-%Y%m%d-%H%M%S", &local);
+    return std::filesystem::current_path() / ".netherlink" / "shots" / (std::string(name) + "." + format);
+}
+
+Result<CommandOutcome> runShot(const ParsedArgs& args, Context& context) {
+    auto timeout = timeoutArg(args, 30);
+    if (!timeout) {
+        return std::move(timeout).error();
+    }
+    const auto format = args.value("format").value_or("png");
+    // 输出尺寸：--scale 与 --max-edge 二选一；都没给时长边限制为 kDefaultShotEdge（AI 看图时省上下文）
+    json size = json::object();
+    if (args.has("scale") && args.has("max-edge")) {
+        return makeError(ErrorCode::invalid_argument, "Give either --scale or --max-edge, not both");
+    }
+    if (const auto text = args.value("scale")) {
+        double     scale       = 0;
+        const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), scale);
+        if (error != std::errc{} || end != text->data() + text->size() || !(scale > 0 && scale <= 1)) {
+            return makeError(ErrorCode::invalid_argument, "--scale must be a number in (0, 1]");
+        }
+        size["scale"] = scale;
+    } else {
+        auto edge = integerArg(args, "max-edge", kDefaultShotEdge);
+        if (!edge || edge.value() < 16 || edge.value() > 8192) {
+            return makeError(ErrorCode::invalid_argument, "--max-edge must be a number of pixels between 16 and 8192");
+        }
+        size["max_edge"] = edge.value();
+    }
+    // 区域：左,上,宽,高，占整个画面的比例
+    json region = nullptr;
+    if (const auto text = args.value("region")) {
+        std::vector<double> values;
+        std::size_t         start = 0;
+        while (start <= text->size()) {
+            const auto end   = std::min(text->find(',', start), text->size());
+            double     value = 0;
+            const auto [stop, error] = std::from_chars(text->data() + start, text->data() + end, value);
+            if (error != std::errc{} || stop != text->data() + end) {
+                values.clear();
+                break;
+            }
+            values.push_back(value);
+            start = end + 1;
+        }
+        if (values.size() != 4 || values[0] < 0 || values[1] < 0 || values[2] <= 0 || values[3] <= 0
+            || values[0] + values[2] > 1.0001 || values[1] + values[3] > 1.0001) {
+            return makeError(ErrorCode::invalid_argument,
+                             "--region must be left,top,width,height as fractions of the screen (0-1), inside the screen",
+                             "For example --region 0,0,1,0.15 for the top strip, --region 0.25,0.25,0.5,0.5 for the center");
+        }
+        region = values;
+    }
+    auto quality = integerArg(args, "quality", 85);
+    if (!quality || quality.value() < 1 || quality.value() > 100) {
+        return makeError(ErrorCode::invalid_argument, "--quality must be between 1 and 100");
+    }
+    std::error_code ignored;
+    auto out = args.value("output") ? std::filesystem::absolute(pathFromUtf8(*args.value("output")), ignored) : defaultShotPath(format);
+
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    const auto device   = deviceArg(args);
+    json request = size;
+    request["format"]  = format;
+    request["quality"] = quality.value();
+    if (!region.is_null()) {
+        request["region"] = region;
+    }
+    const auto captured = deviceCall(daemon.value(), device, "game.shot", request, timeout.value());
+    if (!captured.ok) {
+        if (wantsPairing(captured)) {
+            return needsPairing(daemon.value(), commandLine("shot", args));
+        }
+        auto failure = failed(captured);
+        if (failure.failure->code == ErrorCode::game_not_running) {
+            failure.details.then = "nlk launch --reuse";
+        }
+        return failure;
+    }
+    const auto fetched = callDaemon(daemon.value(), "device.fetch",
+                                    {{"device", device}, {"name", captured.result.value("name", "")}, {"out", pathToUtf8(out)},
+                                     {"timeout_ms", timeout.value().count()}},
+                                    timeout.value() + kSlack);
+    if (!fetched.ok) {
+        return failed(fetched, commandLine("shot", args));
+    }
+    CommandOutcome outcome;
+    outcome.data = {{"path", fetched.result.value("path", "")},
+                    {"width", captured.result.value("width", 0)},
+                    {"height", captured.result.value("height", 0)},
+                    {"format", format},
+                    {"bytes", fetched.result.value("bytes", 0)},
+                    {"full_width", captured.result.value("full_width", 0)},
+                    {"full_height", captured.result.value("full_height", 0)},
+                    {"region", region.is_null() ? json::array({0, 0, 1, 1}) : region},
+                    {"region_px", captured.result.value("region_px", json::object())}};
+    return outcome;
+}
+
+void humanShot(const json& data, std::ostream& out) {
+    const auto px = data.value("region_px", json::object());
+    out << data.value("path", "") << "  (" << data.value("width", 0) << "x" << data.value("height", 0) << ", "
+        << data.value("bytes", 0) << " bytes; from " << px.value("width", 0) << "x" << px.value("height", 0) << " at "
+        << px.value("x", 0) << "," << px.value("y", 0) << " of the " << data.value("full_width", 0) << "x"
+        << data.value("full_height", 0) << " screen)\n";
+}
+
+// ---- test --------------------------------------------------------------------
+
+constexpr const char* kTestMarker      = "[NL_TEST]";
+constexpr const char* kTestDonePattern = R"(\[NL_TEST\].*"done"\s*:\s*true)";
+
+struct TestRun {
+    json   cases     = json::array();
+    json   malformed = json::array();
+    bool   done      = false;
+    json   exception = nullptr;
+    std::int64_t ms  = 0;
+
+    void parse(const std::string& text, const std::optional<std::regex>& until) {
+        if (until && std::regex_search(text, *until)) {
+            done = true;
+        }
+        const auto at = text.find(kTestMarker);
+        if (at == std::string::npos) {
+            return;
+        }
+        auto body  = text.substr(at + std::string_view(kTestMarker).size());
+        auto value = json::parse(body, nullptr, false);
+        if (!value.is_object()) {
+            malformed.push_back(text);
+            return;
+        }
+        if (value.value("done", false)) {
+            done = true;
+            return;
+        }
+        if (!value.contains("case")) {
+            malformed.push_back(text);
+            return;
+        }
+        if (!value.contains("ok") || !value["ok"].is_boolean()) {
+            value["ok"] = false; // 没写 ok 的结果按失败算，免得漏报
+        }
+        cases.push_back(std::move(value));
+    }
+
+    [[nodiscard]] std::size_t failedCount() const {
+        return static_cast<std::size_t>(std::count_if(cases.begin(), cases.end(), [](const json& item) { return !item.value("ok", false); }));
+    }
+
+    [[nodiscard]] json toJson() const {
+        json value{{"cases", cases}, {"passed", cases.size() - failedCount()}, {"failed", failedCount()}, {"done", done}, {"ms", ms}};
+        if (!exception.is_null()) {
+            value["exception"] = exception;
+        }
+        if (!malformed.empty()) {
+            value["malformed"] = malformed;
+        }
+        return value;
+    }
+};
+
+Result<std::string> readTestCode(const ParsedArgs& args) {
+    if (const auto code = args.value("code")) {
+        if (!args.positionals.empty()) {
+            return makeError(ErrorCode::invalid_argument, "Give either a test file or -c <code>, not both");
+        }
+        return *code;
+    }
+    if (args.positionals.empty()) {
+        return makeError(ErrorCode::invalid_argument, "Give a test file, '-' for stdin, or -c <code>");
+    }
+    if (args.positionals.front() == "-") {
+        return std::string(std::istreambuf_iterator<char>(std::cin), {});
+    }
+    std::ifstream in(pathFromUtf8(args.positionals.front()), std::ios::binary);
+    if (!in) {
+        return makeError(ErrorCode::invalid_argument, "Cannot read " + args.positionals.front());
+    }
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+Result<CommandOutcome> runTest(const ParsedArgs& args, Context& context) {
+    auto timeout = timeoutArg(args, 60);
+    if (!timeout) {
+        return std::move(timeout).error();
+    }
+    auto repeat = integerArg(args, "repeat", 1);
+    if (!repeat || repeat.value() < 1 || repeat.value() > 1000) {
+        return makeError(ErrorCode::invalid_argument, "--repeat must be between 1 and 1000");
+    }
+    std::optional<std::regex> until;
+    if (const auto pattern = args.value("until")) {
+        try {
+            until = std::regex(*pattern, std::regex::ECMAScript);
+        } catch (const std::regex_error& error) {
+            return makeError(ErrorCode::invalid_argument, std::string("--until is not a valid regular expression: ") + error.what());
+        }
+    }
+    auto code = readTestCode(args);
+    if (!code) {
+        return std::move(code).error();
+    }
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    const auto device = deviceArg(args);
+    const auto side   = args.value("side").value_or("server");
+
+    json runs     = json::array();
+    bool timedOut = false;
+    bool failedAny = false;
+    for (std::int64_t index = 0; index < repeat.value(); ++index) {
+        TestRun    run;
+        const auto started  = std::chrono::steady_clock::now();
+        const auto deadline = started + timeout.value();
+        const auto left     = [&] { return std::max(milliseconds(1000), std::chrono::duration_cast<milliseconds>(deadline - std::chrono::steady_clock::now())); };
+
+        // 先记下日志游标：异步的测试（定时器、事件回调里）把结果打到日志里，只看这之后的行
+        const auto tail = deviceCall(daemon.value(), device, "logs", {{"tail", 0}, {"limit", 1}}, 10s);
+        if (!tail.ok) {
+            if (wantsPairing(tail)) {
+                return needsPairing(daemon.value(), commandLine("test", args));
+            }
+            return failed(tail);
+        }
+        const auto cursor = tail.result.value("last_seq", std::uint64_t{0});
+
+        const auto executed = deviceCall(daemon.value(), device, "game.exec",
+                                         {{"side", side}, {"code", code.value()}, {"timeout_ms", left().count()}}, left() + 5s);
+        if (!executed.ok) {
+            auto failure = failed(executed);
+            if (failure.failure->code == ErrorCode::game_not_running) {
+                failure.details.then = "nlk launch --reuse";
+            }
+            return failure;
+        }
+        // 同步的测试直接 print 到执行结果的 stdout
+        std::istringstream stdoutLines(executed.result.value("stdout", ""));
+        for (std::string line; std::getline(stdoutLines, line);) {
+            run.parse(line, until);
+        }
+        run.exception = executed.result.value("exception", json());
+
+        if (!run.done && run.exception.is_null()) {
+            const auto waited = callDaemon(daemon.value(), "logs.wait",
+                                           {{"device", device}, {"after", cursor}, {"regex", until ? *args.value("until") : std::string(kTestDonePattern)},
+                                            {"timeout_ms", left().count()}},
+                                           left() + kSlack);
+            std::uint64_t end = cursor;
+            if (waited.ok) {
+                end = waited.result.value("line", json::object()).value("seq", cursor);
+            } else if (waited.failure.error.code == ErrorCode::timeout) {
+                end = waited.failure.data.is_object() ? waited.failure.data.value("next", cursor) : cursor;
+            } else {
+                return failed(waited);
+            }
+            // 取回游标之后、结束行为止的全部日志，从中解析结果
+            for (std::uint64_t position = cursor; position < end;) {
+                const auto page = deviceCall(daemon.value(), device, "logs", {{"after", position}, {"limit", 2000}}, 10s);
+                if (!page.ok) {
+                    return failed(page);
+                }
+                const auto lines = page.result.value("lines", json::array());
+                for (const auto& line : lines) {
+                    if (line.value("seq", std::uint64_t{0}) <= end) {
+                        run.parse(line.value("text", ""), until);
+                    }
+                }
+                const auto next = page.result.value("next", position);
+                if (lines.empty() || next <= position) {
+                    break;
+                }
+                position = next;
+            }
+        }
+        run.ms = std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - started).count();
+        timedOut  = timedOut || (!run.done && run.exception.is_null());
+        failedAny = failedAny || run.failedCount() > 0 || !run.exception.is_null();
+        runs.push_back(run.toJson());
+    }
+
+    std::size_t passed = 0;
+    std::size_t failedCases = 0;
+    std::size_t failedRuns  = 0;
+    for (const auto& run : runs) {
+        passed += run.value("passed", std::size_t{0});
+        failedCases += run.value("failed", std::size_t{0});
+        failedRuns += run.value("failed", 0) > 0 || run.contains("exception") || !run.value("done", false) ? 1 : 0;
+    }
+    json data{{"runs", runs},
+              {"summary", {{"runs", runs.size()}, {"failed_runs", failedRuns}, {"passed", passed}, {"failed", failedCases},
+                           {"flaky", failedRuns > 0 && failedRuns < runs.size()}}}};
+    CommandOutcome outcome;
+    if (timedOut) {
+        outcome.failure      = makeError(ErrorCode::timeout, "The test did not report completion (a [NL_TEST] line with \"done\": true) in time");
+        outcome.failure->retryable = true;
+        outcome.failure->hint = "End the test with print('[NL_TEST] {\"done\": true}') or _netherlink.test_done(), or pass --until <regex>";
+        outcome.details.data = std::move(data);
+        return outcome;
+    }
+    outcome.data     = std::move(data);
+    outcome.exitCode = failedAny ? 6 : 0; // 与 exec 相同：基础设施正常、被测代码失败
+    return outcome;
+}
+
+void humanTest(const json& data, std::ostream& out) {
+    const auto runs = data.value("runs", json::array());
+    for (std::size_t index = 0; index < runs.size(); ++index) {
+        const auto& run = runs[index];
+        if (runs.size() > 1) {
+            out << "run " << index + 1 << ":\n";
+        }
+        for (const auto& item : run.value("cases", json::array())) {
+            out << (item.value("ok", false) ? "PASS  " : "FAIL  ") << item.value("case", json("")).dump();
+            if (!item.value("ok", false)) {
+                json details = item;
+                details.erase("case");
+                details.erase("ok");
+                if (!details.empty()) {
+                    out << "  " << details.dump();
+                }
+            }
+            out << '\n';
+        }
+        if (run.contains("exception")) {
+            out << run["exception"].value("traceback", run["exception"].dump()) << '\n';
+        }
+        for (const auto& line : run.value("malformed", json::array())) {
+            out << "unparsed: " << line.get<std::string>() << '\n';
+        }
+    }
+    const auto summary = data.value("summary", json::object());
+    out << summary.value("passed", 0) << " passed, " << summary.value("failed", 0) << " failed";
+    if (summary.value("runs", 0) > 1) {
+        out << " over " << summary.value("runs", 0) << " runs (" << summary.value("failed_runs", 0) << " failed"
+            << (summary.value("flaky", false) ? ", flaky" : "") << ")";
+    }
+    out << '\n';
+}
+
+// ---- world ---------------------------------------------------------------
+
+Result<CommandOutcome> runWorld(const ParsedArgs& args, Context& context) {
+    const auto action = args.positionals.front();
+    const auto id     = args.positionals.size() > 1 ? args.positionals[1] : std::string();
+    if (action != "list" && id.empty()) {
+        return makeError(ErrorCode::invalid_argument, "nlk world " + action + " needs a world id");
+    }
+    json params{{"id", id}};
+    if (action == "create") {
+        for (const auto& [option, key] : {std::pair{"name", "name"}, std::pair{"seed", "seed"}, std::pair{"type", "type"},
+                                          std::pair{"mode", "game_mode"}, std::pair{"difficulty", "difficulty"}}) {
+            if (const auto value = args.value(option)) {
+                params[key] = *value;
+            }
+        }
+        for (const auto& [option, key] : {std::pair{"cheats", "cheats"}, std::pair{"keep-inventory", "keep_inventory"},
+                                          std::pair{"daylight-cycle", "daylight_cycle"}, std::pair{"weather-cycle", "weather_cycle"},
+                                          std::pair{"mob-spawn", "mob_spawn"}}) {
+            if (const auto value = args.value(option)) {
+                params[key] = *value == "true";
+            }
+        }
+    } else {
+        for (const auto* option : {"name", "seed", "type", "mode", "difficulty", "cheats", "keep-inventory", "daylight-cycle", "weather-cycle", "mob-spawn"}) {
+            if (args.has(option)) {
+                return makeError(ErrorCode::invalid_argument, "--" + std::string(option) + " only applies to `nlk world create`");
+            }
+        }
+    }
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    const auto device = deviceArg(args);
+    const auto online = waitDevice(daemon.value(), device, 15s);
+    if (wantsPairing(online)) {
+        return needsPairing(daemon.value(), commandLine("world", args));
+    }
+    if (!online.ok) {
+        return failed(online, commandLine("world", args));
+    }
+    const auto response = deviceCall(daemon.value(), device, "world." + action, action == "list" ? json::object() : params, 60s);
+    if (!response.ok) {
+        auto failure = failed(response);
+        if (failure.failure->code == ErrorCode::game_world_not_ready) {
+            failure.details.then = "nlk stop && " + commandLine("world", args);
+        }
+        return failure;
+    }
+    CommandOutcome outcome;
+    outcome.data           = response.result;
+    outcome.data["action"] = action;
+    return outcome;
+}
+
+void humanWorld(const json& data, std::ostream& out) {
+    const auto action = data.value("action", "");
+    if (action == "list") {
+        for (const auto& world : data.value("worlds", json::array())) {
+            out << (world.value("in_use", false) ? "* " : "  ") << world.value("id", "") << "  \"" << world.value("name", "") << "\"  "
+                << world.value("type", "") << "/" << world.value("game_mode", "") << (world.value("created", false) ? "" : "  (not created yet)")
+                << "  packs: " << world.value("behavior_packs", json::array()).size() << " behavior, "
+                << world.value("resource_packs", json::array()).size() << " resource\n";
+        }
+        return;
+    }
+    if (action == "create") {
+        const auto world = data.value("world", json::object());
+        out << "created world " << world.value("id", "") << " (" << world.value("type", "") << ", " << world.value("game_mode", "")
+            << ", seed " << world.value("seed", "") << "); it is generated when you first enter it: nlk launch --world "
+            << world.value("id", "") << '\n';
+        return;
+    }
+    out << action << " " << data.value("id", "") << ": removed " << data.value("removed_paths", json::array()).size() << " world folder(s)";
+    if (data.contains("removed_packs")) {
+        out << ", deleted " << data["removed_packs"].size() << " pack(s) no other world uses";
+    }
+    out << '\n';
+}
+
+// ---- sync --------------------------------------------------------------------
 
 Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     auto timeout = timeoutArg(args, 90);
@@ -479,17 +960,37 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     }
     const auto mode = args.value("reload").value_or("auto");
     const auto dir  = args.positionals.empty() ? std::string(".") : args.positionals.front();
-    auto       packs = host::scanModDir(pathFromUtf8(dir));
+    std::error_code ignored;
+    const auto      root = std::filesystem::weakly_canonical(pathFromUtf8(dir), ignored);
+
+    // 本机指纹缓存：每个 Mod 目录一个文件，大小与修改时间没变的文件不再读取
+    ContentHasher dirKey;
+    dirKey.update(asBytes(pathToUtf8(root)));
+    const auto cacheFile = homeFor(context) / "cache" / ("sync-" + dirKey.hex() + ".txt");
+    HashCache  cache;
+    cache.load(cacheFile);
+    auto packs = host::scanModDir(root, &cache);
     if (!packs) {
         return std::move(packs).error();
     }
+    (void)cache.save(cacheFile);
+
     auto daemon = ensureDaemon(context);
     if (!daemon) {
         return std::move(daemon).error();
     }
     const auto device = deviceArg(args);
 
-    const auto remote = deviceCall(daemon.value(), device, "sync.manifest", host::manifestRequest(packs.value()), 60s);
+    // 目标存档：--world；没给时用游戏正在运行的存档，游戏没运行时用默认存档
+    const auto state  = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+    if (wantsPairing(state)) {
+        return needsPairing(daemon.value(), commandLine("sync", args));
+    }
+    const auto game   = currentWorld(state);
+    const auto world  = args.value("world").value_or(game.first && !game.second.empty() ? game.second : std::string(kDefaultWorld));
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto remote  = deviceCall(daemon.value(), device, "sync.manifest", host::manifestRequest(packs.value(), world), 60s);
     if (wantsPairing(remote)) {
         return needsPairing(daemon.value(), commandLine("sync", args));
     }
@@ -498,8 +999,9 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     }
     const auto plan = host::planSync(packs.value(), remote.result);
     json       data = host::toJson(plan);
-    std::error_code ignored;
-    data["dir"] = pathToUtf8(std::filesystem::weakly_canonical(pathFromUtf8(dir), ignored));
+    data["dir"]     = pathToUtf8(root);
+    data["world"]   = world;
+    data["cache"]   = {{"local_hits", cache.hits()}, {"local_misses", cache.misses()}, {"device", remote.result.value("cache", json::object())}};
     if (args.has("dry-run")) {
         data["dry_run"] = true;
         CommandOutcome outcome;
@@ -507,48 +1009,50 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
         return outcome;
     }
 
-    // 上传：整个文件读入后按块发送，手机收完最后一块校验指纹再替换原文件
+    // 上传：daemon 读本地文件，经数据通道一次发完全部变更文件（不走 base64、不逐个等回复）
+    std::size_t requests = 1; // sync.manifest
+    json        files    = json::array();
+    for (std::size_t index = 0; index < plan.packs.size(); ++index) {
+        const auto& pack = packs.value()[index];
+        for (const auto& file : plan.packs[index].upload) {
+            files.push_back({{"local", pathToUtf8(joinRelative(pack.dir, file.path))}, {"type", pack.type}, {"name", pack.name},
+                             {"path", file.path}, {"size", file.size}, {"hash", file.hash}});
+        }
+    }
+    if (!files.empty()) {
+        const auto uploadTimeout = std::max(timeout.value(), milliseconds(300'000));
+        const auto uploaded      = callDaemon(daemon.value(), "device.upload",
+                                              {{"device", device}, {"files", std::move(files)}, {"codec", args.value("codec").value_or("zstd")},
+                                               {"timeout_ms", uploadTimeout.count()}},
+                                              uploadTimeout + kSlack);
+        ++requests;
+        if (!uploaded.ok) {
+            return failed(uploaded, commandLine("sync", args));
+        }
+        data["upload"] = uploaded.result;
+    }
     for (std::size_t index = 0; index < plan.packs.size(); ++index) {
         const auto& changes = plan.packs[index];
         const auto& pack    = packs.value()[index];
-        for (const auto& file : changes.upload) {
-            std::ifstream in(joinRelative(pack.dir, file.path), std::ios::binary);
-            std::string   content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            ContentHasher hasher;
-            hasher.update(asBytes(content));
-            if (content.size() != file.size || hasher.hex() != file.hash) { // 读不出来时长度也对不上
-                return makeError(ErrorCode::invalid_argument, pack.name + "/" + file.path + " changed while syncing",
-                                 "Run nlk sync again once the files are saved");
-            }
-            std::size_t offset = 0;
-            do {
-                const auto length = std::min(kSyncChunkBytes, content.size() - offset);
-                const auto sent   = deviceCall(daemon.value(), device, "sync.write",
-                                               {{"type", pack.type}, {"name", pack.name}, {"path", file.path},
-                                                {"offset", offset}, {"size", file.size}, {"hash", file.hash},
-                                                {"data", toBase64(asBytes(std::string_view(content).substr(offset, length)))}},
-                                               60s);
-                if (!sent.ok) {
-                    return failed(sent, commandLine("sync", args));
-                }
-                offset += length;
-            } while (offset < content.size());
-        }
         if (!changes.remove.empty()) {
             const auto removed = deviceCall(daemon.value(), device, "sync.delete",
                                             {{"type", pack.type}, {"name", pack.name}, {"paths", changes.remove}}, 60s);
+            ++requests;
             if (!removed.ok) {
                 return failed(removed, commandLine("sync", args));
             }
         }
     }
-    const auto committed = deviceCall(daemon.value(), device, "sync.commit", host::activePacks(packs.value()), 60s);
+    const auto committed = deviceCall(daemon.value(), device, "sync.commit", host::activePacks(packs.value(), world), 60s);
     if (!committed.ok) {
         return failed(committed, commandLine("sync", args));
     }
-    data["active"] = committed.result.value("active", json::object());
+    data["active"]        = committed.result.value("active", json::object());
+    data["collected_packs"] = committed.result.value("removed", json::array());
+    data["transfer"]      = {{"requests", requests + 1},
+                             {"ms", std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - started).count()}};
 
-    // 重载：auto 按变更类型选择；游戏不在世界里时跳过（下次 nlk launch 进世界时自然带上新文件）
+    // 重载：auto 按变更类型选择；只有游戏正在这个存档里时才重载，否则下次进入这个存档时自然加载
     const auto kind = mode == "auto" ? plan.reload : mode;
     CommandOutcome outcome;
     if (kind == "none") {
@@ -556,11 +1060,14 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
         outcome.data   = std::move(data);
         return outcome;
     }
-    const auto state = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
-    const auto phase = state.ok ? state.result.value("state", json::object()).value("game", json::object()).value("phase", "none")
-                                : std::string("unknown");
-    if (phase != "in_world") {
-        data["reload"] = {{"kind", kind}, {"skipped", true}, {"reason", "the game is not in a world (phase " + phase + "); the next nlk launch loads the synced files"}};
+    const auto now   = callDaemon(daemon.value(), "device.state", {{"device", device}}, 10s);
+    const auto phase = now.ok ? now.result.value("state", json::object()).value("game", json::object()).value("phase", "none")
+                              : std::string("unknown");
+    const auto running = currentWorld(now);
+    if (phase != "in_world" || running.second != world) {
+        data["reload"] = {{"kind", kind}, {"skipped", true},
+                          {"reason", phase != "in_world" ? "the game is not in a world (phase " + phase + "); the next nlk launch --world " + world + " loads the synced files"
+                                                         : "the game is in world " + running.second + ", not " + world}};
         outcome.data   = std::move(data);
         return outcome;
     }
@@ -568,8 +1075,8 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
     reloaded.data["kind"] = kind;
     if (reloaded.failure) {
         // 文件已经同步完成，只是重载失败：带上同步结果
-        data["reload"]          = {{"kind", kind}, {"error", reloaded.details.data}};
-        reloaded.details.data   = std::move(data);
+        data["reload"]        = {{"kind", kind}, {"error", reloaded.details.data}};
+        reloaded.details.data = std::move(data);
         return reloaded;
     }
     data["reload"]   = std::move(reloaded.data);
@@ -580,11 +1087,23 @@ Result<CommandOutcome> runSync(const ParsedArgs& args, Context& context) {
 
 void humanSync(const json& data, std::ostream& out) {
     for (const auto& pack : data.value("packs", json::array())) {
-        out << pack.value("type", "") << " pack " << pack.value("name", "") << (pack.value("added", false) ? " (new)" : "") << ": "
+        out << pack.value("type", "") << " pack " << pack.value("source", "") << " [" << pack.value("name", "") << "]"
+            << (pack.value("added", false) ? " (new)" : "") << ": "
             << pack.value("upload", json::array()).size() << " uploaded, " << pack.value("remove", json::array()).size() << " deleted\n";
     }
     for (const auto& pack : data.value("removed_packs", json::array())) {
-        out << "removed " << pack.value("type", "") << " pack " << pack.value("name", "") << '\n';
+        out << "disabled " << pack.value("type", "") << " pack " << pack.value("name", "") << " in world " << data.value("world", "") << '\n';
+    }
+    for (const auto& pack : data.value("collected_packs", json::array())) {
+        out << "deleted " << pack.value("type", "") << " pack " << pack.value("name", "") << " (no world uses it)\n";
+    }
+    if (data.contains("transfer")) {
+        out << "world " << data.value("world", "") << ": " << data.value("upload_files", 0) << " files, " << data.value("upload_bytes", 0)
+            << " bytes";
+        if (data.contains("upload")) {
+            out << " (" << data["upload"].value("wire_bytes", 0) << " on the wire, " << data["upload"].value("codec", "") << ")";
+        }
+        out << " in " << data["transfer"].value("requests", 0) << " requests, " << data["transfer"].value("ms", 0) << " ms\n";
     }
     if (data.value("dry_run", false)) {
         out << "dry run: would reload " << data.value("reload", "none") << '\n';
@@ -824,11 +1343,17 @@ SessionHandlers sessionHandlers() {
     handlers.call    = runCall;
     handlers.reload  = runReload;
     handlers.sync    = runSync;
+    handlers.world   = runWorld;
+    handlers.shot    = runShot;
+    handlers.test    = runTest;
     handlers.humanStatus = humanStatus;
     handlers.humanExec   = humanExec;
     handlers.humanLogs   = humanLogs;
     handlers.humanReload = humanReload;
     handlers.humanSync   = humanSync;
+    handlers.humanWorld  = humanWorld;
+    handlers.humanShot   = humanShot;
+    handlers.humanTest   = humanTest;
     return handlers;
 }
 

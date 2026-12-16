@@ -103,7 +103,8 @@ def _compile(code, mode, filename):
 
 
 class _Capture(object):
-    def __init__(self):
+    def __init__(self, outer=None):
+        self.outer = outer  # 被捕获之前的流：测试结果要绕过捕获直接进游戏日志
         self.parts = []
         self.size = 0
         self.truncated = False
@@ -132,8 +133,8 @@ def _execute(code, namespace, side, request_id):
     """在当前线程执行代码，返回结构化结果。先尝试按表达式求值，失败再按语句执行并读取 _result。"""
     code = _code_text(code)
     filename = '<netherlink:%s:%s>' % (side, request_id)
-    stdout, stderr = _Capture(), _Capture()
     previous = sys.stdout, sys.stderr
+    stdout, stderr = _Capture(previous[0]), _Capture(previous[1])
     started = time.time()
     value, exception = None, None
     try:
@@ -225,6 +226,9 @@ class Runtime(object):
         self._binder = _TickBinder(self)  # 原生回调按方法名查找绑定对象，必须保持引用
         self.state = {'level_id': None, 'sampled_at': None}  # 只由 pump（游戏主线程）写入
         self._last_in_world = None  # 上次通知 agent 的世界状态（见 pump）
+        self._ready_level = None    # 已确认加载完成的世界（见 _world_ready）
+        self._level_since = None    # (level_id, 首次看到它的时刻)
+        self._client_api = None
         self.data_roots = list(config.get('data_roots') or [])  # 游戏数据目录，用于找到行为包里的脚本
         self.reload_since = time.time()  # 文件修改时间晚于它的已加载模块视为"已改动"（见 _reload_python）
         self.start_world = config.get('start_world')  # {'script', 'globals'}：重新进入世界用（见 _reload_world）
@@ -373,15 +377,18 @@ class Runtime(object):
     def pump(self):
         """由宿主在游戏的 Python 主线程上周期性调用。返回本次处理的任务数。"""
         self.stats['pumps'] += 1
-        self.state = {'level_id': self._level_id(), 'sampled_at': time.time()}
-        if self.state['level_id'] is None:
+        level = self._level_id()
+        ready = self._world_ready(level)
+        self.state = {'level_id': level, 'ready': ready, 'sampled_at': time.time()}
+        if level is None:
             self._fail_server_queue('world unloaded before the server task ran')
-        in_world = self.state['level_id'] is not None
+        in_world = level is not None  # 引擎层面已有世界（地形与界面可能还在加载）
         self._sync_launcher_scene(in_world)
-        if in_world != self._last_in_world:
-            # 进出世界（包括重载存档）都通知 agent：它据此更新游戏阶段与 world_epoch
-            self._last_in_world = in_world
-            self._notify('runtime.world', {'in_world': in_world, 'level_id': self.state['level_id']})
+        if ready != self._last_in_world:
+            # 进出世界（包括重载存档）都通知 agent：它据此更新游戏阶段与 world_epoch。
+            # "进入"以玩家加载完成为准，这时截图、测试才有意义
+            self._last_in_world = ready
+            self._notify('runtime.world', {'in_world': ready, 'level_id': level})
         if self._world_reload is not None:
             self._advance_world_reload(in_world)
         processed = 0
@@ -584,6 +591,37 @@ class Runtime(object):
         except Exception:
             self.launcher_hidden = in_world  # 失败不重试，避免每帧报错
 
+    def _world_ready(self, level):
+        """世界里的玩家是否已加载完成（加载界面已经关闭）。
+
+        level_id 在地形和界面加载之前就有效了（实测比加载完成早 10–15 秒）。加载期间最上层界面是 '-1'，
+        加载完成后变成 in_game_play_screen / hud_screen。判定为完成后锁定到离开这个世界为止，
+        中途打开、关闭界面不会来回跳。取不到界面信息时按已加载处理（与原先只看 level_id 相同）；
+        level_id 有效后 120 秒仍未完成也按已加载处理，避免 launch / reload 一直等下去。
+        """
+        if level is None:
+            self._ready_level = None
+            self._level_since = None
+            return False
+        if self._ready_level == level:
+            return True
+        now = time.time()
+        if self._level_since is None or self._level_since[0] != level:
+            self._level_since = (level, now)
+        try:
+            if self._client_api is None:
+                self._client_api = __import__('mod.client.extraClientApi', fromlist=['GetTopUI'])
+            top = self._client_api.GetTopUI()
+            loading = top in (None, -1, '-1', '')
+        except Exception:
+            loading = False
+        if loading and now - self._level_since[1] < 120:
+            return False
+        if loading:
+            print('[NetherLink] the loading screen is still up 120 s after entering the world; treating the world as loaded')
+        self._ready_level = level
+        return True
+
     @staticmethod
     def _level_id():
         """只能在游戏主线程调用。clientlevel 是引擎模块，离线进世界流程已验证其可靠。"""
@@ -717,6 +755,35 @@ def _install_importer():
 
 
 # ---------------------------------------------------------------------------
+# nlk test 的结果上报：一行 "[NL_TEST] {json}"，经游戏日志回到 PC。
+# 写当前的 sys.stdout（网易在游戏初始化时把它接到日志上，晚于运行时安装，所以不能在安装时记下它）；
+# 正在 nlk exec 的捕获中时绕过捕获，写到被捕获前的流，所以同步、异步调用都进同一份日志。
+
+def _test_line(payload):
+    stream = sys.stdout
+    while isinstance(stream, _Capture) and stream.outer is not None:
+        stream = stream.outer
+    stream.write('[NL_TEST] ' + json.dumps(payload, ensure_ascii=True, default=repr) + '\n')
+    try:
+        stream.flush()
+    except Exception:
+        pass
+
+
+def test(case, ok, **info):
+    """上报一个用例的结果：_netherlink.test('spawn_titan', entity_id is not None, entity=entity_id)"""
+    info['case'] = case
+    info['ok'] = bool(ok)
+    _test_line(info)
+
+
+def test_done(**info):
+    """测试结束（nlk test 收到这一行才返回）"""
+    info['done'] = True
+    _test_line(info)
+
+
+# ---------------------------------------------------------------------------
 # 安装：同一进程只安装一次
 
 def _install(config):
@@ -729,6 +796,8 @@ def _install(config):
     module.pump = module.RUNTIME.pump
     module.retarget = module.RUNTIME.retarget
     module.execute = _execute
+    module.test = test
+    module.test_done = test_done
     sys.modules['_netherlink'] = module
     sources = module.RUNTIME.register_ticks()
     module.TICK_SOURCE = sources['tick_source']

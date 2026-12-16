@@ -136,7 +136,7 @@ private:
                     self->onLinkClosed(reason);
                 }
             },
-            options_.mux
+            options_.mux, options_.acceptChannel
         );
         json params{
             {"protocol", link::kLinkProtocolVersion},

@@ -81,6 +81,7 @@ final class AgentController {
         JSONObject exit;
         IGameClient client;
         IBinder.DeathRecipient death;
+        boolean runtimeInstalled; // 本会话装好了游戏内运行时：进出世界以 runtime.world 为准（见 onGameEvent）
         final ArrayDeque<JSONObject> events = new ArrayDeque<>();
 
         boolean live() {
@@ -154,6 +155,10 @@ final class AgentController {
     }
 
     private final Context app;
+
+    Context appContext() {
+        return app;
+    }
     private final Handler handler;
     private final RemoteCallbackList<IAgentListener> listeners = new RemoteCallbackList<>();
     private final long startedAt = System.currentTimeMillis();
@@ -195,7 +200,7 @@ final class AgentController {
     synchronized int start(ChangeListener listener) {
         changeListener = listener;
         if (runtimePort <= 0) {
-            NativeAgent.setFilesDir(app.getFilesDir().getAbsolutePath());
+            NativeAgent.setDataDirs(app);
             runtimePort = NativeAgent.start();
         }
         restoreSession();
@@ -322,7 +327,7 @@ final class AgentController {
     synchronized JSONObject attachGame(String sessionId, int pid, IGameClient client) {
         try {
             if (runtimePort <= 0) {
-                NativeAgent.setFilesDir(app.getFilesDir().getAbsolutePath());
+                NativeAgent.setDataDirs(app);
                 runtimePort = NativeAgent.start();
                 if (runtimePort <= 0) {
                     return failure("internal_error", "运行时接入点未能启动");
@@ -425,7 +430,13 @@ final class AgentController {
             addEvent(session, stage, detail);
         }
         session.lastStage = stage;
-        if ("offline_world_entered".equals(stage) && !PHASE_IN_WORLD.equals(session.phase)) {
+        if ("runtime_installed".equals(stage)) {
+            session.runtimeInstalled = true;
+        }
+        // 有游戏内运行时时，阶段只以它的 runtime.world 为准：它等玩家加载完成才报告进入世界，
+        // 而宿主的 offline_world_entered 在 level_id 有效时就到了（比加载完成早 10–15 秒），只留作时间线证据。
+        // 没有运行时（例如安装失败）时仍用它推进阶段。
+        if ("offline_world_entered".equals(stage) && !session.runtimeInstalled && !PHASE_IN_WORLD.equals(session.phase)) {
             // 运行时的 runtime.world 可能先到（见 onRuntimeWorld）：同一次进入世界只计一次
             session.phase = PHASE_IN_WORLD;
             session.worldEpoch++;
@@ -733,6 +744,9 @@ final class AgentController {
                     case "game.stop":
                         result = stop();
                         break;
+                    case "game.shot":
+                        result = shot(params);
+                        break;
                     default:
                         result = failure("invalid_argument", "未知方法 " + method);
                         break;
@@ -743,6 +757,44 @@ final class AgentController {
             }
             NativeAgent.completeRequest(id, result.toString());
         });
+    }
+
+    /**
+     * game.shot {scale?, format?, quality?}：让 :game 抓一帧写到 nl/outbox，返回 {name, width, height, format, bytes}；
+     * PC 随后用 file.fetch 通道按 name 取回（取完手机上即删除）。
+     */
+    private JSONObject shot(JSONObject params) {
+        IGameClient client;
+        synchronized (this) {
+            client = session != null && session.live() ? session.client : null;
+        }
+        if (client == null) {
+            return failure("game_not_running", "游戏没有在运行");
+        }
+        String format = "jpg".equals(params.optString("format")) ? "jpg" : "png";
+        File outbox = new File(app.getFilesDir(), "nl/outbox");
+        if (!outbox.isDirectory() && !outbox.mkdirs()) {
+            return failure("internal_error", "无法创建 " + outbox);
+        }
+        // 没被取走的旧截图（PC 中途断开等）：超过 10 分钟就清掉
+        File[] old = outbox.listFiles();
+        if (old != null) {
+            for (File file : old) {
+                if (System.currentTimeMillis() - file.lastModified() > 10 * 60_000L && !file.delete()) {
+                    Log.w(TAG, "cannot delete " + file);
+                }
+            }
+        }
+        String name = "shot-" + System.currentTimeMillis() + "." + format;
+        try {
+            JSONObject result = new JSONObject(client.capture(params.toString(), new File(outbox, name).getAbsolutePath()));
+            if (result.optBoolean("ok")) {
+                result.put("name", name).put("format", format);
+            }
+            return result;
+        } catch (android.os.RemoteException | JSONException e) {
+            return failure("game_not_running", "游戏进程没有响应截图请求：" + e.getMessage());
+        }
     }
 
     private synchronized JSONObject launchFromPc(JSONObject params) {

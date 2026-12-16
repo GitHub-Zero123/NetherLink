@@ -157,8 +157,9 @@ std::vector<CommandSpec> buildCommands() {
     list.push_back(
         {"launch",
          "Launch the game on the phone and wait until it is in a world",
-         {valued("world", "id", "World to enter (created if missing; default: the NetherLink test world)"),
+         {valued("world", "id", "World to enter (created from its nlk world settings if missing; default netherlink_test)"),
           flag("reuse", "Return the running session when it is already in this world"),
+          flag("fresh", "Delete the world's data first (stopping the game if it is in that world) so it is generated anew"),
           valued("wait", "state", "Return once this state is reached (default world)", {"process", "world", "none"}),
           timeoutOption("90")},
          {},
@@ -232,14 +233,18 @@ std::vector<CommandSpec> buildCommands() {
     );
     list.push_back(
         {"shot",
-         "Capture the game surface to an image file",
-         {valued("output", "path", "Where to write the image", {}, 'o'),
-          valued("scale", "factor", "Scale factor in (0, 1]"),
-          valued("format", "format", "Image format (default png)", {"png", "jpg"})},
+         "Capture the game screen to an image file on this PC; data.path is the file to read",
+         {valued("output", "path", "Where to write the image (default .netherlink/shots/shot-<time>.<format> under the current directory)", {}, 'o'),
+          valued("max-edge", "px", "Limit the longer edge of the image to this many pixels (default 960; never upscales)"),
+          valued("scale", "factor", "Scale factor in (0, 1] instead of --max-edge"),
+          valued("region", "l,t,w,h", "Only this part of the screen, as fractions 0-1 (e.g. 0,0,1,0.15 = top strip); cropped at full resolution before scaling"),
+          valued("format", "format", "Image format (default png)", {"png", "jpg"}),
+          valued("quality", "n", "JPEG quality 1-100 (default 85)"),
+          timeoutOption("30")},
          {},
          "M2",
-         {},
-         {}}
+         session.shot,
+         session.humanShot}
     );
     list.push_back(
         {"sync",
@@ -247,6 +252,8 @@ std::vector<CommandSpec> buildCommands() {
          {valued("reload", "mode", "auto (default): python when only .py files in behavior packs changed, addons for anything else, "
                                    "none when nothing changed; or force none / python / addons / world",
                  {"auto", "none", "python", "addons", "world"}),
+          valued("world", "id", "World whose enabled packs become these packs (default: the world the game is in, else netherlink_test)"),
+          valued("codec", "codec", "Compression of the upload stream (default zstd)", {"zstd", "none"}),
           flag("dry-run", "Only report what would change"),
           timeoutOption("90")},
          {positional("dir", "A pack directory (with manifest.json) or a directory of packs; default: the current directory")},
@@ -254,16 +261,40 @@ std::vector<CommandSpec> buildCommands() {
          session.sync,
          session.humanSync}
     );
+    {
+        const std::vector<std::string> onOff{"true", "false"};
+        list.push_back(
+            {"world",
+             "List, create, remove or reset worlds on the phone; each world has its own settings and enabled packs",
+             {valued("name", "text", "create: display name (default: the id)"),
+              valued("seed", "seed", "create: world seed (default: random)"),
+              valued("type", "type", "create: world type (default flat)", {"flat", "infinite", "old"}),
+              valued("mode", "mode", "create: game mode (default creative)", {"creative", "survival", "adventure"}),
+              valued("difficulty", "level", "create: difficulty (default peaceful)", {"peaceful", "easy", "normal", "hard"}),
+              valued("cheats", "bool", "create: allow cheats (default true)", onOff),
+              valued("keep-inventory", "bool", "create: keep inventory on death (default true)", onOff),
+              valued("daylight-cycle", "bool", "create: day/night cycle (default true)", onOff),
+              valued("weather-cycle", "bool", "create: weather cycle (default true)", onOff),
+              valued("mob-spawn", "bool", "create: spawn mobs (default true)", onOff)},
+             {positional("action", "What to do", true, {"list", "create", "remove", "reset"}),
+              positional("id", "World id (letters, digits, '_', '-', '.')")},
+             "M3",
+             session.world,
+             session.humanWorld}
+        );
+    }
     list.push_back(
         {"test",
-         "Run a test entry point and summarize its [NL_TEST] results",
-         {valued("repeat", "n", "Run this many times"),
-          valued("until", "regex", "Result line to wait for"),
+         "Run test code in the game and collect its [NL_TEST] {\"case\":..,\"ok\":..} result lines until {\"done\":true}",
+         {valued("side", "side", "Where to run the code (default server)", {"client", "server"}),
+          valued("code", "python", "Test code to run (single line)", {}, 'c'),
+          valued("repeat", "n", "Run this many times and report flaky results (default 1)"),
+          valued("until", "regex", "Finish when a log line matches this instead of waiting for {\"done\":true}"),
           timeoutOption("60")},
-         {positional("target", "Test file or case name", true)},
+         {positional("file", "Test file to run ('-' for stdin)")},
          "M3",
-         {},
-         {}}
+         session.test,
+         session.humanTest}
     );
     return list;
 }

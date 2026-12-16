@@ -61,6 +61,9 @@ public:
         link::RpcReply reply
     ) = 0;
 
+    // 已握手设备的 mux 会话，用来打开数据通道（例如 Mod 上传）。device 的含义同 request。
+    [[nodiscard]] virtual Result<std::shared_ptr<link::MuxSession>> mux(std::string_view device) const = 0;
+
     // 设备上线（握手完成）时回调，参数同 devices() 中的一项。
     virtual void setOnDeviceOnline(std::function<void(const nlohmann::json& device)> handler) = 0;
     // 设备下线（它的当前连接关闭；被同一设备的新连接替换时不回调）。

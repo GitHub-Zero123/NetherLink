@@ -100,15 +100,37 @@ void usageErrorsAreJsonWhenRequested() {
     CHECK(singleJson(noMod)["error"]["code"] == "invalid_argument");
     const auto badReload = runCli({"--json", "sync", "--reload", "sometimes"});
     CHECK(badReload.exitCode == 2);
+
+    // world：缺 id、选项用错子命令、--fresh 与 --reuse 同用，都在连接 daemon 之前报用法错误
+    CHECK(runCli({"--json", "world", "create"}).exitCode == 2);
+    CHECK(runCli({"--json", "world", "list", "--seed", "1"}).exitCode == 2);
+    CHECK(runCli({"--json", "world", "create", "w", "--type", "cube"}).exitCode == 2);
+    CHECK(runCli({"--json", "world", "explode", "w"}).exitCode == 2);
+    CHECK(runCli({"--json", "launch", "--fresh", "--reuse"}).exitCode == 2);
+
+    // shot / test 的参数在连接 daemon 之前检查
+    CHECK(runCli({"--json", "shot", "--scale", "2"}).exitCode == 2);
+    CHECK(runCli({"--json", "shot", "--scale", "0.5", "--max-edge", "800"}).exitCode == 2); // 二选一
+    CHECK(runCli({"--json", "shot", "--max-edge", "8"}).exitCode == 2);
+    for (const auto* region : {"0,0,1", "0,0,1,1,1", "a,0,1,1", "0.5,0,0.6,1", "0,0,0,1", "-0.1,0,0.5,0.5", "0,0,1,1,"}) {
+        CHECK(runCli({"--json", "shot", "--region", region}).exitCode == 2);
+    }
+    CHECK(runCli({"--json", "shot", "--format", "gif"}).exitCode == 2);
+    CHECK(runCli({"--json", "shot", "--quality", "0"}).exitCode == 2);
+    CHECK(runCli({"--json", "test"}).exitCode == 2);                          // 没有测试代码
+    CHECK(runCli({"--json", "test", "-c", "x", "a.py"}).exitCode == 2);      // 两种来源
+    CHECK(runCli({"--json", "test", "-c", "x", "--repeat", "0"}).exitCode == 2);
+    CHECK(runCli({"--json", "test", "-c", "x", "--until", "("}).exitCode == 2);
+    CHECK(runCli({"--json", "test", "no_such_test_file.py"}).exitCode == 2);
 }
 
 void plannedCommandsReportNotImplemented() {
     // 参数合法时，计划中的命令返回 not_implemented（退出码 1），不是用法错误
-    const auto result = runCli({"--json", "shot"});
+    const auto result = runCli({"--json", "doctor"});
     CHECK(result.exitCode == 1);
     const auto json = singleJson(result);
     CHECK(json["error"]["code"] == "not_implemented");
-    CHECK(json["command"] == "shot");
+    CHECK(json["command"] == "doctor");
 }
 
 void schemaDescribesEverything() {
@@ -129,7 +151,9 @@ void schemaDescribesEverything() {
     CHECK(available.at("exec"));
     CHECK(available.at("reload"));
     CHECK(available.at("sync"));
-    CHECK(!available.at("test"));
+    CHECK(available.at("shot"));
+    CHECK(available.at("test"));
+    CHECK(!available.at("doctor"));
     CHECK(available.count("logs") == 1);
 
     bool hasUserActionCode = false;

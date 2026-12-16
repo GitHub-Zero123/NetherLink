@@ -52,6 +52,11 @@ final class AgentLink implements ServiceConnection {
         public String describe() {
             return "{\"session\":" + JSONObject.quote(sessionId) + ",\"pid\":" + Process.myPid() + "}";
         }
+
+        @Override
+        public String capture(String paramsJson, String path) {
+            return ScreenCapture.capture(activity, paramsJson, path); // binder 线程：阻塞等主线程抓完
+        }
     };
 
     private final Runnable agentLost = this::onAgentLost;

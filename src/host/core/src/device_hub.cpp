@@ -121,6 +121,14 @@ public:
         target.value()->link.rpc->call(std::move(method), std::move(params), timeout, std::move(reply));
     }
 
+    Result<std::shared_ptr<link::MuxSession>> mux(const std::string_view device) const override {
+        auto target = resolve(device);
+        if (!target) {
+            return std::move(target).error();
+        }
+        return target.value()->link.mux;
+    }
+
     void setOnDeviceOnline(std::function<void(const json&)> handler) override { onOnline_ = std::move(handler); }
 
     void setOnDeviceOffline(std::function<void(const std::string&)> handler) override { onOffline_ = std::move(handler); }
@@ -299,7 +307,11 @@ private:
                     self->onClosed(serial);
                 }
             },
-            options_.mux
+            [this] {
+                auto options           = options_.mux;
+                options.firstChannelId = 2; // PC 打开的通道用偶数，设备用奇数
+                return options;
+            }()
         );
         connection->timer.expires_after(options_.helloTimeout);
         connection->timer.async_wait([weak = weak_from_this(), serial](const asio::error_code& error) {

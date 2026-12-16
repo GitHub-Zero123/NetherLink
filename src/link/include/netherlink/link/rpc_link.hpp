@@ -35,7 +35,7 @@ struct RpcLink {
 
 [[nodiscard]] RpcLink openRpcLink(
     asio::io_context& io, std::unique_ptr<IByteStream> stream, std::shared_ptr<const RpcMethodTable> methods,
-    std::function<void(const Error& reason)> onClosed, MuxSessionOptions options = {}
+    std::function<void(const Error& reason)> onClosed, MuxSessionOptions options = {}, ChannelAcceptor onOpen = {}
 );
 
 // 等长比较，避免令牌校验的时间侧信道。

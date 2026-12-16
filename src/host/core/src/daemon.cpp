@@ -3,9 +3,11 @@
 #include "netherlink/host/control.hpp"
 #include "netherlink/host/device_hub.hpp"
 #include "netherlink/host/local_machine.hpp"
+#include "netherlink/common/bytes.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
 #include <asio.hpp>
+#include <zstd.h>
 
 #include <algorithm>
 #include <ctime>
@@ -80,6 +82,325 @@ std::chrono::milliseconds timeoutParam(const json& params, const std::int64_t fa
 bool livePhase(const std::string& phase) {
     return phase == "launching" || phase == "loading" || phase == "in_world" || phase == "reattaching";
 }
+
+// device.upload：把本机文件经数据通道一次发给设备（Mod 同步，design.md §10）。
+// 记录流：一串记录 [u32 BE 头长度][头 JSON {type,name,path,size,hash}][内容]；codec 为 zstd 时整条记录流
+// 压成一个 zstd 帧（流式压缩，不必先读完全部文件）。按设备归还的信用发送，发完后关闭本端，
+// 等设备处理完回 CLOSE {ok, completed, bytes} 或 {ok:false, code, message}。
+class Uploader : public std::enable_shared_from_this<Uploader> {
+public:
+    struct File {
+        fs::path      local;
+        json          header;
+        std::uint64_t size = 0;
+    };
+
+    Uploader(asio::io_context& io, std::shared_ptr<link::MuxSession> mux, std::vector<File> files, std::string codec, ControlRespond respond)
+        : mux_(std::move(mux)), files_(std::move(files)), codec_(std::move(codec)), respond_(std::move(respond)), timer_(io) {}
+
+    ~Uploader() {
+        if (cctx_ != nullptr) {
+            ZSTD_freeCCtx(cctx_);
+        }
+    }
+
+    void start(json meta, const std::chrono::milliseconds timeout) {
+        started_ = Clock::now();
+        if (codec_ == "zstd") {
+            cctx_ = ZSTD_createCCtx();
+            if (cctx_ == nullptr || ZSTD_isError(ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, kZstdLevel))) {
+                finish(controlFail(makeError(ErrorCode::internal_error, "Cannot create the zstd compressor")));
+                return;
+            }
+        }
+        meta["codec"] = codec_;
+        link::ChannelHandlers handlers;
+        handlers.onWritable = [weak = weak_from_this()] {
+            if (auto self = weak.lock()) {
+                self->pump();
+            }
+        };
+        handlers.onClosed = [self = shared_from_this()](const json& info) { self->onPeerClosed(info); };
+        auto opened = mux_->openChannel(meta, std::move(handlers));
+        if (!opened) {
+            finish(controlFail(std::move(opened).error()));
+            return;
+        }
+        channel_ = opened.value();
+        timer_.expires_after(timeout);
+        timer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            auto self = weak.lock();
+            if (!error && self && !self->done_) {
+                auto timedOut      = makeError(ErrorCode::timeout, "The upload did not finish in time");
+                timedOut.retryable = true;
+                self->abort(std::move(timedOut));
+            }
+        });
+        pump();
+    }
+
+private:
+    static constexpr std::size_t kFrameBytes = 64U * 1024U;  // 每个 DATA 帧
+    static constexpr std::size_t kReadBytes  = 256U * 1024U; // 每次从文件读多少交给压缩
+    static constexpr int         kZstdLevel  = 3;            // 默认级别：速度与压缩率的平衡点，已压缩的 ogg/png 会被原样存入
+
+    void pump() {
+        while (!done_ && !sentAll_) {
+            if (sentPos_ < pending_.size()) {
+                const auto credit = mux_->credit(channel_);
+                if (credit == 0) {
+                    return; // 等设备归还信用（onWritable）
+                }
+                const auto take = std::min({credit, kFrameBytes, pending_.size() - sentPos_});
+                if (auto sent = mux_->send(channel_, std::span<const std::uint8_t>(pending_.data() + sentPos_, take)); !sent) {
+                    abort(std::move(sent).error());
+                    return;
+                }
+                sentPos_ += take;
+                wireBytes_ += take;
+                continue;
+            }
+            pending_.clear();
+            sentPos_ = 0;
+            if (streamEnded_) {
+                sentAll_ = true;
+                mux_->closeChannel(channel_); // 数据发完：等设备回结果
+                return;
+            }
+            if (!produce()) {
+                return;
+            }
+        }
+    }
+
+    // 产生下一段记录流，压缩（或原样）放进 pending_；全部文件读完后结束 zstd 帧
+    bool produce() {
+        raw_.clear();
+        if (!inFile_) {
+            if (index_ == files_.size()) {
+                return encode(true);
+            }
+            const auto& file   = files_[index_];
+            const auto  header = file.header.dump();
+            appendU32BE(raw_, static_cast<std::uint32_t>(header.size()));
+            raw_.insert(raw_.end(), header.begin(), header.end());
+            in_.close();
+            in_.clear();
+            in_.open(file.local, std::ios::binary);
+            if (!in_) {
+                abort(makeError(ErrorCode::invalid_argument, "Cannot read " + pathText(file.local)));
+                return false;
+            }
+            remaining_ = file.size;
+            inFile_    = true;
+        }
+        const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(kReadBytes, remaining_));
+        if (take > 0) {
+            const auto offset = raw_.size();
+            raw_.resize(offset + take);
+            in_.read(reinterpret_cast<char*>(raw_.data() + offset), static_cast<std::streamsize>(take));
+            if (static_cast<std::size_t>(in_.gcount()) != take) {
+                abort(makeError(ErrorCode::invalid_argument, pathText(files_[index_].local) + " changed while syncing",
+                                "Run nlk sync again once the files are saved"));
+                return false;
+            }
+            remaining_ -= take;
+            rawBytes_ += take;
+        }
+        if (remaining_ == 0) {
+            inFile_ = false;
+            ++index_;
+        }
+        return encode(false);
+    }
+
+    bool encode(const bool last) {
+        if (cctx_ == nullptr) {
+            pending_.swap(raw_);
+            streamEnded_ = last;
+            return true;
+        }
+        ZSTD_inBuffer input{raw_.data(), raw_.size(), 0};
+        const auto    mode = last ? ZSTD_e_end : ZSTD_e_continue;
+        std::size_t   left = 0;
+        do {
+            const auto offset = pending_.size();
+            pending_.resize(offset + ZSTD_CStreamOutSize());
+            ZSTD_outBuffer output{pending_.data() + offset, ZSTD_CStreamOutSize(), 0};
+            left = ZSTD_compressStream2(cctx_, &output, &input, mode);
+            pending_.resize(offset + output.pos);
+            if (ZSTD_isError(left)) {
+                abort(makeError(ErrorCode::internal_error, std::string("zstd compression failed: ") + ZSTD_getErrorName(left)));
+                return false;
+            }
+        } while (last ? left != 0 : input.pos < input.size);
+        streamEnded_ = last;
+        return true;
+    }
+
+    void onPeerClosed(const json& info) {
+        if (!sentAll_) {
+            mux_->closeChannel(channel_, {{"code", "cancelled"}}); // 设备提前结束：释放本端
+        }
+        if (info.value("ok", false)) {
+            finish(controlOk({{"completed", info.value("completed", 0)}, {"bytes", info.value("bytes", 0)}, {"codec", codec_},
+                              {"wire_bytes", wireBytes_},
+                              {"ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started_).count()}}));
+            return;
+        }
+        const auto code = errorCodeFromString(info.value("code", "")).value_or(ErrorCode::protocol_error);
+        finish(controlFail(makeError(code, info.value("message", std::string("The phone rejected the upload")), info.value("hint", ""))));
+    }
+
+    void abort(Error error) {
+        if (done_) {
+            return;
+        }
+        mux_->closeChannel(channel_, {{"code", std::string(toString(error.code))}, {"message", error.message}});
+        finish(controlFail(std::move(error)));
+    }
+
+    void finish(ControlResponse response) {
+        if (done_) {
+            return;
+        }
+        done_ = true;
+        timer_.cancel();
+        in_.close();
+        respond_(std::move(response));
+    }
+
+    std::shared_ptr<link::MuxSession> mux_;
+    std::vector<File>                 files_;
+    std::string                       codec_;
+    ControlRespond                    respond_;
+    asio::steady_timer                timer_;
+    ZSTD_CCtx*                        cctx_ = nullptr;
+    Clock::time_point                 started_{};
+    std::uint32_t                     channel_   = 0;
+    std::size_t                       index_     = 0;
+    bool                              inFile_    = false;
+    std::uint64_t                     remaining_ = 0;
+    std::uint64_t                     rawBytes_  = 0;
+    std::uint64_t                     wireBytes_ = 0;
+    std::ifstream                     in_;
+    Bytes                             raw_;
+    Bytes                             pending_; // 待发送（已压缩）的数据
+    std::size_t                       sentPos_     = 0;
+    bool                              streamEnded_ = false;
+    bool                              sentAll_     = false;
+    bool                              done_        = false;
+};
+
+// device.fetch：从设备取回一个文件（截图等，在设备的 nl/outbox 里），写到本机 out。
+// 数据先写 <out>.part，设备发完回 CLOSE {ok, size, hash}，大小与指纹都对上才改名为 out。
+class Fetcher : public std::enable_shared_from_this<Fetcher> {
+public:
+    Fetcher(asio::io_context& io, std::shared_ptr<link::MuxSession> mux, fs::path out, ControlRespond respond)
+        : mux_(std::move(mux)), out_(std::move(out)), respond_(std::move(respond)), timer_(io) {}
+
+    void start(const std::string& name, const std::chrono::milliseconds timeout) {
+        started_ = Clock::now();
+        part_    = out_;
+        part_ += ".part";
+        std::error_code error;
+        fs::create_directories(out_.parent_path(), error);
+        file_.open(part_, std::ios::binary | std::ios::trunc);
+        if (!file_) {
+            finish(controlFail(makeError(ErrorCode::invalid_argument, "Cannot write " + pathText(part_))));
+            return;
+        }
+        link::ChannelHandlers handlers;
+        handlers.onData = [weak = weak_from_this()](Bytes payload) {
+            if (auto self = weak.lock()) {
+                self->onData(payload);
+            }
+        };
+        handlers.onClosed = [self = shared_from_this()](const json& info) { self->onPeerClosed(info); };
+        auto opened = mux_->openChannel({{"kind", "file.fetch"}, {"name", name}}, std::move(handlers));
+        if (!opened) {
+            finish(controlFail(std::move(opened).error()));
+            return;
+        }
+        channel_ = opened.value();
+        timer_.expires_after(timeout);
+        timer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            auto self = weak.lock();
+            if (!error && self && !self->done_) {
+                self->mux_->closeChannel(self->channel_, {{"code", "timeout"}});
+                auto timedOut      = makeError(ErrorCode::timeout, "The file did not arrive in time");
+                timedOut.retryable = true;
+                self->finish(controlFail(std::move(timedOut)));
+            }
+        });
+    }
+
+private:
+    void onData(const Bytes& payload) {
+        if (done_) {
+            return;
+        }
+        file_.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        hasher_.update(payload);
+        bytes_ += payload.size();
+        if (!file_) {
+            mux_->closeChannel(channel_, {{"code", "internal_error"}});
+            finish(controlFail(makeError(ErrorCode::internal_error, "Cannot write " + pathText(part_))));
+        }
+    }
+
+    void onPeerClosed(const json& info) {
+        mux_->closeChannel(channel_); // 释放本端
+        if (done_) {
+            return;
+        }
+        file_.close();
+        if (!info.value("ok", false)) {
+            const auto code = errorCodeFromString(info.value("code", "")).value_or(ErrorCode::protocol_error);
+            finish(controlFail(makeError(code, info.value("message", std::string("The phone could not send the file")))));
+            return;
+        }
+        if (info.value("size", std::uint64_t{0}) != bytes_ || info.value("hash", "") != hasher_.hex()) {
+            finish(controlFail(makeError(ErrorCode::protocol_error, "The received file does not match its size or hash")));
+            return;
+        }
+        std::error_code error;
+        fs::rename(part_, out_, error);
+        if (error) {
+            finish(controlFail(makeError(ErrorCode::internal_error, "Cannot write " + pathText(out_) + ": " + error.message())));
+            return;
+        }
+        part_.clear();
+        finish(controlOk({{"path", pathText(out_)}, {"bytes", bytes_},
+                          {"ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started_).count()}}));
+    }
+
+    void finish(ControlResponse response) {
+        if (done_) {
+            return;
+        }
+        done_ = true;
+        timer_.cancel();
+        file_.close();
+        if (!part_.empty()) {
+            std::error_code ignored;
+            fs::remove(part_, ignored);
+        }
+        respond_(std::move(response));
+    }
+
+    std::shared_ptr<link::MuxSession> mux_;
+    fs::path                          out_;
+    fs::path                          part_;
+    ControlRespond                    respond_;
+    asio::steady_timer                timer_;
+    Clock::time_point                 started_{};
+    std::uint32_t                     channel_ = 0;
+    std::ofstream                     file_;
+    ContentHasher                     hasher_;
+    std::uint64_t                     bytes_ = 0;
+    bool                              done_  = false;
+};
 
 struct DeviceRecord {
     std::string  id;
@@ -367,6 +688,10 @@ private:
             respond(controlOk(describe(*target.value())));
         } else if (method == "device.call") {
             call(device, params, std::move(respond));
+        } else if (method == "device.fetch") {
+            fetch(device, params, std::move(respond));
+        } else if (method == "device.upload") {
+            upload(device, params, std::move(respond));
         } else if (method == "device.wait") {
             wait(device, params, std::move(respond));
         } else if (method == "logs.wait") {
@@ -434,6 +759,65 @@ private:
                       [respond = std::move(respond)](Result<json> result) {
                           respond(result ? controlOk(std::move(result).value()) : controlFail(std::move(result).error()));
                       });
+    }
+
+    // params {device, name, out, timeout_ms}：out 是本机的绝对路径
+    void fetch(const std::string& device, const json& params, ControlRespond respond) {
+        const auto name = params.value("name", "");
+        const auto out  = pathFromUtf8(params.value("out", ""));
+        if (name.empty() || !out.is_absolute()) {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "device.fetch needs a file name and an absolute out path")));
+            return;
+        }
+        auto target = resolveOnline(device);
+        if (!target) {
+            respond(unavailable(target.error()));
+            return;
+        }
+        auto mux = hub_->mux(target.value()->id);
+        if (!mux) {
+            respond(unavailable(mux.error()));
+            return;
+        }
+        std::make_shared<Fetcher>(io_, std::move(mux).value(), out, std::move(respond))->start(name, timeoutParam(params, 60'000));
+    }
+
+    // params {device, files:[{local, type, name, path, size, hash}], codec?: zstd（默认）| none, timeout_ms}
+    void upload(const std::string& device, const json& params, ControlRespond respond) {
+        auto target = resolveOnline(device);
+        if (!target) {
+            respond(unavailable(target.error()));
+            return;
+        }
+        auto mux = hub_->mux(target.value()->id);
+        if (!mux) {
+            respond(unavailable(mux.error()));
+            return;
+        }
+        std::vector<Uploader::File> files;
+        std::uint64_t               total = 0;
+        for (const auto& item : params.value("files", json::array())) {
+            if (!item.is_object() || !item.contains("local") || !item["local"].is_string() || !item.contains("size")
+                || !item["size"].is_number_unsigned()) {
+                respond(controlFail(makeError(ErrorCode::invalid_argument, "device.upload files need local, size, type, name, path, hash")));
+                return;
+            }
+            Uploader::File file;
+            file.local  = pathFromUtf8(item["local"].get<std::string>());
+            file.size   = item["size"].get<std::uint64_t>();
+            file.header = {{"type", item.value("type", "")}, {"name", item.value("name", "")}, {"path", item.value("path", "")},
+                           {"size", file.size}, {"hash", item.value("hash", "")}};
+            total += file.size;
+            files.push_back(std::move(file));
+        }
+        const auto codec = params.value("codec", "zstd");
+        if (codec != "zstd" && codec != "none") {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "codec must be zstd or none")));
+            return;
+        }
+        const json meta{{"kind", "sync.upload"}, {"files", files.size()}, {"bytes", total}};
+        std::make_shared<Uploader>(io_, std::move(mux).value(), std::move(files), codec, std::move(respond))
+            ->start(meta, timeoutParam(params, 300'000));
     }
 
     // ---- 等待状态 --------------------------------------------------------------

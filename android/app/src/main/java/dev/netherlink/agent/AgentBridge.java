@@ -33,11 +33,25 @@ final class AgentBridge {
         controller.handlePcRequest(id, method, params);
     }
 
-    /** 游戏内运行时的通知（原生 io 线程上调用，立即返回）。目前只有 runtime.world {in_world, level_id}。 */
+    /**
+     * 原生 agent 的通知（原生 io 线程上调用，立即返回）：
+     * runtime.world {in_world, level_id}（游戏内运行时）、sync.progress（PC 同步 Mod 的进度，显示提示悬浮窗）。
+     */
     @SuppressWarnings("unused") // 由原生代码调用
     static void onRuntimeEvent(String method, String paramsJson) {
         AgentController controller = AgentController.peek();
-        if (controller == null || !"runtime.world".equals(method)) {
+        if (controller == null) {
+            return;
+        }
+        if ("sync.progress".equals(method)) {
+            try {
+                SyncOverlay.onEvent(controller.appContext(), new JSONObject(paramsJson));
+            } catch (JSONException e) {
+                Log.w(TAG, "bad sync event " + paramsJson);
+            }
+            return;
+        }
+        if (!"runtime.world".equals(method)) {
             return;
         }
         try {

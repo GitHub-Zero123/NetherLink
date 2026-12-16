@@ -102,17 +102,18 @@ PC（Windows / MSVC）
 | `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--name`、`--qr <png>`（备用路径） |
 | `nlk devices` | 已配对设备、在线状态、链路质量、就绪条件 | `remove <设备>` |
 | `nlk doctor` | 逐项检查就绪条件（§7），一次性报出所有缺项和对应的 `user_steps` | `-d` |
-| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）；`--fresh` 随存档重置在 M2 加入 |
+| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）、`--fresh`（先删除存档数据，按存档设置重新生成；游戏正在这个存档里时先结束游戏） |
 | `nlk wait` | 等到某个状态：`device`（有设备在线）、`process`、`world`、`exited` | `--session <id>`、`--after <epoch>`、`--timeout` |
 | `nlk status` | 设备、链路、游戏阶段、`world_epoch`、时间线、就绪条件。只读 daemon 的状态，不往手机发请求 | |
 | `nlk stop` | 结束游戏并等到退出（目前直接结束进程；保存退出随 M2 加入） | `--timeout` |
 | `nlk exec` | 在客户端或服务端执行 Python，结果分开给出 `value`、`stdout`、`exception` | `--side client\|server`、`-f <文件>` / `-` / `-c <代码>`、`--timeout` |
 | `nlk call <方法>` | 通用入口，直接调用 agent 的 RPC 方法 | `--args <JSON>`、`--args-file`、`--output`、`--timeout` |
 | `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout`；分源（`--source`）随 logcat 接入加入 |
-| `nlk shot` | 截图并保存到文件 | `-o`、`--scale`、`--format png\|jpg` |
+| `nlk shot` | 截取游戏画面保存到 PC 上的文件，`data.path` 是文件路径；同时返回原始画面尺寸与区域对应的像素矩形，便于把图上位置换算回全屏 | `--max-edge`（长边上限，默认 960，只缩不放）或 `--scale`（二选一）、`--region 左,上,宽,高`（占画面的比例，先按原始分辨率裁剪再缩放）、`-o`（默认当前目录下 `.netherlink/shots/shot-<时间>.<格式>`）、`--format png\|jpg`、`--quality`、`--timeout` |
 | `nlk reload` | `python`：热更已加载、源文件改过的模块（逐个给出结果，有失败时退出码 6）；`addons` / `world`：重载资源与存档，等到重新进入世界才返回新的 `world_epoch` | `python\|addons\|world`、`--module <名>`（可重复，只用于 python）、`--timeout` |
-| `nlk sync [dir]` | 增量同步 Mod（只传有变化的文件），再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在世界里时只同步 | `dir`：一个包或一个放包的目录（默认当前目录）、`--reload auto\|none\|python\|addons\|world`、`--dry-run`、`--timeout` |
-| `nlk test` | 运行约定格式的测试入口并汇总结果（M3） | `--repeat`、`--until` |
+| `nlk sync [dir]` | 增量同步 Mod（只传有变化的文件），作为某个存档启用的包；再按变更类型重载：只改了行为包里的 `.py` → 精确热更这些模块；其他变化 → 重进存档；游戏不在这个存档里时只同步 | `dir`：一个包或一个放包的目录（默认当前目录）、`--world`（默认游戏所在的存档，游戏没运行时为 `netherlink_test`）、`--reload auto\|none\|python\|addons\|world`、`--codec zstd\|none`（默认 zstd）、`--dry-run`、`--timeout` |
+| `nlk world` | 手机上的存档：`list`、`create <id>`、`remove <id>`、`reset <id>`。每个存档有自己的设置和启用的包，可以用不同存档跑不同 Mod 的测试 | `create` 的 `--name`、`--seed`、`--type flat\|infinite\|old`、`--mode creative\|survival\|adventure`、`--difficulty`、`--cheats`、`--keep-inventory`、`--daylight-cycle`、`--weather-cycle`、`--mob-spawn` |
+| `nlk test` | 在游戏里执行测试代码，收集 `[NL_TEST] {"case":..,"ok":..}` 结果行，直到 `{"done":true}`；全部通过退出码 0，有失败 6，没等到结束 5 | `<文件>` / `-` / `-c`、`--side`（默认 server）、`--repeat`（汇总并标出不稳定）、`--until <正则>`（代替 done 行）、`--timeout`（默认 60） |
 | `nlk daemon` | `start\|stop\|status`，一般不需要手动调用 | |
 | `nlk guide` / `schema` / `help` / `version` | 自描述 | |
 
@@ -217,14 +218,18 @@ L2 安全会话  Noise_XX_25519_ChaChaPoly_BLAKE2b（Monocypher），静态公�
 L1 传输      ITransport：TcpTransport（v1） │ RelayTransport（预留，§11）
 ```
 
-- L3 帧格式：`[u32 len][u8 type][u32 channel][payload]`，type 为 `OPEN / DATA / WINDOW / CLOSE / PING`；每个通道默认 256 KiB 信用窗口，大文件同步不会阻塞执行和日志。
+- L3 帧格式：`[u32 len][u8 type][u32 channel][payload]`，type 为 `OPEN / DATA / WINDOW / CLOSE / PING`。
+  - 数据通道（已实现，用于 Mod 上传）：打开方分配通道号（设备奇数、PC 偶数），`OPEN` 携带 JSON 元数据，对方不接受时回 `CLOSE{code,message}`。
+  - 流控：每个方向初始 2 MiB 信用，接收方把数据交给处理函数后立即用 `WINDOW` 归还，所以接收方写盘慢时发送方自然停下；大文件同步不会阻塞执行和日志。
+    （256 KiB 时实测在模拟器上只有约 2.4 MB/s，2 MiB 时约 5.3 MB/s。）
+  - 关闭是半关闭：双方各发一次 `CLOSE`，上传时发送方发完即关，接收方处理完再关并带上结果；会话断开时未关闭的通道以断开原因结束。
 - 链路心跳间隔 5 秒，15 秒无响应才判定断开（容忍 Wi‑Fi 省电造成的延迟尖峰）。断开后指数退避重连，并按会话 ID 续接。
 - **握手**：设备拨入后，第一条消息是设备发出的请求 `link.hello{protocol, token, device{id,name}, agent_version}`，PC 回复 `{protocol, pc{id,name}}`。令牌不符时返回 `device_not_paired`，设备停止重试；协议版本不符时返回 `protocol_error`。Noise 落地后，握手改在加密会话内进行，消息格式不变。
 - **已实现（M1 第 2 步，见 spike-results #11）**：
-  - L1 TCP、L3 mux（目前只开放 control 通道）、L4 对称 JSON-RPC（`RpcPeer`）、握手；
+  - L1 TCP、L3 mux（control 通道与数据通道）、L4 对称 JSON-RPC（`RpcPeer`）、握手；
   - 设备侧 `PcLink`（指数退避重连）；
   - PC 侧 `DeviceHub`（按设备 ID 登记，同一 ID 的新连接替换旧连接）。
-  - 尚未实现：L2 Noise 与配对，这一步先用过渡令牌；信用窗口与 logs/bulk 通道随 M2 的对应服务加入；按会话 ID 续接。
+  - 尚未实现：L2 Noise 与配对，这一步先用过渡令牌；通道优先级；按会话 ID 续接。
 - agent 提供的 control 方法：
   - `agent.status`；
   - `game.exec{side, code, timeout_ms}`：原样返回运行时 `py.exec` 的结果，Python 异常放在 `result.exception` 中，不作为 RPC 错误；
@@ -457,7 +462,8 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
 | 日志 | Safaia（§8）＋ `logcat --pid=<game>`（App 可读自己 uid 的日志），分源记录游标，由 daemon 落盘 |
 | 执行 Python | `game.exec`（§8） |
 | 重载 | `game.reload`，由 `nlk sync` 根据变更类型自动选择（见下方"重载"） |
-| 截图 | `:game` 用 PixelCopy 抓完整 Surface，按 `--scale` / `--format` 编码，走 bulk 通道，由 daemon 写入文件 |
+| 截图（已实现） | `game.shot` → agent 经 `IGameClient.capture` 让 `:game` 用 PixelCopy 抓游戏的 SurfaceView（游戏画在窗口下方的 SurfaceView 图层上，抓窗口只得到纯白），按 `region` 在原始分辨率上裁剪、再按 `max_edge` / `scale` 缩放、编码后写到 `nl/outbox`；daemon 再用 `file.fetch` 数据通道取回、核对大小与指纹后写入本机文件，手机上随即删除。不需要录屏授权；1200×540 的 PNG 约 0.1 秒 |
+| 测试（已实现） | `nlk test` 记下日志游标后执行测试代码；同步结果从执行的 stdout 读，异步结果（定时器、事件回调）从日志读，直到 `[NL_TEST] {"done":true}` 或 `--until`。运行时提供 `_netherlink.test(case, ok, **info)` / `_netherlink.test_done(**info)`，写当前的 `sys.stdout`（在 `nlk exec` 的捕获中时绕过捕获），保证进入游戏日志 |
 | 停止 | 请求保存退出 → 观察世界卸载 → 超时后结束 `:game`（参考 mcpywrap 的 exit_evidence） |
 | 崩溃 | `ApplicationExitInfo` 的退出原因和 tombstone 摘要，写入时间线 |
 
@@ -473,33 +479,60 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
   2. 离开世界后，重载资源时调用一次 `refresh_addons`。
   3. 再执行一次离线进世界脚本。刚离开时引擎还在收尾，`play_world` 会返回 False（没有副作用），所以每 2 秒重试，最多 60 秒。
   - 实测 `world` 约 19 秒，`addons` 约 16 秒。
-- **world_epoch**：运行时每个 tick 采样 `level_id`，进出世界时通知 agent（`runtime.world`），重连时补发。agent 进入世界时把 `world_epoch` 加一，离开时阶段回到 `loading`；与宿主的 `offline_world_entered` 谁先到都只计一次。
+- **world_epoch**：运行时每个 tick 采样，进出世界时通知 agent（`runtime.world`），重连时补发。agent 进入世界时把 `world_epoch` 加一，离开时阶段回到 `loading`。
+  - "进入世界"以**加载界面关闭**为准：`level_id` 有效、且最上层界面（`extraClientApi.GetTopUI()`）不再是加载期间的 `'-1'`（变成 `in_game_play_screen` / `hud_screen`）。
+    实测 `level_id` 比加载完成早 10–15 秒（模拟器上），只看它的话 `launch` / `reload world` 返回后截到的是加载界面。
+    `clientlevel.check_chunks_fully_loaded(r)` 在加载界面关闭前就已为真，不能作为信号。判定为已加载后锁定到离开这个世界；取不到界面信息、或 120 秒仍未关闭时按已加载处理。
+  - 加载界面关闭后画面还会淡入一两秒（模拟器上），不追求逐帧精确。
+  - 装好运行时的会话只以 `runtime.world` 推进阶段；宿主的 `offline_world_entered`（`level_id` 有效时就到）只留作时间线证据，没有运行时时才用它。
   `nlk reload world` 先读当前 epoch，再等它变大，所以返回时已经确认重新进入世界。
 
 **手机 agent 提供给 PC 的方法（已实现）**：
 - `agent.status`：运行时接入点与链路状态，`state` 中是应用状态（游戏会话含时间线、dev 运行时、就绪条件）。
 - `game.launch {world?, world_name?, reuse?}`：由 Java 的 AgentController 处理，原生 io 线程经 JNI 交给 control 线程，完成后异步回复。dev 版未安装或未确认时返回 `needs_user_action`。
 - `game.stop`、`game.exec {side, code, timeout_ms}`、`game.reload {kind: python|addons|world, modules?}`、`game.ping`。
-- `sync.manifest`、`sync.write`、`sync.delete`、`sync.commit`：Mod 同步（§10）。
+- `sync.manifest`、`sync.delete`、`sync.commit` 与上传数据通道 `sync.upload`：Mod 同步（§10）。
+- `world.list`、`world.create`、`world.remove`、`world.reset`：存档管理（§10）。
 - `logs {after | tail, limit}`：读 agent 内 Safaia 的日志环形缓冲。Safaia 在 AI 路线有游戏会话期间、或悬浮控制台开启时运行。
 - 应用状态变化时，手机向 PC 推送通知 `agent.state`；daemon 在设备上线时读一次 `agent.status` 补齐。
 
-## 10. Mod 同步（已实现，模拟器验证，2026-12-16）
+## 10. Mod 同步与存档（已实现，模拟器验证，2026-12-16）
 
-PC 是唯一的数据源，设备上的内容可以随时丢弃并重建。由 AI 显式调用 `nlk sync`，不做文件监听。
+PC 是 Mod 的唯一数据源，设备上的包可以随时丢弃并重建。由 AI 显式调用 `nlk sync`，不做文件监听。
 
 **安卓版加载 Mod 的事实**（快速验证得到）：
 - `world.play_world(level_id, name, resource_packs, behavior_packs, ...)` 的两个包参数是**包目录名**列表，对应 App 内部数据目录 `files/games/com.netease/{behavior,resource}_packs/<包名>`；存档里的 `world_behavior_packs.json` 不起作用。
 - 网易的导入器（`sys.path_hooks` 里的 `redirect.McpImporter`）只加载 `.mcs`（加密的字节码），不认普通 `.py`。运行时因此在安装时向 `sys.meta_path` 加一个导入器：只在行为包目录（`sys.path` 里含 `behavior_packs` 的条目，进世界时由引擎加入）里找 `.py`，找不到交还原有机制；热更时在原模块对象上重新执行。
+- 建存档：`world.create_world(level_id, generator_type, init_with_map, bonus_items, seed)`（generator_type：0 旧版有限、1 无限、2 超平坦），规则用 `world.set_world_info` 的 `basic_info`（game_type、difficulty、level_name）与 `cheat_info`（enable、keep_inventory、daylight_cycle、weather_cycle、mob_spawn）。
 
-**流程**（`nlk` 经 daemon 逐个调用手机 agent 的 `sync.*` 方法）：
-1. PC 扫描目录：目录本身有 `manifest.json` 就是一个包，否则它的直接子目录是包；包类型看 `modules[].type`（`resources` 为资源包，其余为行为包），包名是目录名。跳过隐藏文件、`__pycache__`、`*.pyc`。每个文件算大小与指纹（FNV-1a 64，只用于比对）。
-2. `sync.manifest`：agent 返回手机上这些包的文件清单，以及当前启用的包。
-3. 只上传有变化的文件：每块 512 KiB（base64 后仍在 1 MiB 的 mux 帧以内），按顺序写入 `<文件>.nlpart`，最后一块到达后校验大小与指纹，再改名替换原文件；`sync.delete` 删除本地已经没有的文件。
-4. `sync.commit`：启用的包 = 这次同步的全部包，写入 `files/nl/sync/packs.json`；之前由同步启用、这次不在的包连同目录删除，其他来源的包不动。进世界脚本每次执行时读这个文件，把包名传给 `play_world`，所以下次 `launch` 或重进存档就会带上新的包列表。
-5. 重载（`--reload auto`）：没有变化 → 不重载；只改了（或新增了）行为包里的 `.py` → `reload python`，只热更这些模块；其他变化（资源、`manifest.json`、删文件、增删包）→ `reload addons`（刷新资源后重进存档，约 13 秒）。游戏不在世界里时跳过重载，下次进世界自然加载。
+**包与存档**：
+- 包名 = `manifest.json` 的 `header.uuid` 去掉横线、转小写（与 MCDevTool 相同），不同 Mod 的目录同名（例如都叫 `BP`）也不会冲突；同一目录里两个包 uuid 相同时报错。
+- 每个存档有一份配置 `files/nl/worlds/<id>.json`：名称、创建选项、启用的包。`nlk world create` 写配置，数据在第一次进入时由引擎按配置生成；`reset` 只删数据，`remove` 连配置一起删。正在使用的存档不能删除或重置（退出码 4）。
+- `nlk sync --world <id>` 把这次同步的包设为这个存档启用的全部包；同一个包可以被多个存档启用。同步过的包登记在 `files/nl/sync/packs.json`，没有任何存档再启用时删除（只删登记过的，其他来源的包不动）。
+- 进世界脚本（`nl_start_world.py`，APK 资源）每次执行都重新读取存档配置，所以同步后重进存档就会带上新的包列表。
 
-**与最初设计的差别**：没有做 blobs / 快照 / 原子切换 `current`，文件直接写进游戏的包目录（单个文件仍是校验后替换）；没有 zstd 与 bulk 通道，走 control 通道的 RPC。Mod 通常只有几 MB，目前够用；运行中的会话不固定快照，同步即生效（需要时由 AI 选择重载方式）。
+**流程**（`nlk` → daemon → 手机 agent）：
+1. PC 扫描目录：目录本身有 `manifest.json` 就是一个包，否则它的直接子目录是包；包类型看 `modules[].type`（`resources` 为资源包，其余为行为包）。跳过隐藏文件、`__pycache__`、`*.pyc`。每个文件算大小与指纹（FNV-1a 64，只用于比对）。
+2. `sync.manifest`：agent 返回手机上这些包的文件清单，以及目标存档当前启用的包。手机上的清单来自真实的目录列表，所以本地删掉的文件、包都能比出来。
+3. 上传：daemon 读本地文件，经一个数据通道（kind `sync.upload`）把全部变更文件作为一条流发出：一串记录 `[u32 头长度][头 JSON {type,name,path,size,hash}][内容]`，不经 base64、不逐个等回复。
+   - 默认整条记录流压成一个 zstd 帧（级别 3，流式压缩，不必先读完全部文件；ogg、png 这类已压缩的内容会被原样存入，不额外耗时）；`nlk sync --codec none` 可以关掉。
+   - 手机边收边解压、边写 `<文件>.nlpart`、边算指纹，一个文件收完即校验并改名替换；任何一个文件出错时立即回报，丢掉半成品。
+   - 包在写入第一个文件之前就登记为同步包，所以即使 `nlk` 在提交之前被中断，没有存档启用的包也会在下一次提交时被回收。
+   - 上传期间手机上显示提示悬浮窗（系统悬浮窗，游戏里与 NetherLink 界面上都可见；不可触摸、不抢焦点）：文件数与字节进度，完成后停留 1.5 秒，失败时显示原因 5 秒。进度由 C++ 接收器上报，Java 只负责显示。
+4. `sync.delete` 删除本地已经没有的文件（连同变空的目录）；`sync.commit` 更新存档启用的包并回收无人使用的包。
+5. 重载（`--reload auto`）：没有变化 → 不重载；只改了（或新增了）行为包里的 `.py` → `reload python`，只热更这些模块；其他变化（资源、`manifest.json`、删文件、增删包）→ `reload addons`（刷新资源后重进存档）。游戏不在目标存档里时跳过重载，下次进入这个存档时自然加载。
+
+**指纹缓存**：两端都按"本机路径 → (大小, 修改时间, 指纹)"缓存，大小和修改时间都没变的文件不再读取。PC 的缓存在 `%LOCALAPPDATA%\NetherLink\cache\sync-<目录指纹>.txt`，手机的在 `files/nl/sync/hashes.txt`。删除同样会体现在缓存里：每扫描一个目录就删掉这个目录下这次没扫到的条目，`sync.delete` 删除文件、回收包时也删掉对应条目，不会留下过期指纹。
+
+**实测（KID Ultimate Drowned Titan，537 个文件、14.5 MB，x86_64 模拟器上以 ARM 翻译运行 agent）**：
+- 改成数据通道之前：按 512 KiB 分批走 RPC，36 次请求，约 12 秒。
+- 数据通道（1 次上传请求，整次同步 3 次请求）：信用窗口 256 KiB 时约 6 秒，2 MiB 时约 2.7 秒。
+- 同一个 APK（原生库 `-O0`）下对比编码：不压缩 4.0 秒、线上 14.6 MB；zstd 2.8 秒、线上 10.4 MB（少 28%，主要是 8.5 MB 的 ogg 压不动；`.py`、`.json` 压到 20–35%）。
+- 改一个 `.py` 后同步并热更：约 0.16 秒。
+- 没有变化时两端缓存全部命中，约 0.11–0.17 秒。
+- APK 的 debug 构建里原生库是 `-O0`；临时改成优化构建时，同一次上传从约 11.5 秒降到约 5 秒（当时仍是 256 KiB 窗口），手机上的逐字节处理受优化级别影响很大。
+
+**与最初设计的差别**：没有做 blobs / 快照 / 原子切换 `current`，文件直接写进游戏的包目录（单个文件仍是校验后替换）；运行中的会话不固定快照，同步即生效（需要时由 AI 选择重载方式）。
 
 存储放在 App 私有目录（`filesDir`），不需要任何存储权限。
 
@@ -553,7 +586,7 @@ NetherLink/
   CMakeLists.txt  CMakePresets.json   # x64-msvc-debug/release（主力）、x64-clang-*、android-arm64-*
   cmake/
   external/MCDevLink/                 # submodule，只由 agent（Android）链接
-  third_party/                        # monocypher、xxhash、zstd；asio 和 nlohmann 与 MCDevLink 用同一份
+  third_party/                        # zstd（已接入，见 THIRD_PARTY_NOTICES.md）；monocypher 随 Noise 加入；asio 和 nlohmann 与 MCDevLink 用同一份
   src/
     common/      nl_common            # 结果类型、错误码、哈希、路径与 UTF-8 处理
     link/        nl_link              # 双端共用：transport/{tcp, relay(预留)}、noise、mux、rpc

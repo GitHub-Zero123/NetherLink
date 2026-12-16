@@ -34,7 +34,7 @@
 ## 推荐工作流
 
 ```text
-nlk sync .\mods\MyMod --json                                # 同步 Mod 并按改动自动重载（见下）
+nlk sync .\mods\MyMod --json                                # 同步 Mod 到当前存档，并按改动自动重载（见下）
 nlk launch --reuse --json                                   # 唤起游戏并等到进入世界；已在世界里时直接返回
 nlk exec --side server -f tests/spawn_case.py --json        # 在服务端执行测试入口（-c 只用于单行代码）
 nlk logs --limit 1 --json                                   # 记下游标 data.next
@@ -57,10 +57,44 @@ nlk stop --json                                             # 结束游戏
 - `reload python` 只热更已经加载、并且源文件比上次重载新的模块；只想更新指定模块时用 `--module <名>`（可重复）。
   改了 `manifest.json`、实体或方块定义等资源时用 `reload addons`；改了存档或需要从头初始化时用 `reload world`。安卓上重进存档约需 15–20 秒。
 - **部署 Mod 用 `nlk sync <目录>`**：目录可以是一个包（有 `manifest.json`），也可以是放着若干包的目录（例如 `behavior_pack_x`、`resource_pack_x`）。
-  - 只传有变化的文件；这次同步的包就是手机上启用的全部包，本地删掉的文件和包在手机上也会删掉。
+  - 只传有变化的文件，压缩后一次发完；手机上的包名是 manifest uuid 去掉横线，结果里的 `source` 是你的目录名。
+  - 同步期间手机上会显示进度悬浮窗，告诉用户正在同步，不需要你另外提示。
+  - 这次同步的包就是目标存档启用的全部包；本地删掉的文件和包在手机上也会删掉。
+  - 目标存档：`--world <id>`；不给时是游戏正在运行的存档，游戏没运行时是默认存档 `netherlink_test`。
   - `--reload auto`（默认）：只改了行为包里的 `.py` → 只热更这些模块（`data.reload.updated / failed`，有失败时退出码 6，游戏继续运行旧代码）；
-    其他改动（资源、`manifest.json`、删文件、增删包）→ 重进存档（约 15 秒，`data.reload.world_epoch` 变大）；没有改动 → 不重载。
-  - 游戏没在世界里时只同步、不重载（`data.reload.skipped`），下一次 `nlk launch` 进世界时自动带上这些包。
+    其他改动（资源、`manifest.json`、删文件、增删包）→ 重进存档（`data.reload.world_epoch` 变大）；没有改动 → 不重载。
+  - 游戏不在目标存档里时只同步、不重载（`data.reload.skipped`），下一次 `nlk launch --world <id>` 进入时自动带上这些包。
   - 想自己决定时用 `--reload none|python|addons|world`；`--dry-run` 只看会改什么。
   - 不要自己改手机上的文件、也不需要打包成 `.mcs`：普通 `.py` 可以直接加载和热更。
-- `shot`、`test` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。
+- **存档**：不同 Mod 的测试用不同存档，互不影响。
+  ```text
+  nlk world create titan --type flat --mode creative --json   # 只写设置，第一次进入时生成
+  nlk sync .\mods\Titan --world titan --json                   # titan 启用这个 Mod 的包
+  nlk launch --world titan --json
+  nlk launch --world titan --fresh --json                      # 删掉存档数据重新生成（游戏在这个存档里时先结束）
+  nlk world list --json                                        # 各存档的设置、启用的包、in_use
+  nlk world remove titan --json                                # 连同不再有存档使用的包一起删除
+  ```
+  正在使用的存档不能 `remove` / `reset`（退出码 4，按 `error.then` 先 `nlk stop`）。
+- **截图**：`nlk shot --json` 把当前游戏画面存到本机，`data.path` 是图片路径，用你自己的文件工具打开看。
+  - 默认长边 960 像素（1080p 横屏得到 960×432），够看清界面又不占太多上下文；只想确认大致状态时用 `--max-edge 480` 更省。
+  - 看局部用 `--region 左,上,宽,高`（占整个画面的比例，0–1）：先按原始分辨率裁剪再缩放，所以放大看局部时细节最多，
+    例如 `--region 0,0,1,0.15` 顶部一条、`--region 0.3,0.82,0.4,0.18` 快捷栏、`--region 0.25,0.25,0.5,0.5` 中间。
+  - 结果里 `full_width/full_height` 是原始画面尺寸，`region_px` 是区域在原始画面上的像素矩形：图上 (u, v) 在全屏上是
+    (`region_px.x + u * region_px.width / width`, `region_px.y + v * region_px.height / height`)。
+  - `--scale` 可代替 `--max-edge` 按比例缩放；`-o` 指定路径；`--format jpg` 文件更小（上下文占用只取决于像素尺寸）。
+  `nlk launch`、`nlk reload world` 在加载界面关闭后才返回，可以接着截图；刚进入的一两秒画面可能还在淡入。
+- **测试**：在 Mod 或测试文件里输出结果行，然后用 `nlk test` 收集。
+  ```python
+  import _netherlink as nl                    # NetherLink 宿主里才有；也可以直接 print('[NL_TEST] ' + json.dumps({...}))
+  nl.test('spawn', entity_id is not None, entity=entity_id)   # 一个用例：case、ok，其余字段原样带回
+  nl.test_done()                              # 必须：nlk test 收到这一行才返回（异步测试在最后一个回调里调用）
+  ```
+  ```text
+  nlk test tests\spawn_case.py --json         # 默认在服务端执行；--side client 在客户端
+  nlk test tests\spawn_case.py --repeat 5     # 查不稳定的用例：summary.flaky
+  ```
+  `data.runs[].cases` 是每个用例，`data.summary` 是汇总。全部通过退出码 0；有用例失败或测试代码抛异常退出码 6（看 `cases` 里 `ok:false` 的项或 `exception`）；
+  没等到 `done` 退出码 5（检查测试是否漏调 `test_done()`，或用 `--until <正则>` 指定别的结束行）。
+  测试里不要一次生成大量实体或 Boss 级生物：手机性能有限，容易把游戏卡死。
+- `doctor` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。

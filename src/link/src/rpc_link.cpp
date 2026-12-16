@@ -8,7 +8,7 @@ namespace nl::link {
 
 RpcLink openRpcLink(
     asio::io_context& io, std::unique_ptr<IByteStream> stream, std::shared_ptr<const RpcMethodTable> methods,
-    std::function<void(const Error& reason)> onClosed, const MuxSessionOptions options
+    std::function<void(const Error& reason)> onClosed, const MuxSessionOptions options, ChannelAcceptor onOpen
 ) {
     RpcLink link;
     link.mux = MuxSession::create(io, std::move(stream), options);
@@ -39,6 +39,7 @@ RpcLink openRpcLink(
             onClosed(reason);
         }
     };
+    handlers.onOpen = std::move(onOpen);
     link.mux->start(std::move(handlers));
     return link;
 }

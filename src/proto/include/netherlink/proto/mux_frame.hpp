@@ -25,7 +25,7 @@ enum class MuxType : std::uint8_t {
 inline constexpr std::uint32_t kControlChannel = 0;
 inline constexpr std::size_t   kMuxHeaderSize  = 5;
 inline constexpr std::size_t   kMaxMuxPayload  = 1U * 1024U * 1024U;
-inline constexpr std::size_t   kDefaultChannelWindow = 256U * 1024U;
+inline constexpr std::size_t   kDefaultChannelWindow = 2U * 1024U * 1024U; // 数据通道初始信用；局域网 RTT 下足够跑满带宽
 
 struct MuxFrame {
     MuxType       type    = MuxType::data;

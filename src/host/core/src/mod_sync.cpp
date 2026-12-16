@@ -1,6 +1,7 @@
 #include "netherlink/host/mod_sync.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <map>
 #include <set>
@@ -23,7 +24,25 @@ bool skipEntry(std::string_view, const std::string_view name, const bool directo
     return name.ends_with(".pyc") || name.ends_with(".pyo");
 }
 
-Result<std::string> packType(const fs::path& manifest) {
+bool isUuid(const std::string& text) {
+    if (text.size() != 36) {
+        return false;
+    }
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        const char c = text[index];
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+            if (c != '-') {
+                return false;
+            }
+        } else if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// manifest.json → 包类型与 uuid
+Result<std::pair<std::string, std::string>> readManifest(const fs::path& manifest) {
     std::ifstream in(manifest, std::ios::binary);
     if (!in) {
         return makeError(ErrorCode::invalid_argument, "Cannot read " + pathToUtf8(manifest));
@@ -32,27 +51,34 @@ Result<std::string> packType(const fs::path& manifest) {
     if (!document.is_object() || !document.contains("modules") || !document["modules"].is_array()) {
         return makeError(ErrorCode::invalid_argument, pathToUtf8(manifest) + " is not a pack manifest (no modules array)");
     }
+    const auto header = document.value("header", json::object());
+    const auto uuid   = header.is_object() && header.contains("uuid") && header["uuid"].is_string() ? header["uuid"].get<std::string>() : std::string();
+    if (!isUuid(uuid)) {
+        return makeError(ErrorCode::invalid_argument, pathToUtf8(manifest) + " has no valid header.uuid");
+    }
+    std::string type = "behavior";
     for (const auto& module : document["modules"]) {
         if (module.is_object() && module.value("type", "") == "resources") {
-            return std::string("resource");
+            type = "resource";
         }
     }
-    return std::string("behavior");
+    return std::pair{type, uuid};
 }
 
-Result<ModPack> scanPack(const fs::path& dir) {
-    auto type = packType(dir / "manifest.json");
-    if (!type) {
-        return std::move(type).error();
+Result<ModPack> scanPack(const fs::path& dir, HashCache* cache) {
+    auto manifest = readManifest(dir / "manifest.json");
+    if (!manifest) {
+        return std::move(manifest).error();
     }
     ModPack pack;
-    pack.type = std::move(type).value();
-    pack.name = pathToUtf8(dir.filename());
-    pack.dir  = dir;
-    if (!isSafeName(pack.name)) {
-        return makeError(ErrorCode::invalid_argument, "Unsupported pack directory name: " + pack.name);
-    }
-    auto files = scanFileTree(dir, skipEntry);
+    pack.type   = manifest.value().first;
+    pack.uuid   = manifest.value().second;
+    pack.name   = pack.uuid;
+    std::erase(pack.name, '-');
+    std::transform(pack.name.begin(), pack.name.end(), pack.name.begin(), [](const char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+    pack.source = pathToUtf8(dir.filename());
+    pack.dir    = dir;
+    auto files = scanFileTree(dir, skipEntry, cache);
     if (!files) {
         return std::move(files).error();
     }
@@ -66,7 +92,7 @@ std::string key(const std::string& type, const std::string& name) {
 
 } // namespace
 
-Result<std::vector<ModPack>> scanModDir(const fs::path& input) {
+Result<std::vector<ModPack>> scanModDir(const fs::path& input, HashCache* cache) {
     std::error_code error;
     const auto      dir = fs::weakly_canonical(input, error);
     if (error || !fs::is_directory(dir, error)) {
@@ -74,7 +100,7 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input) {
     }
     std::vector<ModPack> packs;
     if (fs::is_regular_file(dir / "manifest.json", error)) {
-        auto pack = scanPack(dir);
+        auto pack = scanPack(dir, cache);
         if (!pack) {
             return std::move(pack).error();
         }
@@ -91,12 +117,12 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input) {
     std::sort(children.begin(), children.end());
     std::set<std::string> seen;
     for (const auto& child : children) {
-        auto pack = scanPack(child);
+        auto pack = scanPack(child, cache);
         if (!pack) {
             return std::move(pack).error();
         }
         if (!seen.insert(key(pack.value().type, pack.value().name)).second) {
-            return makeError(ErrorCode::invalid_argument, "Two packs are named " + pack.value().name);
+            return makeError(ErrorCode::invalid_argument, "Two packs share the uuid " + pack.value().uuid + " (" + pack.value().source + ")");
         }
         packs.push_back(std::move(pack).value());
     }
@@ -108,16 +134,16 @@ Result<std::vector<ModPack>> scanModDir(const fs::path& input) {
     return packs;
 }
 
-json manifestRequest(const std::vector<ModPack>& packs) {
+json manifestRequest(const std::vector<ModPack>& packs, const std::string& world) {
     json list = json::array();
     for (const auto& pack : packs) {
         list.push_back({{"type", pack.type}, {"name", pack.name}});
     }
-    return json{{"packs", std::move(list)}};
+    return json{{"world", world}, {"packs", std::move(list)}};
 }
 
-json activePacks(const std::vector<ModPack>& packs) {
-    json active{{"behavior_packs", json::array()}, {"resource_packs", json::array()}};
+json activePacks(const std::vector<ModPack>& packs, const std::string& world) {
+    json active{{"world", world}, {"behavior_packs", json::array()}, {"resource_packs", json::array()}};
     for (const auto& pack : packs) {
         active[pack.type == "resource" ? "resource_packs" : "behavior_packs"].push_back(pack.name);
     }
@@ -158,8 +184,9 @@ SyncPlan planSync(const std::vector<ModPack>& local, const json& remote) {
     bool     onlyPython = true;
     for (const auto& pack : local) {
         PackChanges changes;
-        changes.type  = pack.type;
-        changes.name  = pack.name;
+        changes.type   = pack.type;
+        changes.name   = pack.name;
+        changes.source = pack.source;
         const auto id = key(pack.type, pack.name);
         changes.added = !remoteExists.contains(id);
         auto device   = remoteFiles[id];
@@ -191,7 +218,7 @@ SyncPlan planSync(const std::vector<ModPack>& local, const json& remote) {
     }
 
     // 启用列表：手机上记录的 vs 这次同步的
-    const auto wanted = activePacks(local);
+    const auto wanted = activePacks(local, {});
     const auto active = remote.value("active", json::object());
     for (const auto& [listKey, type] : {std::pair{"behavior_packs", "behavior"}, std::pair{"resource_packs", "resource"}}) {
         const auto            now = wanted.at(listKey);
@@ -231,7 +258,8 @@ json toJson(const SyncPlan& plan) {
         for (const auto& file : pack.upload) {
             upload.push_back(file.path);
         }
-        packs.push_back({{"type", pack.type}, {"name", pack.name}, {"added", pack.added}, {"upload", std::move(upload)}, {"remove", pack.remove}});
+        packs.push_back({{"type", pack.type}, {"name", pack.name}, {"source", pack.source}, {"added", pack.added},
+                         {"upload", std::move(upload)}, {"remove", pack.remove}});
     }
     return json{
         {"packs", std::move(packs)},

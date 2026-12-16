@@ -81,7 +81,7 @@ public final class GameLauncher {
             if (!DevRuntime.isConfirmed(context, runtime)) {
                 return failure("needs_user_action", "需要先在 NetherLink 中确认使用这个 dev 版（版本或签名已变化时也需要重新确认）");
             }
-            NativeAgent.setFilesDir(context.getFilesDir().getAbsolutePath());
+            NativeAgent.setDataDirs(context);
             int port = NativeAgent.start();
             if (port <= 0) {
                 return failure("internal_error", "agent 运行时接入点未能启动");
@@ -100,7 +100,9 @@ public final class GameLauncher {
             env.putString("NL_SESSION_ID", sessionId);
 
             String worldId = request.worldId != null ? request.worldId : GameContract.DEFAULT_WORLD_ID;
-            String worldName = request.worldName != null ? request.worldName : GameContract.DEFAULT_WORLD_NAME;
+            // 存档的显示名以 agent 的存档配置为准（进世界脚本读取）；这里只用于会话记录
+            String worldName = request.worldName != null ? request.worldName
+                    : worldId.equals(GameContract.DEFAULT_WORLD_ID) ? GameContract.DEFAULT_WORLD_NAME : worldId;
             Intent intent = new Intent()
                     .setClassName(context, GameContract.DECLARED_ACTIVITY)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

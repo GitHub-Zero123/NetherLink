@@ -75,10 +75,12 @@ public:
     }
 
     // 幂等：首次调用时启动 io 线程与运行时接入点，返回监听端口；失败返回 0。
-    // App 私有目录（Context.getFilesDir），Mod 同步写在这里；须在 start 之前设置。
-    void setFilesDir(std::string dir) {
+    // App 私有目录：内部（Context.getFilesDir，Mod 与存档配置）与外部（getExternalFilesDir，引擎放存档的地方）。
+    // 须在 start 之前设置。
+    void setDataDirs(std::string internal, std::string external) {
         std::lock_guard lock(mutex_);
-        filesDir_ = std::move(dir);
+        filesDir_    = std::move(internal);
+        externalDir_ = std::move(external);
     }
 
     int start() {
@@ -100,19 +102,29 @@ public:
         registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
-        // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）
-        for (const char* method : {"game.launch", "game.stop"}) {
+        // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）；
+        // 截图要在 :game 进程里用 PixelCopy 抓窗口，也经 Java 转过去（结果写到 nl/outbox，PC 用 file.fetch 取回）
+        for (const char* method : {"game.launch", "game.stop", "game.shot"}) {
             (*methods)[method] = [this, name = std::string(method)](const json& params, const nl::link::RpcReply& reply) {
                 forwardToJava(name, params, reply);
             };
         }
-        // Mod 同步：PC 把包写进游戏数据目录（design.md §10）
+        // Mod 同步与存档管理（design.md §10）：方法在 io 线程执行，与 appState_ 同线程
         if (!filesDir_.empty()) {
-            nl::agent::addSyncMethods(*methods, std::filesystem::path(filesDir_));
+            nl::agent::StoreOptions store;
+            store.filesDir = filesDir_;
+            if (!externalDir_.empty()) {
+                store.worldRoots.emplace_back(externalDir_);
+            }
+            store.worldRoots.emplace_back(filesDir_);
+            store.gameState = [this] { return appState_.value("game", json::object()); };
+            // 上传进度交给 Java 显示同步提示悬浮窗（游戏里、NetherLink 界面上都能看到）
+            store.onUploadProgress = [this](const json& event) { forwardEventToJava("sync.progress", event); };
+            acceptChannel_ = nl::agent::addStoreMethods(*methods, std::move(store));
         } else {
-            __android_log_print(ANDROID_LOG_WARN, kTag, "files dir not set: sync methods are unavailable");
+            __android_log_print(ANDROID_LOG_WARN, kTag, "data dirs not set: sync and world methods are unavailable");
         }
-                // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
+        // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
         (*methods)["logs"] = [](const json& params, const nl::link::RpcReply& reply) {
             auto&       bridge = safaia();
             const auto  status = bridge.status();
@@ -179,6 +191,7 @@ public:
             options.deviceId     = std::move(deviceId);
             options.deviceName   = std::move(deviceName);
             options.agentVersion = NETHERLINK_VERSION;
+            options.acceptChannel = acceptChannel_; // Mod 上传的数据通道
             link_ = nl::agent::PcLink::create(io_, *registry_, std::move(options), methods_);
             link_->start();
             __android_log_print(ANDROID_LOG_INFO, kTag, "pc link started: %s", uri.c_str());
@@ -326,6 +339,8 @@ private:
     std::mutex                                                  mutex_;
     int                                                         port_ = 0;
     std::string                                                 filesDir_;
+    std::string                                                 externalDir_;
+    nl::link::ChannelAcceptor                                   acceptChannel_;
     json                                                        appState_ = json::object();
     std::map<std::uint64_t, nl::link::RpcReply>                 javaPending_;
     std::uint64_t                                               nextJavaRequest_ = 0;
@@ -433,8 +448,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_abi(J
 #endif
 }
 
-extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_setFilesDir(JNIEnv* env, jclass, jstring dir) {
-    Agent::instance().setFilesDir(toUtf8(env, dir));
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_setDataDirs(
+    JNIEnv* env, jclass, jstring internal, jstring external
+) {
+    Agent::instance().setDataDirs(toUtf8(env, internal), external ? toUtf8(env, external) : std::string());
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_start(JNIEnv*, jclass) {
