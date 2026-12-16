@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins { id("com.android.application") }
 
 android {
@@ -49,8 +51,42 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // 发布签名：密钥由维护者自己生成并保管，不进仓库。从 android/keystore.properties（已在 .gitignore 中）
+    // 或环境变量读取：storeFile / storePassword / keyAlias / keyPassword，
+    // 对应 NETHERLINK_KEYSTORE / NETHERLINK_KEYSTORE_PASSWORD / NETHERLINK_KEY_ALIAS / NETHERLINK_KEY_PASSWORD。
+    // 没有配置时 release 用调试密钥签名，只能用来测试；tools/release/package.py 会拒绝打包这样的 APK。
+    val releaseKeys = Properties().apply {
+        val file = rootProject.file("keystore.properties")
+        if (file.isFile) file.inputStream().use { load(it) }
+    }
+    fun releaseKey(name: String, env: String): String? = releaseKeys.getProperty(name) ?: System.getenv(env)
+    val releaseStore = releaseKey("storeFile", "NETHERLINK_KEYSTORE")
+
+    signingConfigs {
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = rootProject.file(releaseStore)
+                storePassword = releaseKey("storePassword", "NETHERLINK_KEYSTORE_PASSWORD")
+                keyAlias = releaseKey("keyAlias", "NETHERLINK_KEY_ALIAS")
+                keyPassword = releaseKey("keyPassword", "NETHERLINK_KEY_PASSWORD")
+                enableV1Signing = false // minSdk 28：v2/v3 签名即可
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            // R8：删除未用代码与资源、优化，不混淆类名（原因见 proguard-rules.pro）
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = if (releaseStore != null) signingConfigs.getByName("release") else {
+                logger.warn("NetherLink: no release keystore configured; release is signed with the debug key (testing only)")
+                signingConfigs.getByName("debug")
+            }
+        }
     }
 
     lint {

@@ -3,6 +3,7 @@
 | 组件 | 版本 | 位置 | 许可证 | 用途 |
 | --- | --- | --- | --- | --- |
 | zstd | 1.5.7 | `third_party/zstd`（只含 `lib/` 下的 common、compress、decompress 与公开头文件） | BSD-3-Clause（`third_party/zstd/LICENSE`；上游同时提供 GPLv2，见 `COPYING`，本项目按 BSD 使用） | Mod 上传流的压缩（PC 的 daemon 压缩、手机的 agent 解压） |
+| ZXing core | 3.5.3 | Maven `com.google.zxing:core`，编译进 APK 的 `assets/scanner/classes.dex`（扫码配对） | Apache-2.0（`third_party/licenses/Apache-2.0.txt`） | 解码配对二维码 |
 | asio、nlohmann/json 等 | 见 MCDevLink | `external/MCDevLink/third_party` | 见 `external/MCDevLink/THIRD_PARTY_NOTICES.md` | 网络与 JSON，与 MCDevLink 共用同一份 |
 
 zstd 取自官方发布包 `zstd-1.5.7.tar.gz`（https://github.com/facebook/zstd/releases/tag/v1.5.7），
