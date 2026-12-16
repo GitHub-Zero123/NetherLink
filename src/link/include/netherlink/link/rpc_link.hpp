@@ -14,7 +14,8 @@ namespace nl::link {
 //
 // 设备拨号后，第一条消息必须是设备发出的请求 link.hello：
 //   params {protocol, token, device: {id, name}, agent_version}
-//   result {protocol, pc: {id, name}}
+//   result {protocol, pc: {id, name}, token?}
+// token 只在配对时出现：设备出示的是配对码或一次性令牌，PC 发放长期凭据，设备保存后用它重连。
 // 失败时 PC 回复错误后关闭连接：令牌不符为 device_not_paired（设备不应自动重试），
 // 协议版本不符为 protocol_error。握手完成之前，双方都不处理其他请求。
 //

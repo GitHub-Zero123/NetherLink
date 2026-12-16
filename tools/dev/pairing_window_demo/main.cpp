@@ -46,7 +46,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     nl::ui::PairingView view;
     view.pcName  = computerName();
     view.address = "192.168.1.10:47100";
-    view.code    = "4821";
+    view.code    = "482193";
     // 与 design.md §6.2 的配对 URI 格式一致（示例公钥与令牌）
     view.pairUri = "netherlink://pair?v=1&pk=K3M7Q2XWJ5V4R8T6N9P2D5F7H3L6B8C4Z2Y5W7S9A3E6G8U4J2M5&ep=nl+tcp://192.168.1.10:47100&ot=7Q4M2K9X5V3R8T6W";
     view.remaining = std::chrono::seconds(300);

@@ -37,6 +37,8 @@ public final class AgentService extends Service {
     public static final String ACTION_REQUEST = "dev.netherlink.agent.REQUEST";
     public static final String ACTION_CONNECT_PC = "dev.netherlink.agent.CONNECT_PC";
     public static final String ACTION_DISCONNECT_PC = "dev.netherlink.agent.DISCONNECT_PC";
+    /** 通知栏"关闭控制台"。 */
+    public static final String ACTION_CONSOLE_OFF = "dev.netherlink.agent.CONSOLE_OFF";
     /** 开发用：把完整状态写到 Android/data/<包名>/files/agent/state.json。 */
     public static final String ACTION_DUMP_STATE = "dev.netherlink.agent.DUMP_STATE";
 
@@ -58,6 +60,7 @@ public final class AgentService extends Service {
     private final ExecutorService requests = Executors.newCachedThreadPool();
     private AgentController controller;
     private String notificationKey;
+    private dev.netherlink.agent.console.ConsoleOverlay console;
 
     public static void start(Context context, Intent intent) {
         intent.setClass(context, AgentService.class);
@@ -69,7 +72,18 @@ public final class AgentService extends Service {
         super.onCreate();
         startForeground(NOTIFICATION_ID, buildNotification("正在启动", null, false));
         controller = AgentController.get(this);
-        int port = controller.start(this::updateNotification);
+        console = new dev.netherlink.agent.console.ConsoleOverlay(this, () -> controller.setConsole(false));
+        int port = controller.start(new AgentController.ChangeListener() {
+            @Override
+            public void onStateChanged(JSONObject state) {
+                updateNotification(state);
+            }
+
+            @Override
+            public void onConsoleChanged(boolean enabled) {
+                console.setEnabled(enabled);
+            }
+        });
         Log.i(TAG, "agent service started, runtime port " + port);
     }
 
@@ -84,6 +98,8 @@ public final class AgentService extends Service {
             forwardRequest(intent);
         } else if (ACTION_CONNECT_PC.equals(action)) {
             controller.connectPc(intent.getStringExtra(EXTRA_ENDPOINT), intent.getStringExtra(EXTRA_TOKEN), true);
+        } else if (ACTION_CONSOLE_OFF.equals(action)) {
+            controller.setConsole(false);
         } else if (ACTION_DUMP_STATE.equals(action)) {
             AgentController.write(new File(getExternalFilesDir("agent"), "state.json"), controller.state().toString());
         } else if (ACTION_DISCONNECT_PC.equals(action)) {
@@ -141,8 +157,18 @@ public final class AgentService extends Service {
         }
 
         @Override
+        public String pairPc(String endpoint, String code) {
+            return controller.connectPc(endpoint, code, false).toString();
+        }
+
+        @Override
         public void disconnectPc() {
             controller.disconnectPc();
+        }
+
+        @Override
+        public String setConsole(boolean enabled) {
+            return controller.setConsole(enabled).toString();
         }
 
         @Override
@@ -186,7 +212,9 @@ public final class AgentService extends Service {
         String linkText = describeLink(link);
         String gameText = describeGame(game);
         boolean running = game != null && isLive(game.optString("phase"));
-        String key = linkText + "|" + gameText + "|" + running;
+        JSONObject consoleState = state.optJSONObject("console");
+        consoleOn = consoleState != null && consoleState.optBoolean("enabled");
+        String key = linkText + "|" + gameText + "|" + running + "|" + consoleOn;
         if (key.equals(notificationKey)) {
             return;
         }
@@ -229,6 +257,8 @@ public final class AgentService extends Service {
         }
     }
 
+    private boolean consoleOn;
+
     private Notification buildNotification(String title, String text, boolean gameRunning) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager.getNotificationChannel(CHANNEL_ID) == null) {
@@ -241,7 +271,7 @@ public final class AgentService extends Service {
                 new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setSmallIcon(dev.netherlink.R.drawable.ic_stat_netherlink)
                 .setContentTitle(title)
                 .setContentText(text != null ? text : "游戏未运行")
                 .setContentIntent(open)
@@ -254,12 +284,29 @@ public final class AgentService extends Service {
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             builder.addAction(new Notification.Action.Builder(null, "停止游戏", stop).build());
         }
+        if (consoleOn) {
+            PendingIntent off = PendingIntent.getService(this, 2,
+                    new Intent(this, AgentService.class).setAction(ACTION_CONSOLE_OFF),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(new Notification.Action.Builder(null, "关闭控制台", off).build());
+        }
         return builder.build();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (console != null) {
+            console.onConfigurationChanged(); // 横竖屏切换：悬浮窗重新布局
+        }
     }
 
     @Override
     public void onDestroy() {
         requests.shutdownNow();
+        if (console != null) {
+            console.destroy();
+        }
         super.onDestroy();
     }
 }

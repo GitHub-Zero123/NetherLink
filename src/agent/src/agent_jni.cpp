@@ -5,6 +5,7 @@
 #include "netherlink/agent/game_methods.hpp"
 #include "netherlink/agent/pc_link.hpp"
 #include "netherlink/agent/runtime_hub.hpp"
+#include "netherlink/agent/safaia_bridge.hpp"
 #include "netherlink/common/error.hpp"
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport_registry.hpp"
@@ -14,6 +15,7 @@
 #include <jni.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -111,6 +113,17 @@ public:
         });
     }
 
+    // 配对时 PC 发放的长期凭据（只返回一次），没有时返回空串
+    std::string takeIssuedToken() {
+        return call([this] {
+            if (!link_) {
+                return std::string();
+            }
+            auto token = link_->takeIssuedToken();
+            return token ? *token : std::string();
+        });
+    }
+
     void disconnectPc() {
         call([this] {
             if (link_) {
@@ -173,6 +186,53 @@ std::string toString(JNIEnv* env, jstring text) {
 
 jstring toJava(JNIEnv* env, const std::string& text) {
     return env->NewStringUTF(text.c_str());
+}
+
+/** Java 字符串按 UTF-16 正确转成 UTF-8（GetStringUTFChars 给的是"修改版 UTF-8"，emoji 会被拆坏）。 */
+std::string toUtf8(JNIEnv* env, jstring text) {
+    if (text == nullptr) {
+        return {};
+    }
+    const jsize   length = env->GetStringLength(text);
+    const jchar*  chars  = env->GetStringChars(text, nullptr);
+    std::string   out;
+    out.reserve(static_cast<std::size_t>(length));
+    for (jsize index = 0; index < length; ++index) {
+        std::uint32_t code = chars[index];
+        if (code >= 0xD800 && code <= 0xDBFF && index + 1 < length && chars[index + 1] >= 0xDC00 && chars[index + 1] <= 0xDFFF) {
+            code = 0x10000 + ((code - 0xD800) << 10) + (chars[index + 1] - 0xDC00);
+            ++index;
+        } else if (code >= 0xD800 && code <= 0xDFFF) {
+            code = 0xFFFD;
+        }
+        if (code < 0x80) {
+            out.push_back(static_cast<char>(code));
+        } else if (code < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        } else if (code < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (code >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        }
+    }
+    env->ReleaseStringChars(text, chars);
+    return out;
+}
+
+/** 含游戏日志的 JSON：非 ASCII 一律转义，非法 UTF-8 替换掉，交给 NewStringUTF 一定安全。 */
+jstring asciiJson(JNIEnv* env, const json& value) {
+    return toJava(env, value.dump(-1, ' ', true, json::error_handler_t::replace));
+}
+
+nl::agent::SafaiaBridge& safaia() {
+    static const auto bridge = nl::agent::SafaiaBridge::create();
+    return *bridge;
 }
 
 jstring notStarted(JNIEnv* env) {
@@ -246,4 +306,42 @@ extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_disconne
     if (Agent::instance().started()) {
         Agent::instance().disconnectPc();
     }
+}
+
+// 配对时 PC 发放的长期凭据；没有时返回 null。Java 侧取走后保存，用于之后的自动重连。
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_takeIssuedToken(JNIEnv* env, jclass) {
+    if (!Agent::instance().started()) {
+        return nullptr;
+    }
+    const auto token = Agent::instance().takeIssuedToken();
+    return token.empty() ? nullptr : toJava(env, token);
+}
+
+// ---- Safaia（用户调试路线的日志与执行，design.md §16） ------------------------
+
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaStart(JNIEnv*, jclass) {
+    return safaia().start() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaStop(JNIEnv*, jclass) {
+    safaia().stop();
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaStatus(JNIEnv* env, jclass) {
+    return asciiJson(env, safaia().status());
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaLogs(
+    JNIEnv* env, jclass, jlong after, jint limit
+) {
+    return asciiJson(env, safaia().logs(static_cast<std::uint64_t>(std::max<jlong>(after, 0)),
+                                        static_cast<std::size_t>(std::clamp(limit, 1, 2000))));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaClear(JNIEnv*, jclass) {
+    safaia().clear();
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaRun(JNIEnv* env, jclass, jstring side, jstring code) {
+    return safaia().run(toString(env, side), toUtf8(env, code));
 }

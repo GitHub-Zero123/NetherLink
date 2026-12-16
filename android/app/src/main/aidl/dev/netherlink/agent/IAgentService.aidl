@@ -18,9 +18,14 @@ interface IAgentService {
     // 首次确认 dev 运行时
     String confirmRuntime();
 
-    // PC 链路（配对落地前的过渡入口）
+    // PC 链路。connectPc：用已知的长期令牌连接并立即保存；
+    // pairPc：用配对码或二维码里的一次性令牌连接，电脑签发长期令牌后才保存（design.md §6.2）
     String connectPc(String endpoint, String token);
+    String pairPc(String endpoint, String code);
     void disconnectPc();
+
+    // 用户调试路线（design.md §16）：开关悬浮控制台；开启时 agent 经 Safaia 连接手机上运行的游戏
+    String setConsole(boolean enabled);
 
     // :game 进程启动或 agent 重启后调用：登记游戏会话，返回运行时接入点 {"port":..,"token":..}
     String attachGame(String sessionId, int pid, IGameClient client);

@@ -3,7 +3,11 @@ package dev.netherlink.app;
 import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -17,6 +21,7 @@ import org.json.JSONObject;
 import dev.netherlink.R;
 import dev.netherlink.agent.Readiness;
 import dev.netherlink.app.scan.PairingUri;
+import dev.netherlink.app.scan.PcFinder;
 import dev.netherlink.app.scan.ScannerActivity;
 import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
@@ -29,7 +34,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     static final String EXTRA_STEP = "step";
     /** 从主页扫码后进入：直接用这个配对 URI 连接。 */
     static final String EXTRA_PAIRING_URI = "pairing_uri";
-    /** 从扫码页选择"手动输入"后进入：展开手动填写。 */
+    /** 从扫码页或主页选择"输入配对码"后进入：展开配对码。 */
     static final String EXTRA_MANUAL = "manual";
     private static final int REQUEST_SCAN = 10;
     static final int STEP_RUNTIME = 0;
@@ -57,13 +62,21 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     private boolean busy;
     private String error;
 
-    private View manualForm;
+    private View codeForm;
     private View scanCard;
-    private LinearLayout manualBody;
-    private boolean manualExpanded;
+    private LinearLayout codeBody;
+    private boolean codeExpanded;
     private PairingUri pendingPairing;
-    private EditText endpointInput;
-    private EditText tokenInput;
+    private EditText codeInput;
+    private EditText addressInput;
+    private TextView findStatus;
+    private LinearLayout foundRow;
+    private PcFinder finder;
+    /** 用户自己改过地址后，查找结果不再覆盖它。 */
+    private boolean addressEdited;
+    /** 最近一次连接用的是 "code"（配对码）还是 "scan"（二维码），决定被拒绝时的提示。 */
+    private String lastAttempt;
+    private String rejectedFor;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -72,7 +85,9 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         Screens.applyWindow(this, ui.palette);
         single = getIntent().hasExtra(EXTRA_STEP);
         step = saved != null ? saved.getInt(EXTRA_STEP) : getIntent().getIntExtra(EXTRA_STEP, STEP_RUNTIME);
-        manualExpanded = getIntent().getBooleanExtra(EXTRA_MANUAL, false);
+        // 模拟器没法扫自己电脑的屏幕：默认展开配对码
+        codeExpanded = getIntent().getBooleanExtra(EXTRA_MANUAL, false) || PcFinder.isEmulator();
+        finder = new PcFinder(this);
         pendingPairing = PairingUri.parse(getIntent().getStringExtra(EXTRA_PAIRING_URI));
         setContentView(buildLayout());
         client = new AgentClient(this, this);
@@ -94,7 +109,16 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     @Override
     protected void onStop() {
         client.disconnect();
+        finder.cancel();
         super.onStop();
+    }
+
+    @Override
+    protected void onRestart() {
+        super.onRestart();
+        if (codeBody != null && codeExpanded && !addressEdited) {
+            startFinding();
+        }
     }
 
     @Override
@@ -168,11 +192,14 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         renderProgress();
         content.removeAllViews();
         dynamic = ui.column();
-        endpointInput = null;
-        tokenInput = null;
-        manualForm = null;
+        finder.cancel();
+        codeInput = null;
+        addressInput = null;
+        findStatus = null;
+        foundRow = null;
+        codeForm = null;
         scanCard = null;
-        manualBody = null;
+        codeBody = null;
         switch (step) {
             case STEP_RUNTIME:
                 title.setText("准备游戏运行时");
@@ -186,12 +213,20 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
                 break;
             default:
                 title.setText("连接电脑");
-                description.setText("在电脑上让 AI 运行 nlk pair，电脑会弹出带二维码的配对窗口。扫码后手机会记住这台电脑，之后自动连接，不需要再操作。");
+                description.setText("在电脑上让 AI 运行 nlk pair，电脑会弹出配对窗口。扫描窗口里的二维码，或输入窗口下方的 6 位配对码。配对后手机会记住这台电脑，之后自动连接。");
                 content.addView(dynamic, Ui.fill());
                 scanCard = buildScanCard();
-                content.addView(scanCard, ui.top(Ui.fill(), 12));
-                manualForm = buildManualForm();
-                content.addView(manualForm, ui.top(Ui.fill(), 12));
+                codeForm = buildCodeForm();
+                if (PcFinder.isEmulator()) {
+                    content.addView(codeForm, ui.top(Ui.fill(), 12));
+                    content.addView(scanCard, ui.top(Ui.fill(), 12));
+                } else {
+                    content.addView(scanCard, ui.top(Ui.fill(), 12));
+                    content.addView(codeForm, ui.top(Ui.fill(), 12));
+                }
+                if (codeExpanded) {
+                    startFinding();
+                }
                 break;
         }
         render();
@@ -320,7 +355,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         boolean configured = link != null && link.optBoolean("configured");
         JSONObject lastError = link != null ? link.optJSONObject("last_error") : null;
         String key = linkState + configured + (pc != null ? pc.optString("name") : "") + busy + error
-                + (lastError != null ? lastError.optString("code") : "");
+                + (lastError != null ? lastError.optString("code") : "") + lastAttempt;
         if (key.equals(dynamicKey)) {
             return;
         }
@@ -333,11 +368,23 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             card = ui.card();
             card.addView(cardHeader(R.drawable.ic_check_circle, p.successContainer, p.success,
                     "已连接 " + (pc != null ? pc.optString("name", "电脑") : "电脑"), "手机会自动保持连接，电脑上的 AI 现在可以驱动游戏了"));
-        } else if ("rejected".equals(linkState)) {
+        } else if ("rejected".equals(linkState) && lastAttempt != null) {
+            // 只提示本页发起的配对结果；进入本页前旧链路就被拒绝的状态在主页已经说明，这里再显示会误以为输错了
             card = ui.card();
-            card.addView(cardHeader(R.drawable.ic_alert, p.dangerContainer, p.danger, "电脑没有接受这部手机",
-                    "配对窗口可能已经过期，请在电脑上重新发起配对后再扫码"));
-        } else if (configured || busy) {
+            if ("code".equals(lastAttempt)) {
+                card.addView(cardHeader(R.drawable.ic_alert, p.dangerContainer, p.danger, "配对码不正确或已过期",
+                        "请核对电脑配对窗口里的 6 位数字。窗口关闭或连续输错 5 次后，需要在电脑上重新发起配对"));
+                // 每次被拒绝只清空一次，方便直接重输
+                if (codeInput != null && !"code".equals(rejectedFor)) {
+                    codeInput.setText("");
+                    codeInput.requestFocus();
+                }
+            } else {
+                card.addView(cardHeader(R.drawable.ic_alert, p.dangerContainer, p.danger, "电脑没有接受这部手机",
+                        "配对窗口可能已经过期，请在电脑上重新发起配对后再扫码或输入配对码"));
+            }
+            rejectedFor = lastAttempt;
+        } else if ((configured && !"rejected".equals(linkState)) || busy) {
             card = ui.card();
             String address = link != null ? link.optString("endpoint").replace("nl+tcp://", "") : "";
             LinearLayout row = cardHeader(R.drawable.ic_computer, p.accentContainer, p.onAccentContainer, "正在连接电脑", address);
@@ -348,20 +395,46 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             dynamic.addView(card, Ui.fill());
         }
         addError();
+        if (!"rejected".equals(linkState)) {
+            rejectedFor = null;
+        }
         if (online) {
             setPrimary("完成", true);
             setSecondary(null);
+            finder.cancel();
         } else {
-            setPrimary("扫码连接", !busy);
             setSecondary(single ? "返回" : "稍后再连接");
         }
-        // 已连上就不需要扫码或手动填写
+        updateConnectPrimary();
+        // 已连上就不需要扫码或输入配对码
         if (scanCard != null) {
             scanCard.setVisibility(online ? View.GONE : View.VISIBLE);
         }
-        if (manualForm != null) {
-            manualForm.setVisibility(online ? View.GONE : View.VISIBLE);
+        if (codeForm != null) {
+            codeForm.setVisibility(online ? View.GONE : View.VISIBLE);
         }
+    }
+
+    private boolean linkOnline() {
+        JSONObject link = state != null ? state.optJSONObject("link") : null;
+        return link != null && "online".equals(link.optString("state"));
+    }
+
+    /** 底部主按钮：展开配对码时是"配对"（填满 6 位才可用），否则是"扫码连接"。 */
+    private void updateConnectPrimary() {
+        if (step != STEP_CONNECT || linkOnline()) {
+            return;
+        }
+        if (codeExpanded && codeInput != null) {
+            setPrimary("配对", !busy && codeReady());
+        } else {
+            setPrimary("扫码连接", !busy);
+        }
+    }
+
+    private boolean codeReady() {
+        return codeInput != null && codeInput.length() == 6 && addressInput != null
+                && addressInput.getText().toString().trim().length() > 0;
     }
 
     /** 扫码入口：整张卡片可点，最显眼的连接方式。 */
@@ -385,8 +458,8 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         return card;
     }
 
-    /** 手动填写：默认折叠，扫码不便时展开。 */
-    private View buildManualForm() {
+    /** 配对码：电脑配对窗口下方的 6 位数字；地址自动查找，找不到时照窗口里显示的地址填写。 */
+    private View buildCodeForm() {
         Palette p = ui.palette;
         LinearLayout card = ui.card();
         card.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(8));
@@ -395,36 +468,142 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         header.setBackground(ui.pressable(0, 14));
         header.setClickable(true);
         header.addView(ui.icon(R.drawable.ic_keyboard, 22, p.textSecondary));
-        header.addView(ui.text("手动输入地址和连接码", 16, p.text, false), ui.start(Ui.weight(), 14));
+        LinearLayout headerTexts = ui.column();
+        headerTexts.addView(ui.text("输入配对码", 16, p.text, false));
+        headerTexts.addView(ui.caption(PcFinder.isEmulator() ? "模拟器无法扫码时使用" : "无法扫码时使用"), ui.top(Ui.fill(), 2));
+        header.addView(headerTexts, ui.start(Ui.weight(), 14));
         android.widget.ImageView chevron = ui.icon(R.drawable.ic_chevron_right, 20, p.textTertiary);
-        chevron.setRotation(manualExpanded ? 270 : 90);
+        chevron.setRotation(codeExpanded ? 270 : 90);
         header.addView(chevron);
         card.addView(header, Ui.fill());
 
-        manualBody = ui.column();
-        TextView hint = ui.caption("配对窗口中显示，例如 192.168.1.10:47100");
-        manualBody.addView(hint, ui.top(Ui.fill(), 4));
-        endpointInput = input("电脑地址", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        tokenInput = input("连接码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        manualBody.addView(endpointInput, ui.top(Ui.fill(), 14));
-        manualBody.addView(tokenInput, ui.top(Ui.fill(), 10));
-        LinearLayout actions = ui.row();
-        actions.setGravity(android.view.Gravity.END);
-        actions.addView(ui.button("连接", Ui.ButtonStyle.TONAL, v -> connect()));
-        manualBody.addView(actions, ui.top(Ui.fill(), 14));
-        manualBody.setPadding(0, 0, 0, ui.dp(12));
-        manualBody.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
-        card.addView(manualBody, Ui.fill());
+        codeBody = ui.column();
+        codeInput = input("······", InputType.TYPE_CLASS_NUMBER);
+        codeInput.setFilters(new InputFilter[] {new InputFilter.LengthFilter(6)});
+        codeInput.setTextSize(28);
+        codeInput.setLetterSpacing(0.5f);
+        codeInput.setGravity(Gravity.CENTER);
+        codeInput.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        codeInput.setContentDescription("6 位配对码");
+        codeBody.addView(codeInput, ui.top(Ui.fill(), 6));
+        TextView codeHint = ui.caption("电脑配对窗口下方的 6 位数字，5 分钟内有效");
+        codeHint.setTextColor(p.textTertiary);
+        codeBody.addView(codeHint, ui.top(Ui.fill(), 8));
 
-        header.setOnClickListener(v -> {
-            manualExpanded = !manualExpanded;
-            manualBody.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
-            chevron.animate().rotation(manualExpanded ? 270 : 90).setDuration(150).start();
-            if (manualExpanded) {
-                endpointInput.requestFocus();
+        LinearLayout addressHeader = ui.row();
+        addressHeader.addView(ui.text("电脑地址", 14, p.textSecondary, true), Ui.weight());
+        findStatus = ui.caption("");
+        addressHeader.addView(findStatus, ui.start(Ui.wrap(), 8));
+        codeBody.addView(addressHeader, ui.top(Ui.fill(), 18));
+        addressInput = input("例如 192.168.1.10:47100", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        codeBody.addView(addressInput, ui.top(Ui.fill(), 8));
+        foundRow = ui.row();
+        foundRow.setVisibility(View.GONE);
+        codeBody.addView(foundRow, ui.top(Ui.fill(), 8));
+        codeBody.setPadding(0, 0, 0, ui.dp(12));
+        codeBody.setVisibility(codeExpanded ? View.VISIBLE : View.GONE);
+        card.addView(codeBody, Ui.fill());
+
+        codeInput.addTextChangedListener(new SimpleWatcher(() -> {
+            updateConnectPrimary();
+            // 填满 6 位且已经有地址：直接配对，不必再点按钮
+            if (codeInput.length() == 6 && codeReady() && !busy) {
+                submitCode();
             }
+        }));
+        addressInput.addTextChangedListener(new SimpleWatcher(() -> {
+            if (addressInput.hasFocus()) {
+                addressEdited = true;
+            }
+            updateConnectPrimary();
+        }));
+        header.setOnClickListener(v -> {
+            codeExpanded = !codeExpanded;
+            codeBody.setVisibility(codeExpanded ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(codeExpanded ? 270 : 90).setDuration(150).start();
+            if (codeExpanded) {
+                codeInput.requestFocus();
+                if (!addressEdited && addressInput.length() == 0) {
+                    startFinding();
+                }
+            }
+            updateConnectPrimary();
         });
         return card;
+    }
+
+    /** 在局域网（以及模拟器的宿主机）上找开着配对端口的电脑，找到后自动填入地址。 */
+    private void startFinding() {
+        if (findStatus == null) {
+            return;
+        }
+        findStatus.setText("正在查找电脑…");
+        findStatus.setTextColor(ui.palette.textTertiary);
+        foundRow.removeAllViews();
+        foundRow.setVisibility(View.GONE);
+        finder.start(lastHost(), new PcFinder.Listener() {
+            private int count;
+
+            @Override
+            public void onFound(String address) {
+                if (addressInput == null) {
+                    return;
+                }
+                count++;
+                if (count == 1 && !addressEdited) {
+                    addressInput.setText(address);
+                    updateConnectPrimary();
+                }
+                findStatus.setText(count == 1 ? "已找到电脑" : "找到 " + count + " 台电脑");
+                findStatus.setTextColor(ui.palette.success);
+                // 多台电脑时列出来，点一下切换
+                TextView chip = ui.pill(address, ui.palette.surfaceHigh, ui.palette.text);
+                chip.setClickable(true);
+                chip.setOnClickListener(v -> {
+                    addressInput.setText(address);
+                    addressEdited = true;
+                    updateConnectPrimary();
+                });
+                foundRow.addView(chip, foundRow.getChildCount() == 0 ? Ui.wrap() : ui.start(Ui.wrap(), 8));
+                foundRow.setVisibility(count > 1 ? View.VISIBLE : View.GONE);
+            }
+
+            @Override
+            public void onFinished(java.util.List<String> found) {
+                if (findStatus != null && found.isEmpty()) {
+                    findStatus.setText("没有自动找到，请照配对窗口里的地址填写");
+                    findStatus.setTextColor(ui.palette.warning);
+                }
+            }
+        });
+    }
+
+    /** 上次连接的电脑主机名或 IP，优先试它。 */
+    private String lastHost() {
+        JSONObject link = state != null ? state.optJSONObject("link") : null;
+        String endpoint = link != null ? link.optString("endpoint", "") : "";
+        String address = endpoint.replace("nl+tcp://", "");
+        int colon = address.lastIndexOf(':');
+        return colon > 0 ? address.substring(0, colon) : null;
+    }
+
+    private static final class SimpleWatcher implements TextWatcher {
+        private final Runnable onChange;
+
+        SimpleWatcher(Runnable onChange) {
+            this.onChange = onChange;
+        }
+
+        @Override
+        public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+
+        @Override
+        public void onTextChanged(CharSequence text, int start, int before, int count) {}
+
+        @Override
+        public void afterTextChanged(Editable text) {
+            onChange.run();
+        }
     }
 
     private EditText input(String hint, int type) {
@@ -552,7 +731,11 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
                     finishOnboarding();
                     return;
                 }
-                openScanner();
+                if (codeExpanded && codeInput != null) {
+                    submitCode();
+                } else {
+                    openScanner();
+                }
             }
         }
     }
@@ -587,20 +770,25 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             } else {
                 pendingPairing = pairing; // 后台服务尚未连上：拿到第一份状态后再连接
             }
-        } else if (resultCode == ScannerActivity.RESULT_MANUAL && manualBody != null && !manualExpanded) {
-            manualExpanded = true;
-            manualBody.setVisibility(View.VISIBLE);
-            endpointInput.requestFocus();
+        } else if (resultCode == ScannerActivity.RESULT_MANUAL && codeBody != null && !codeExpanded) {
+            codeExpanded = true;
+            codeBody.setVisibility(View.VISIBLE);
+            codeInput.requestFocus();
+            if (!addressEdited && addressInput.length() == 0) {
+                startFinding();
+            }
+            updateConnectPrimary();
         }
     }
 
-    /** 配对窗口的二维码：目前用其中的第一个端点与一次性令牌连接（Noise 配对落地后改为完整的配对握手）。 */
+    /** 配对窗口的二维码：试连其中的各个端点，用最先连通的那个与一次性令牌配对（Noise 配对落地后改为完整的配对握手）。 */
     private void connectPairing(PairingUri pairing) {
         busy = true;
         error = null;
+        lastAttempt = "scan";
         dynamicKey = null;
         render();
-        client.call(service -> service.connectPc(pairing.endpoints.get(0), pairing.token), result -> {
+        client.call(service -> service.pairPc(PcFinder.firstReachable(pairing.endpoints), pairing.token), result -> {
             busy = false;
             if (!result.optBoolean("ok")) {
                 JSONObject failure = result.optJSONObject("error");
@@ -611,21 +799,39 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         });
     }
 
-    private void connect() {
-        String address = endpointInput.getText().toString().trim();
-        String token = tokenInput.getText().toString().trim();
-        if (address.isEmpty() || token.isEmpty()) {
-            error = "请填写电脑地址和连接码";
+    private void submitCode() {
+        if (busy || codeInput == null) {
+            return;
+        }
+        String code = codeInput.getText().toString().trim();
+        String address = addressInput.getText().toString().trim();
+        if (!code.matches("\\d{6}")) {
+            error = "请输入电脑配对窗口里的 6 位配对码";
             dynamicKey = null;
             render();
             return;
         }
-        String endpoint = address.startsWith("nl+tcp://") ? address : "nl+tcp://" + address;
+        if (address.isEmpty()) {
+            error = "请填写电脑地址（配对窗口里显示，例如 192.168.1.10:47100）";
+            dynamicKey = null;
+            render();
+            return;
+        }
+        if (address.startsWith("nl+tcp://")) {
+            address = address.substring("nl+tcp://".length());
+        }
+        if (address.lastIndexOf(':') <= address.lastIndexOf(']')) {
+            address = address + ":" + PcFinder.DEFAULT_PORT; // 没写端口时用默认端口
+        }
+        String endpoint = "nl+tcp://" + address;
+        finder.cancel();
         busy = true;
         error = null;
+        lastAttempt = "code";
+        rejectedFor = null;
         dynamicKey = null;
         render();
-        client.call(service -> service.connectPc(endpoint, token), result -> {
+        client.call(service -> service.pairPc(endpoint, code), result -> {
             busy = false;
             if (!result.optBoolean("ok")) {
                 JSONObject failure = result.optJSONObject("error");

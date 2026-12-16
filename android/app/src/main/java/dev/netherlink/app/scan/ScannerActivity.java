@@ -56,7 +56,7 @@ import dev.netherlink.app.ui.Palette;
 import dev.netherlink.app.ui.Ui;
 
 /**
- * 扫描 PC 配对窗口中的二维码。返回 RESULT_OK + EXTRA_RESULT（配对 URI）；用户选择手动输入时返回 RESULT_MANUAL。
+ * 扫描 PC 配对窗口中的二维码。返回 RESULT_OK + EXTRA_RESULT（配对 URI）；用户选择输入配对码时返回 RESULT_MANUAL。
  * 相机用平台的 Camera2，解码器见 QrDecoderLoader（不引入 AndroidX，不把 zxing 放进主 dex）。
  */
 public final class ScannerActivity extends dev.netherlink.app.NlActivity {
@@ -178,7 +178,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
         actions.setGravity(Gravity.CENTER);
         torchButton = chip(R.drawable.ic_flash, "手电筒", v -> toggleTorch());
         actions.addView(torchButton);
-        TextView manual = chip(R.drawable.ic_keyboard, "手动输入", v -> {
+        TextView manual = chip(R.drawable.ic_keyboard, "输入配对码", v -> {
             setResult(RESULT_MANUAL);
             finish();
         });
@@ -259,7 +259,7 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
                 cameraId = manager.getCameraIdList()[0];
             }
             if (cameraId == null) {
-                hint.setText("这部手机没有可用的相机，请使用手动输入");
+                hint.setText("这部手机没有可用的相机，请输入配对码");
                 return;
             }
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
@@ -291,11 +291,11 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
                 public void onError(CameraDevice device, int error) {
                     device.close();
                     camera = null;
-                    main.post(() -> hint.setText("相机被占用或出错，请稍后重试，或使用手动输入"));
+                    main.post(() -> hint.setText("相机被占用或出错，请稍后重试，或输入配对码"));
                 }
             }, cameraHandler);
         } catch (CameraAccessException | SecurityException error) {
-            hint.setText("无法打开相机，请使用手动输入");
+            hint.setText("无法打开相机，请输入配对码");
         }
     }
 
@@ -331,11 +331,11 @@ public final class ScannerActivity extends dev.netherlink.app.NlActivity {
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession failed) {
-                    main.post(() -> hint.setText("相机初始化失败，请使用手动输入"));
+                    main.post(() -> hint.setText("相机初始化失败，请输入配对码"));
                 }
             }, cameraHandler);
         } catch (CameraAccessException | IllegalStateException error) {
-            main.post(() -> hint.setText("相机初始化失败，请使用手动输入"));
+            main.post(() -> hint.setText("相机初始化失败，请输入配对码"));
         }
     }
 

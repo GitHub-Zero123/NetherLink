@@ -20,6 +20,7 @@
 #include <future>
 #include <map>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -358,6 +359,98 @@ void sameDeviceReplacesOldConnection() {
     CHECK(tablet.ok() && tablet.value()["from"] == "tablet");
 }
 
+// ---- 配对码 --------------------------------------------------------------
+
+void pairingCodeIssuesLongTermToken() {
+    PcSide pc("");
+    std::vector<std::string> paired;
+    std::vector<std::string> closed;
+    pc.io.call([&] {
+        pc.hub->setOnPaired([&](const json&, const std::string& token) { paired.push_back(token); });
+        pc.hub->setOnPairingClosed([&](const std::string& reason) { closed.push_back(reason); });
+        nl::host::PairingOffer offer;
+        offer.code = "482193";
+        return pc.hub->openPairing(offer).ok();
+    });
+    CHECK(pc.status()["pairing"].value("open", false));
+
+    std::string issued;
+    {
+        DeviceSide device(pc.endpoint, "482193", "phone");
+        CHECK(waitUntil([&] { return device.state() == "online"; }));
+        auto token = device.io.call([&] { return device.link->takeIssuedToken(); });
+        CHECK(token.has_value() && token->size() == 32);
+        issued = token.value_or("");
+        CHECK(!device.io.call([&] { return device.link->takeIssuedToken(); }).has_value()); // 只返回一次
+    }
+    CHECK(waitUntil([&] { return pc.io.call([&] { return paired.size() == 1 && closed.size() == 1; }); }));
+    CHECK(pc.io.call([&] { return paired.front() == issued && closed.front() == "paired"; }));
+    CHECK(!pc.status()["pairing"].value("open", true));
+
+    // 之后用长期凭据重连；配对码随窗口关闭而失效
+    DeviceSide again(pc.endpoint, issued, "phone");
+    CHECK(waitUntil([&] { return again.state() == "online"; }));
+    DeviceSide stale(pc.endpoint, "482193", "tablet");
+    CHECK(waitUntil([&] { return stale.state() == "rejected"; }));
+}
+
+void wrongPairingCodesCloseTheWindow() {
+    PcSide pc("");
+    std::string closedReason;
+    pc.io.call([&] {
+        pc.hub->setOnPairingClosed([&](const std::string& reason) { closedReason = reason; });
+        nl::host::PairingOffer offer;
+        offer.code        = "111111";
+        offer.maxAttempts = 2;
+        return pc.hub->openPairing(offer).ok();
+    });
+    {
+        DeviceSide first(pc.endpoint, "000000", "a");
+        CHECK(waitUntil([&] { return first.state() == "rejected"; }));
+        CHECK(first.status()["last_error"].value("code", "") == "device_not_paired");
+    }
+    {
+        DeviceSide second(pc.endpoint, "000001", "b");
+        CHECK(waitUntil([&] { return second.state() == "rejected"; }));
+    }
+    CHECK(waitUntil([&] { return pc.io.call([&] { return closedReason == "too_many_attempts"; }); }));
+    DeviceSide right(pc.endpoint, "111111", "c"); // 窗口已关闭：正确的码也不再接受
+    CHECK(waitUntil([&] { return right.state() == "rejected"; }));
+}
+
+// 手机上残留的旧长期凭据（不是 6 位数字）被拒绝，但不消耗配对窗口的尝试次数
+void staleTokensDoNotUsePairingAttempts() {
+    PcSide pc("");
+    pc.io.call([&] {
+        nl::host::PairingOffer offer;
+        offer.code        = "111111";
+        offer.maxAttempts = 1;
+        return pc.hub->openPairing(offer).ok();
+    });
+    for (int round = 0; round < 3; ++round) {
+        DeviceSide stale(pc.endpoint, "87c50b61bc2b62789f4571fecc1dbe95", "old" + std::to_string(round));
+        CHECK(waitUntil([&] { return stale.state() == "rejected"; }));
+    }
+    CHECK(pc.status()["pairing"].value("open", false));
+    CHECK(pc.status()["pairing"].value("failures", -1) == 0);
+    DeviceSide right(pc.endpoint, "111111", "phone");
+    CHECK(waitUntil([&] { return right.state() == "online"; }));
+}
+
+void pairingWindowExpires() {
+    PcSide pc("");
+    pc.io.call([&] {
+        nl::host::PairingOffer offer;
+        offer.oneTimeToken = "0123456789abcdef";
+        offer.duration     = std::chrono::seconds(1);
+        return pc.hub->openPairing(offer).ok();
+    });
+    std::this_thread::sleep_for(1300ms);
+    CHECK(!pc.status()["pairing"].value("open", true));
+    DeviceSide late(pc.endpoint, "0123456789abcdef", "phone");
+    CHECK(waitUntil([&] { return late.state() == "rejected"; }));
+}
+
 // ---- 完整链：PC → agent → RuntimeHub → 游戏内运行时 -------------------------
 
 void execReachesTheRuntime() {
@@ -441,6 +534,10 @@ int main() {
     silentClientIsDropped();
     reconnectsAfterPcRestart();
     sameDeviceReplacesOldConnection();
+    pairingCodeIssuesLongTermToken();
+    wrongPairingCodesCloseTheWindow();
+    staleTokensDoNotUsePairingAttempts();
+    pairingWindowExpires();
     execReachesTheRuntime();
     return nl::test::finish("link_session_tests");
 }

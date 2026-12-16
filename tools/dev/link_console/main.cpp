@@ -3,6 +3,11 @@
 // 在 PC 上监听，等设备拨入并完成握手，然后依次执行动作，每个动作在 stdout 输出一行 JSON：
 //
 //   nl_link_console --listen nl+tcp://127.0.0.1:47100 --token <hex> [--wait 120] [--timeout 30] <action>...
+//   nl_link_console --pair [--listen nl+tcp://0.0.0.0:47100] [--store <file>] <action>...
+//
+// --pair：打开 5 分钟的配对窗口，弹出配对窗口（6 位配对码 + 二维码），手机扫码或输入配对码即可配对。
+//   配对成功后 PC 发放长期凭据，保存在 --store（默认 %LOCALAPPDATA%\NetherLink\console-trusted.json），
+//   之后不带 --pair 启动时，已配对的手机直接用它重连。--pair 时默认监听 0.0.0.0:47100（局域网与模拟器都可达）。
 //
 // 动作：
 //   status                    agent.status
@@ -21,12 +26,23 @@
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
+#include "netherlink/ui/pairing_window.hpp"
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+#endif
+
 #include <asio.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -64,8 +80,89 @@ void emit(const json& line) {
     std::cout << line.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
 }
 
+/** 本机可用的局域网 IPv4 地址（排除回环与链路本地地址）。 */
+// 本机可供手机连接的 IPv4 地址，最可能连得上的排在前面（配对窗口显示第一个）：
+// 有默认网关的物理网卡（以太网 / Wi-Fi）上的私有地址优先；Hyper-V / WSL 之类没有网关的虚拟网卡靠后；
+// 198.18.0.0/15（代理软件 TUN 模式常用的保留段）手机永远连不上，直接去掉。
+std::vector<std::string> lanAddresses() {
+    std::vector<std::string> result;
+#ifdef _WIN32
+    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG size = 16 * 1024;
+    std::vector<unsigned char> buffer(size);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(size);
+        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    }
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) {
+        return result;
+    }
+    std::vector<std::pair<int, std::string>> ranked;
+    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        const bool physical = adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211;
+        const bool gateway  = adapter->FirstGatewayAddress != nullptr;
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
+            const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+            const auto  value   = ntohl(address->sin_addr.s_addr);
+            const auto  a = value >> 24;
+            const auto  b = (value >> 16) & 0xFF;
+            if (a == 127 || (a == 169 && b == 254) || (a == 198 && (b == 18 || b == 19))) {
+                continue;
+            }
+            const bool privateRange = a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+            char text[INET_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET, &address->sin_addr, text, sizeof text);
+            ranked.emplace_back((gateway ? 4 : 0) + (physical ? 2 : 0) + (privateRange ? 1 : 0), text);
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
+    for (auto& entry : ranked) {
+        result.push_back(std::move(entry.second));
+    }
+#endif
+    return result;
+}
+
+std::string randomCode() {
+    std::random_device                  device;
+    std::uniform_int_distribution<int>  digit(0, 9);
+    std::string                         code;
+    for (int index = 0; index < 6; ++index) {
+        code.push_back(static_cast<char>('0' + digit(device)));
+    }
+    return code;
+}
+
+std::filesystem::path defaultStore() {
+    const char* base = std::getenv("LOCALAPPDATA");
+    return std::filesystem::path(base != nullptr ? base : ".") / "NetherLink" / "console-trusted.json";
+}
+
+json loadStore(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return json::array();
+    }
+    auto value = json::parse(file, nullptr, false);
+    return value.is_array() ? value : json::array();
+}
+
+void saveStore(const std::filesystem::path& path, const json& entries) {
+    std::error_code ignored;
+    std::filesystem::create_directories(path.parent_path(), ignored);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file << entries.dump(2);
+}
+
 struct Options {
     std::string              listen = "nl+tcp://127.0.0.1:47100";
+    bool                     listenGiven = false;
+    bool                     pair = false;
+    std::string              store;
     std::string              token;
     std::string              device;
     int                      waitSeconds    = 120;
@@ -74,8 +171,8 @@ struct Options {
 };
 
 int usage() {
-    std::cerr << "usage: nl_link_console [--listen <nl+tcp://ip:port>] [--token <hex>] [-d <device>] [--wait <s>] "
-                 "[--timeout <s>] [action...]\n"
+    std::cerr << "usage: nl_link_console [--pair] [--listen <nl+tcp://ip:port>] [--token <hex>] [--store <file>] "
+                 "[-d <device>] [--wait <s>] [--timeout <s>] [action...]\n"
                  "actions: status | ping | devices | exec:<side>:<code> | file:<side>:<path> | sleep:<ms>\n";
     return 2;
 }
@@ -103,11 +200,18 @@ public:
             return 2;
         }
         registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
+        storePath_ = options_.store.empty() ? defaultStore() : std::filesystem::path(options_.store);
+        trusted_   = loadStore(storePath_);
         nl::host::DeviceHubOptions hubOptions;
         hubOptions.listen = endpoint.value();
         hubOptions.token  = options_.token;
+        for (const auto& entry : trusted_) {
+            if (entry.is_object() && entry.contains("token") && entry["token"].is_string()) {
+                hubOptions.trustedTokens.push_back(entry["token"].get<std::string>());
+            }
+        }
         hubOptions.pcId   = "dev-console";
-        hubOptions.pcName = "nl_link_console";
+        hubOptions.pcName = computerName(); // 手机上显示"已连接 <计算机名>"
         hub_              = nl::host::DeviceHub::create(io_, *registry_, std::move(hubOptions));
         auto online       = std::make_shared<std::promise<json>>();
         auto onlineFuture = online->get_future();
@@ -124,8 +228,13 @@ public:
             return 3;
         }
         thread_ = std::thread([this] { io_.run(); });
-        std::cerr << "listening on " << nl::link::toUri(started.value()) << " token " << options_.token << '\n';
-        emit({{"event", "listening"}, {"endpoint", nl::link::toUri(started.value())}});
+        if (!options_.token.empty()) {
+            std::cerr << "listening on " << nl::link::toUri(started.value()) << " token " << options_.token << '\n';
+        }
+        emit({{"event", "listening"}, {"endpoint", nl::link::toUri(started.value())}, {"trusted_devices", trusted_.size()}});
+        if (options_.pair) {
+            startPairing(started.value());
+        }
 
         if (onlineFuture.wait_for(std::chrono::seconds(options_.waitSeconds)) != std::future_status::ready) {
             emit({{"event", "no_device"}, {"waited_s", options_.waitSeconds}});
@@ -143,6 +252,98 @@ public:
     }
 
 private:
+    /** 打开配对窗口：6 位配对码 + 二维码（一次性令牌），成功后保存发放的长期凭据。 */
+    void startPairing(const nl::link::Endpoint& listening) {
+        const auto code = randomCode();
+        const auto oneTime = randomHex(8);
+        const auto port = std::to_string(listening.port);
+        std::vector<std::string> hosts;
+        if (listening.host == "0.0.0.0") {
+            hosts = lanAddresses();
+        } else if (listening.host != "127.0.0.1") {
+            hosts.push_back(listening.host);
+        }
+        hosts.push_back("10.0.2.2"); // Android Studio 模拟器访问宿主机的地址（宿主回环）
+        std::string uri = "netherlink://pair?v=1";
+        for (const auto& host : hosts) {
+            uri += "&ep=nl%2Btcp://" + host + ":" + port;
+        }
+        uri += "&ot=" + oneTime;
+        const auto address = hosts.front() + ":" + port;
+
+        auto opened = std::make_shared<std::promise<nl::Result<void>>>();
+        asio::post(io_, [this, code, oneTime, opened] {
+            hub_->setOnPaired([this](const json& device, const std::string& token) {
+                trusted_.push_back({{"token", token}, {"device_id", device.value("id", "")},
+                                    {"name", device.value("name", "")},
+                                    {"paired_at", std::chrono::duration_cast<std::chrono::seconds>(
+                                                      std::chrono::system_clock::now().time_since_epoch()).count()}});
+                saveStore(storePath_, trusted_);
+                emit({{"event", "paired"}, {"device", device}, {"store", storePath_.string()}});
+                updateWindow(nl::ui::PairingState::paired, device.value("name", ""));
+            });
+            hub_->setOnPairingClosed([this](const std::string& reason) {
+                emit({{"event", "pairing_closed"}, {"reason", reason}});
+                if (reason != "paired") {
+                    updateWindow(nl::ui::PairingState::expired, "");
+                }
+            });
+            nl::host::PairingOffer offer;
+            offer.code         = code;
+            offer.oneTimeToken = oneTime;
+            opened->set_value(hub_->openPairing(offer));
+        });
+        auto result = opened->get_future().get();
+        if (!result) {
+            emit({{"event", "pairing_failed"}, {"error", errorJson(result.error())}});
+            return;
+        }
+        emit({{"event", "pairing"}, {"code", code}, {"addresses", hosts}, {"port", listening.port}, {"uri", uri},
+              {"expires_in_s", 300}});
+        std::cerr << "pairing code " << code << " (valid for 5 minutes)\n";
+#ifdef _WIN32
+        view_.pcName    = computerName();
+        view_.address   = address;
+        view_.code      = code;
+        view_.pairUri   = uri;
+        view_.remaining = std::chrono::seconds(300);
+        auto window = nl::ui::PairingWindow::open(view_, nl::ui::Theme::system, [this] {
+            asio::post(io_, [this] { hub_->closePairing(); });
+        });
+        if (window) {
+            window_ = std::move(window).value();
+        } else {
+            emit({{"event", "pairing_window_unavailable"}, {"error", errorJson(window.error())}});
+        }
+#endif
+    }
+
+    void updateWindow([[maybe_unused]] nl::ui::PairingState state, [[maybe_unused]] const std::string& deviceName) {
+#ifdef _WIN32
+        if (window_) {
+            view_.state      = state;
+            view_.deviceName = deviceName;
+            window_->update(view_);
+        }
+#endif
+    }
+
+    static std::string computerName() {
+#ifndef _WIN32
+        return "PC";
+#else
+        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD   size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (!GetComputerNameW(buffer, &size)) {
+            return "PC";
+        }
+        const int length = WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(size), nullptr, 0, nullptr, nullptr);
+        std::string out(static_cast<std::size_t>(length), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(size), out.data(), length, nullptr, nullptr);
+        return out;
+#endif
+    }
+
     json call(const std::string& method, json params, const std::chrono::milliseconds timeout) {
         auto promise = std::make_shared<std::promise<json>>();
         auto future  = promise->get_future();
@@ -229,6 +430,12 @@ private:
     }
 
     Options                                                      options_;
+    std::filesystem::path                                        storePath_;
+    json                                                         trusted_ = json::array();
+#ifdef _WIN32
+    nl::ui::PairingView                                          view_;
+    std::unique_ptr<nl::ui::PairingWindow>                       window_;
+#endif
     asio::io_context                                             io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::unique_ptr<nl::link::TransportRegistry>                 registry_;
@@ -244,7 +451,12 @@ int main(int argc, char** argv) {
         const std::string arg = argv[index];
         auto next = [&]() -> std::string { return index + 1 < argc ? argv[++index] : std::string{}; };
         if (arg == "--listen") {
-            options.listen = next();
+            options.listen      = next();
+            options.listenGiven = true;
+        } else if (arg == "--pair") {
+            options.pair = true;
+        } else if (arg == "--store") {
+            options.store = next();
         } else if (arg == "--token") {
             options.token = next();
         } else if (arg == "-d" || arg == "--device") {
@@ -259,8 +471,11 @@ int main(int argc, char** argv) {
             options.actions.push_back(arg);
         }
     }
-    if (options.token.empty()) {
-        options.token = randomHex(16);
+    if (options.pair && !options.listenGiven) {
+        options.listen = "nl+tcp://0.0.0.0:47100"; // 局域网与模拟器（10.0.2.2 → 宿主回环）都可达
+    }
+    if (options.token.empty() && !options.pair) {
+        options.token = randomHex(16); // 不配对时沿用开发用的固定令牌
     }
     Console console(std::move(options));
     return console.run();

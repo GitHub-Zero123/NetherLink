@@ -9,6 +9,7 @@ import java.io.File;
  */
 public final class AgentPrefs {
     private static final String BOOT_SEEN = "agent/boot-seen";
+    private static final String CONSOLE = "agent/console-enabled";
 
     private AgentPrefs() {}
 
@@ -19,5 +20,19 @@ public final class AgentPrefs {
 
     public static boolean bootSeen(Context context) {
         return new File(context.getFilesDir(), BOOT_SEEN).isFile();
+    }
+
+    /** 悬浮控制台（用户调试路线，design.md §16）是否开启；agent 重启后保持。 */
+    static boolean consoleEnabled(Context context) {
+        return new File(context.getFilesDir(), CONSOLE).isFile();
+    }
+
+    static void setConsoleEnabled(Context context, boolean enabled) {
+        File file = new File(context.getFilesDir(), CONSOLE);
+        if (enabled) {
+            AgentController.write(file, String.valueOf(System.currentTimeMillis()));
+        } else if (file.isFile() && !file.delete()) {
+            android.util.Log.w("NetherLink", "cannot clear console flag");
+        }
     }
 }

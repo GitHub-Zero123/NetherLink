@@ -28,7 +28,8 @@ import dev.netherlink.runtime.DevRuntime;
 /**
  * 主页（待命页）：电脑连接、游戏状态、就绪条件。所有状态来自 agent 的推送，界面只展示和转发操作。
  *
- * 打开 App 绝不自动启动游戏：游戏的启动与关闭由 AI（经 agent）发起，这里的按钮只用于手动排查。
+ * 打开 App 绝不自动启动游戏。两条路线：AI 路线的游戏由电脑上的 AI（经 agent）启动和关闭，这里只能停止；
+ * 用户调试路线由"开发者调试"卡片启动原版 dev 应用，配合悬浮控制台（design.md §16）。
  * 保持在前台时，从这里启动游戏属于前台启动，不受 Android 10+ 后台启动限制；屏幕常亮。
  */
 public final class LauncherActivity extends NlActivity implements AgentClient.Observer {
@@ -46,6 +47,8 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
 
     private LinearLayout pcCard;
     private LinearLayout gameCard;
+    private LinearLayout debugCard;
+    private String debugKey;
     private LinearLayout readinessCard;
     private TextView footer;
     private TextView pcSubtitle;
@@ -161,9 +164,11 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
 
         pcCard = ui.card();
         gameCard = ui.card();
+        debugCard = ui.card();
         readinessCard = ui.card();
         root.addView(pcCard, ui.top(Ui.fill(), 16));
         root.addView(gameCard, ui.top(Ui.fill(), 12));
+        root.addView(debugCard, ui.top(Ui.fill(), 12));
         root.addView(readinessCard, ui.top(Ui.fill(), 12));
 
         footer = ui.caption("");
@@ -181,6 +186,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         row.addView(ui.body("正在连接后台服务…"), ui.start(Ui.wrap(), 12));
         pcCard.addView(row);
         gameCard.setVisibility(View.GONE);
+        debugCard.setVisibility(View.GONE);
         readinessCard.setVisibility(View.GONE);
     }
 
@@ -190,9 +196,11 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
     public void onState(JSONObject next) {
         state = next;
         gameCard.setVisibility(View.VISIBLE);
+        debugCard.setVisibility(View.VISIBLE);
         readinessCard.setVisibility(View.VISIBLE);
         renderPc(next.optJSONObject("link"));
         renderGame(next.optJSONObject("game"), next.optJSONObject("runtime"));
+        renderDebug(next.optJSONObject("console"), next.optJSONObject("runtime"), next.optJSONObject("game"));
         renderReadiness(next.optJSONArray("readiness"), next.optJSONObject("runtime"));
         JSONObject agent = next.optJSONObject("agent");
         if (agent != null) {
@@ -245,11 +253,11 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         pcCard.addView(header(R.drawable.ic_computer, badgeBg, badgeFg, "电脑", title, pcSubtitle, pill));
 
         if (!configured) {
-            TextView hint = ui.body("在电脑上让 AI 运行 nlk pair，扫描弹出窗口里的二维码。之后手机会自动连接，不需要再操作。");
+            TextView hint = ui.body("在电脑上让 AI 运行 nlk pair，扫描弹出窗口里的二维码，或输入窗口下方的配对码。之后手机会自动连接，不需要再操作。");
             pcCard.addView(hint, ui.top(Ui.fill(), 16));
             pcCard.addView(scanActions("扫码连接"), ui.top(Ui.fill(), 16));
         } else if ("rejected".equals(linkState)) {
-            pcCard.addView(ui.body("这台电脑不再认可这部手机。请在电脑上重新发起配对，然后扫码。"), ui.top(Ui.fill(), 16));
+            pcCard.addView(ui.body("这台电脑不再认可这部手机。请在电脑上重新发起配对，然后扫码或输入配对码。"), ui.top(Ui.fill(), 16));
             pcCard.addView(scanActions("重新扫码"), ui.top(Ui.fill(), 16));
         } else {
             // 与游戏卡片一致：左侧说明，右侧操作
@@ -331,19 +339,113 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             return;
         }
 
+        // 这张卡片只属于 AI 路线：空闲时没有启动按钮（自己测试用下面的"开发者调试"，手动测 AI 路线在诊断页）
         LinearLayout actions = ui.row();
-        TextView note = ui.caption(running || starting ? "由电脑上的 AI 控制" : "通常由电脑上的 AI 启动和关闭");
+        TextView note = ui.caption(running || starting ? "由电脑上的 AI 控制" : "由电脑上的 AI 启动和关闭");
         note.setTextColor(p.textTertiary);
         actions.addView(note, Ui.weight());
-        TextView button;
         if (running || starting) {
-            button = ui.button("停止游戏", Ui.ButtonStyle.OUTLINED, v -> stopGame());
-        } else {
-            button = ui.button("启动游戏", Ui.ButtonStyle.TONAL, v -> launchGame());
+            TextView button = ui.button("停止游戏", Ui.ButtonStyle.OUTLINED, v -> stopGame());
+            ui.setEnabled(button, !busy);
+            actions.addView(button, ui.start(Ui.wrap(), 12));
         }
-        ui.setEnabled(button, !busy);
-        actions.addView(button, ui.start(Ui.wrap(), 12));
         gameCard.addView(actions, ui.top(Ui.fill(), 16));
+    }
+
+    /** 用户调试路线（design.md §16）：启动原版 dev 应用，悬浮控制台看日志、执行代码。 */
+    private void renderDebug(JSONObject console, JSONObject runtime, JSONObject game) {
+        if (console == null) {
+            console = new JSONObject();
+        }
+        boolean enabled = console.optBoolean("enabled");
+        boolean connected = console.optBoolean("connected");
+        boolean permission = console.optBoolean("overlay_permission");
+        boolean installed = runtime != null && runtime.optBoolean("installed");
+        String phase = game != null ? game.optString("phase", "none") : "none";
+        boolean aiActive = !"none".equals(phase) && !"exited".equals(phase) && !phase.isEmpty();
+        String key = enabled + "|" + connected + "|" + permission + "|" + installed + "|" + aiActive + "|" + console.optString("client");
+        if (key.equals(debugKey)) {
+            return;
+        }
+        debugKey = key;
+        debugCard.removeAllViews();
+        Palette p = ui.palette;
+
+        String title;
+        TextView pill = null;
+        int badgeBg = p.surfaceHigh;
+        int badgeFg = p.textSecondary;
+        if (enabled && connected) {
+            String client = console.optString("client", "");
+            title = "控制台已连接游戏";
+            pill = ui.pill("已连接", p.successContainer, p.success);
+            badgeBg = p.successContainer;
+            badgeFg = p.success;
+            if (!client.isEmpty()) {
+                title = "已连接 " + client;
+            }
+        } else if (enabled) {
+            title = "控制台已开启";
+            pill = ui.pill("等待游戏", p.accentContainer, p.onAccentContainer);
+            badgeBg = p.accentContainer;
+            badgeFg = p.onAccentContainer;
+        } else {
+            title = "自己测试 Mod";
+        }
+        TextView subtitle = ui.caption(enabled && !connected ? "在游戏里进入世界后自动连接" : "原版 dev 应用 · 悬浮控制台");
+        debugCard.addView(header(R.drawable.ic_terminal, badgeBg, badgeFg, "开发者调试", title, subtitle, pill));
+
+        if (!enabled) {
+            TextView intro = ui.body("打开手机上原版的我的世界测试版，登录开发者账号运行已发布的 Mod。悬浮控制台实时显示日志，也能在客户端或服务端执行代码。");
+            debugCard.addView(intro, ui.top(Ui.fill(), 16));
+        }
+        if (!permission) {
+            LinearLayout notice = noticeRow(R.drawable.ic_layers, p.warning, p.warningContainer, "需要允许“显示在其他应用上层”，才能显示悬浮控制台");
+            notice.setOnClickListener(v -> startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:" + getPackageName()))));
+            debugCard.addView(notice, ui.top(Ui.fill(), 16));
+        }
+
+        LinearLayout actions = ui.row();
+        if (enabled) {
+            actions.addView(ui.button("关闭控制台", Ui.ButtonStyle.OUTLINED, v -> setConsole(false)));
+        } else {
+            actions.addView(ui.button("只开控制台", Ui.ButtonStyle.TEXT, v -> setConsole(true)));
+        }
+        actions.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f)); // 占位：高度必须为 0，WRAP_CONTENT 的空 View 会撑满父布局
+        TextView launch = ui.button("启动 dev 版", Ui.ButtonStyle.FILLED, v -> launchDevApp());
+        ui.setEnabled(launch, installed && !aiActive);
+        actions.addView(launch, ui.start(Ui.wrap(), 12));
+        debugCard.addView(actions, ui.top(Ui.fill(), 16));
+        if (aiActive) {
+            TextView note = ui.caption("AI 正在使用游戏，结束后才能启动原版 dev 应用");
+            note.setTextColor(p.textTertiary);
+            debugCard.addView(note, ui.top(Ui.fill(), 8));
+        }
+    }
+
+    private void setConsole(boolean enabled) {
+        client.call(service -> service.setConsole(enabled), result -> {
+            debugKey = null;
+            if (state != null) {
+                onState(state);
+            }
+        });
+    }
+
+    /** 打开控制台，再用原版 dev 应用自己的启动入口打开它（不注入、不修改）。 */
+    private void launchDevApp() {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(dev.netherlink.runtime.DevRuntime.PACKAGE);
+        if (launch == null) {
+            new AlertDialog.Builder(this).setTitle("无法启动 dev 版")
+                    .setMessage("没有找到我的世界测试版（" + dev.netherlink.runtime.DevRuntime.PACKAGE + "）")
+                    .setPositiveButton("知道了", null).show();
+            return;
+        }
+        client.call(service -> service.setConsole(true), result -> {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+        });
     }
 
     private void renderReadiness(JSONArray items, JSONObject runtime) {
@@ -523,20 +625,6 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
 
     // ---- 操作 ----------------------------------------------------------------
 
-    private void launchGame() {
-        busy = true;
-        gameKey = null;
-        onState(state);
-        client.call(service -> service.launchGame("{}"), result -> {
-            busy = false;
-            gameKey = null;
-            if (!result.optBoolean("ok")) {
-                showError("无法启动游戏", result);
-            }
-            onState(state);
-        });
-    }
-
     private void stopGame() {
         busy = true;
         gameKey = null;
@@ -560,7 +648,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
                 .show();
     }
 
-    /** 主操作扫码，旁边是手动输入。 */
+    /** 主操作扫码，旁边是输入配对码（模拟器等无法扫码时）。 */
     private LinearLayout scanActions(String label) {
         LinearLayout row = ui.row();
         TextView scan = ui.button(label, Ui.ButtonStyle.FILLED, v -> openScanner());
@@ -573,7 +661,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             scan.setCompoundDrawablePadding(ui.dp(8));
         }
         row.addView(scan);
-        row.addView(ui.button("手动输入", Ui.ButtonStyle.TEXT, v -> openPairing(null, true)), ui.start(Ui.wrap(), 8));
+        row.addView(ui.button("输入配对码", Ui.ButtonStyle.TEXT, v -> openPairing(null, true)), ui.start(Ui.wrap(), 8));
         return row;
     }
 

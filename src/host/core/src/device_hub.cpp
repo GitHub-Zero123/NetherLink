@@ -1,5 +1,6 @@
 #include "netherlink/host/device_hub.hpp"
 
+#include "netherlink/common/bytes.hpp"
 #include "netherlink/link/rpc_link.hpp"
 
 #include <asio.hpp>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,16 @@ std::string stringField(const json& object, const char* key) {
     return found != object.end() && found->is_string() ? found->get<std::string>() : std::string{};
 }
 
+std::string randomToken() {
+    std::random_device                     device;
+    std::uniform_int_distribution<unsigned> byte(0, 255);
+    Bytes                                   bytes(16);
+    for (auto& value : bytes) {
+        value = static_cast<std::uint8_t>(byte(device));
+    }
+    return toHex(bytes);
+}
+
 struct Connection {
     explicit Connection(asio::io_context& io) : timer(io) {}
 
@@ -51,7 +63,7 @@ struct Connection {
 class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
 public:
     DeviceHubImpl(asio::io_context& io, link::TransportRegistry& registry, DeviceHubOptions options)
-        : io_(io), registry_(registry), options_(std::move(options)) {}
+        : io_(io), registry_(registry), options_(std::move(options)), pairingTimer_(io) {}
 
     ~DeviceHubImpl() override {
         if (transport_ != nullptr) {
@@ -62,9 +74,6 @@ public:
     Result<link::Endpoint> start() override {
         if (transport_ != nullptr) {
             return makeError(ErrorCode::invalid_argument, "The device hub is already listening");
-        }
-        if (options_.token.empty()) {
-            return makeError(ErrorCode::invalid_argument, "A link token is required");
         }
         auto transport = registry_.find(options_.listen);
         if (!transport) {
@@ -114,6 +123,36 @@ public:
 
     void setOnDeviceOnline(std::function<void(const json&)> handler) override { onOnline_ = std::move(handler); }
 
+    Result<void> openPairing(PairingOffer offer) override {
+        if (offer.code.empty() && offer.oneTimeToken.empty()) {
+            return makeError(ErrorCode::invalid_argument, "A pairing code or one-time token is required");
+        }
+        if (offer.maxAttempts <= 0 || offer.duration.count() <= 0) {
+            return makeError(ErrorCode::invalid_argument, "Pairing needs a positive duration and attempt limit");
+        }
+        if (pairing_) {
+            finishPairing("cancelled");
+        }
+        pairing_.emplace(Pairing{std::move(offer), Clock::now(), 0});
+        pairingTimer_.expires_after(pairing_->offer.duration);
+        pairingTimer_.async_wait([weak = weak_from_this()](const asio::error_code& error) {
+            if (auto self = weak.lock(); self && !error && self->pairing_) {
+                self->finishPairing("expired");
+            }
+        });
+        return {};
+    }
+
+    void closePairing() override {
+        if (pairing_) {
+            finishPairing("cancelled");
+        }
+    }
+
+    void setOnPaired(std::function<void(const json&, const std::string&)> handler) override { onPaired_ = std::move(handler); }
+
+    void setOnPairingClosed(std::function<void(const std::string&)> handler) override { onPairingClosed_ = std::move(handler); }
+
     [[nodiscard]] json devices() const override {
         json list = json::array();
         for (const auto& [id, serial] : online_) {
@@ -131,10 +170,63 @@ public:
             {"devices", devices()},
             {"accepted_connections", accepted_},
             {"rejected_connections", rejected_},
+            {"pairing", pairingStatus()},
         };
     }
 
 private:
+    struct Pairing {
+        PairingOffer      offer;
+        Clock::time_point openedAt;
+        int               failures = 0;
+    };
+
+    json pairingStatus() const {
+        if (!pairing_) {
+            return json{{"open", false}};
+        }
+        const auto left = pairing_->offer.duration - (Clock::now() - pairing_->openedAt);
+        return {
+            {"open", true},
+            {"expires_in_ms", std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(left).count())},
+            {"failures", pairing_->failures},
+            {"max_attempts", pairing_->offer.maxAttempts},
+        };
+    }
+
+    void finishPairing(const std::string& reason) {
+        pairing_.reset();
+        pairingTimer_.cancel();
+        if (onPairingClosed_) {
+            onPairingClosed_(reason);
+        }
+    }
+
+    bool isTrusted(const std::string& token) const {
+        if (token.empty()) {
+            return false;
+        }
+        if (!options_.token.empty() && link::constantTimeEquals(token, options_.token)) {
+            return true;
+        }
+        return std::any_of(options_.trustedTokens.begin(), options_.trustedTokens.end(),
+                           [&token](const std::string& trusted) { return link::constantTimeEquals(token, trusted); });
+    }
+
+    static bool looksLikePairingCode(const std::string& token) {
+        return token.size() == 6
+            && std::all_of(token.begin(), token.end(), [](const char c) { return c >= '0' && c <= '9'; });
+    }
+
+    bool matchesPairing(const std::string& token) const {
+        if (!pairing_ || token.empty()) {
+            return false;
+        }
+        const auto& offer = pairing_->offer;
+        return (!offer.code.empty() && link::constantTimeEquals(token, offer.code))
+            || (!offer.oneTimeToken.empty() && link::constantTimeEquals(token, offer.oneTimeToken));
+    }
+
     static json describe(const Connection& connection) {
         const auto stats = connection.link.mux->stats();
         return {
@@ -240,18 +332,33 @@ private:
             ));
             return;
         }
-        const auto token = stringField(params, "token");
-        if (!link::constantTimeEquals(token, options_.token)) {
-            reject(connection, reply, makeError(
-                ErrorCode::device_not_paired, "The link token was not accepted", "Pair the phone with this PC again"
-            ));
-            return;
-        }
         const auto device = params.contains("device") ? params.at("device") : json::object();
         auto       id     = stringField(device, "id");
         if (!isValidDeviceId(id)) {
             reject(connection, reply, makeError(ErrorCode::invalid_argument, "device.id is missing or malformed"));
             return;
+        }
+        // 认证：已配对设备的长期凭据（或开发用的固定令牌）；配对窗口内也接受配对码或一次性令牌，并发放长期凭据
+        const auto  token = stringField(params, "token");
+        std::string issued;
+        if (!isTrusted(token)) {
+            if (!matchesPairing(token)) {
+                std::string message = "The link token was not accepted";
+                // 只有看起来是配对码（6 位数字）的才算一次输错：手机上残留的旧长期凭据会在后台不停重连，
+                // 不能让它把配对窗口的尝试次数耗光（一次性令牌是 16 位十六进制，猜不中，也不必计数）
+                if (pairing_ && looksLikePairingCode(token)) {
+                    ++pairing_->failures;
+                    message = "The pairing code is not correct";
+                    if (pairing_->failures >= pairing_->offer.maxAttempts) {
+                        finishPairing("too_many_attempts");
+                        message = "Too many wrong pairing codes; the pairing window is closed";
+                    }
+                }
+                reject(connection, reply, makeError(ErrorCode::device_not_paired, message, "Start pairing on the PC again"));
+                return;
+            }
+            issued = randomToken();
+            options_.trustedTokens.push_back(issued);
         }
 
         connection.authenticated = true;
@@ -272,10 +379,20 @@ private:
             }
         }
         online_[connection.id] = serial;
-        reply(json{
+        json result{
             {"protocol", link::kLinkProtocolVersion},
             {"pc", {{"id", options_.pcId}, {"name", options_.pcName}}},
-        });
+        };
+        if (!issued.empty()) {
+            result["token"] = issued; // 设备保存它，之后用它重连
+        }
+        reply(result);
+        if (!issued.empty()) {
+            if (onPaired_) {
+                onPaired_(describe(connection), issued);
+            }
+            finishPairing("paired");
+        }
         if (onOnline_) {
             onOnline_(describe(connection));
         }
@@ -320,6 +437,10 @@ private:
     std::map<std::uint64_t, std::shared_ptr<Connection>> connections_;
     std::map<std::string, std::uint64_t>               online_;
     std::function<void(const json&)>                   onOnline_;
+    std::function<void(const json&, const std::string&)> onPaired_;
+    std::function<void(const std::string&)>            onPairingClosed_;
+    std::optional<Pairing>                             pairing_;
+    asio::steady_timer                                 pairingTimer_;
     std::uint64_t                                      serial_   = 0;
     std::uint64_t                                      accepted_ = 0;
     std::uint64_t                                      rejected_ = 0;

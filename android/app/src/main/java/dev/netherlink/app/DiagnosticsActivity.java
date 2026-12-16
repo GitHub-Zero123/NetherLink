@@ -98,6 +98,7 @@ public final class DiagnosticsActivity extends NlActivity implements AgentClient
         sessionCard.addView(ui.title("游戏会话"));
         if (game == null || game.optString("session", "").isEmpty()) {
             sessionCard.addView(ui.caption("还没有启动过游戏"), ui.top(Ui.fill(), 10));
+            sessionCard.addView(testLaunchRow(game), ui.top(Ui.fill(), 14));
             return;
         }
         sessionCard.addView(kv("会话", game.optString("session")), ui.top(Ui.fill(), 10));
@@ -112,6 +113,31 @@ public final class DiagnosticsActivity extends NlActivity implements AgentClient
             String system = exit.optString("system_reason", "");
             sessionCard.addView(kv("结束原因", system.isEmpty() ? reason : reason + "（" + system + "）"));
         }
+        sessionCard.addView(testLaunchRow(game), ui.top(Ui.fill(), 14));
+    }
+
+    /**
+     * 手动测试 AI 路线：与 PC 的 nlk launch 走同一实现（宿主内加载 dev 版、跳过登录、离线进测试世界）。
+     * 自己玩、测已发布的 Mod 请用主页的"开发者调试"。
+     */
+    private View testLaunchRow(JSONObject game) {
+        String phase = game != null ? game.optString("phase", "none") : "none";
+        boolean live = "launching".equals(phase) || "loading".equals(phase) || "in_world".equals(phase) || "reattaching".equals(phase);
+        LinearLayout row = ui.row();
+        TextView note = ui.caption(live ? "AI 路线会话进行中" : "按 AI 路线启动：离线进入测试世界，不登录");
+        note.setTextColor(ui.palette.textTertiary);
+        row.addView(note, Ui.weight());
+        TextView button = live
+                ? ui.button("停止", Ui.ButtonStyle.OUTLINED, v -> client.call(service -> service.stopGame(), result -> {}))
+                : ui.button("测试 AI 启动", Ui.ButtonStyle.TONAL, v -> client.call(service -> service.launchGame("{}"), result -> {
+                    if (!result.optBoolean("ok")) {
+                        JSONObject error = result.optJSONObject("error");
+                        android.widget.Toast.makeText(this, error != null ? error.optString("message") : "无法启动",
+                                android.widget.Toast.LENGTH_LONG).show();
+                    }
+                }));
+        row.addView(button, ui.start(Ui.wrap(), 12));
+        return row;
     }
 
     private void renderTimeline(JSONObject game) {

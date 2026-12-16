@@ -2,6 +2,9 @@
 add_executable(nl_link_console link_console/main.cpp)
 netherlink_target_defaults(nl_link_console)
 target_link_libraries(nl_link_console PRIVATE NetherLink::host_core)
+if(WIN32)
+    target_link_libraries(nl_link_console PRIVATE NetherLink::host_ui iphlpapi)
+endif()
 
 if(WIN32)
     # 配对窗口演示：显示真实窗口，或离屏导出 PNG。

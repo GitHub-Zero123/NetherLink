@@ -301,8 +301,8 @@ private:
     }
 
     void instructions() {
-        std::wstring first  = L"在手机上打开 NetherLink，点选确认码一致的电脑";
-        std::wstring second = L"手机收不到时，用相机扫描下方二维码";
+        std::wstring first  = L"在手机上打开 NetherLink，扫描二维码";
+        std::wstring second = L"或在手机上输入下方的 6 位配对码";
         if (s_.view.state == PairingState::paired) {
             first  = L"配对完成，这台电脑已记住这部手机";
             second = L"之后会自动重连，不需要再次操作";
@@ -403,11 +403,13 @@ private:
 
     void confirmCode() {
         const auto& p = s_.palette;
-        text(L"确认码", styles_.label.Get(), D2D1::RectF(0, 382.0F, kWidth, 400.0F), p.secondary);
+        text(L"配对码", styles_.label.Get(), D2D1::RectF(0, 382.0F, kWidth, 400.0F), p.secondary);
         const auto  digits = widen(s_.view.code);
-        const float tileW  = 52.0F;
+        // 4 位以内用大号方块；6 位配对码收窄，保证整行放得下
+        const bool  compact = digits.size() > 4;
+        const float tileW  = compact ? 44.0F : 52.0F;
         const float tileH  = 60.0F;
-        const float gap    = 10.0F;
+        const float gap    = compact ? 8.0F : 10.0F;
         const float width  = static_cast<float>(digits.size()) * tileW + static_cast<float>(std::max<std::size_t>(digits.size(), 1) - 1) * gap;
         float       x      = (kWidth - width) / 2;
         const float alpha  = s_.view.state == PairingState::expired ? 0.45F : 1.0F;

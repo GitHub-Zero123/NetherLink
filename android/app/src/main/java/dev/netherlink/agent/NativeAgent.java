@@ -34,6 +34,27 @@ public final class NativeAgent {
      */
     public static native String connectPc(String endpoint, String token, String deviceId, String deviceName);
 
+    /** 取走配对时电脑签发的长期令牌（只返回一次）；没有新令牌时返回 null。 */
+    public static native String takeIssuedToken();
+
     /** 断开 PC 链路并停止重连。 */
     public static native void disconnectPc();
+
+    // ---- Safaia：用户调试路线的日志与执行（design.md §16）。与游戏的连接在原生线程上建立 ----
+
+    /** 幂等；失败（例如无法监听）返回 false。 */
+    public static native boolean safaiaStart();
+
+    public static native void safaiaStop();
+
+    /** {"running", "listen", "sessions":[{id, client, remote, ready}], "last_seq", "errors", "last_error"} */
+    public static native String safaiaStatus();
+
+    /** 序号大于 after 的日志行：{"next", "dropped", "lines":[{seq, t, level, session, text}]}。 */
+    public static native String safaiaLogs(long after, int limit);
+
+    public static native void safaiaClear();
+
+    /** 在 "client" 或 "server" 执行代码，返回发出的会话数（0 表示没有连接上的游戏）。 */
+    public static native int safaiaRun(String side, String code);
 }

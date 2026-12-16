@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace nl::agent {
@@ -43,8 +44,11 @@ public:
     virtual void start() = 0;
     virtual void stop()  = 0;
 
-    // {state, endpoint, attempts, last_error, pc, connected_ms, transport, rtt_ms}
+    // {state, endpoint, attempts, last_error, pc, connected_ms, transport, rtt_ms}（不含任何令牌）
     [[nodiscard]] virtual nlohmann::json status() const = 0;
+
+    // 配对时 PC 发放的长期凭据：PcLink 已改用它重连；调用方取走后负责持久化（只返回一次）。
+    virtual std::optional<std::string> takeIssuedToken() = 0;
 };
 
 } // namespace nl::agent

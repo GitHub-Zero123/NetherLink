@@ -51,6 +51,12 @@ public:
         }
     }
 
+    std::optional<std::string> takeIssuedToken() override {
+        auto token = std::move(issuedToken_);
+        issuedToken_.reset();
+        return token;
+    }
+
     [[nodiscard]] json status() const override {
         json value{
             {"state", stateName(state_)},
@@ -165,6 +171,12 @@ private:
         state_   = State::online;
         since_   = Clock::now();
         pc_      = result.value().value("pc", json::object());
+        // 配对成功：PC 发放了长期凭据，之后都用它重连（配对码只在 PC 的配对窗口内有效）
+        if (const auto issued = result.value().find("token"); issued != result.value().end() && issued->is_string()
+            && !issued->get<std::string>().empty()) {
+            options_.token = issued->get<std::string>();
+            issuedToken_   = options_.token;
+        }
         backoff_ = options_.minBackoff;
         lastError_.reset();
         ++connects_;
@@ -206,6 +218,7 @@ private:
     std::uint64_t                              connects_ = 0;
     std::optional<Error>                       lastError_;
     json                                       pc_ = nullptr;
+    std::optional<std::string>                 issuedToken_;
     Clock::time_point                          since_{};
 };
 

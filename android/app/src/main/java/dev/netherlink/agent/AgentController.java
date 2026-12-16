@@ -134,6 +134,9 @@ final class AgentController {
 
     interface ChangeListener {
         void onStateChanged(JSONObject state);
+
+        /** 悬浮控制台开关变化（在 control 线程上调用）。 */
+        default void onConsoleChanged(boolean enabled) {}
     }
 
     private static AgentController instance;
@@ -190,6 +193,9 @@ final class AgentController {
             runtimePort = NativeAgent.start();
         }
         restoreSession();
+        if (AgentPrefs.consoleEnabled(app)) {
+            setConsole(true);
+        }
         JSONObject saved = readJson(new File(app.getFilesDir(), LINK_SETTINGS));
         if (saved != null && runtimePort > 0) {
             connectPc(saved.optString("endpoint"), saved.optString("token"), false);
@@ -527,6 +533,11 @@ final class AgentController {
 
     // ---- PC 链路设置 ---------------------------------------------------------
 
+    /**
+     * save=true：token 是长期令牌，连接请求被接受就保存。
+     * save=false：token 是配对码或一次性令牌，只有电脑签发长期令牌后才保存（见 collectIssuedToken），
+     * 配对失败不会留下一个以后注定被拒绝的设置。
+     */
     synchronized JSONObject connectPc(String endpoint, String token, boolean save) {
         if (endpoint == null || endpoint.isEmpty() || token == null || token.isEmpty()) {
             return failure("invalid_argument", "需要 endpoint 与 token");
@@ -548,6 +559,79 @@ final class AgentController {
             return result;
         } catch (JSONException e) {
             return failure("internal_error", "agent 返回了无法解析的结果");
+        }
+    }
+
+    // ---- 悬浮控制台（用户调试路线） -------------------------------------------
+
+    private boolean consoleOn;
+
+    /**
+     * 开启时启动 Safaia 接入（本机与游戏建立连接，收集日志、执行代码），并由 AgentService 显示悬浮窗；
+     * 关闭时停止 Safaia。开关状态持久保存，agent 重启后恢复。
+     */
+    synchronized JSONObject setConsole(boolean enabled) {
+        AgentPrefs.setConsoleEnabled(app, enabled);
+        if (enabled && !consoleOn) {
+            if (!NativeAgent.safaiaStart()) {
+                Log.w(TAG, "safaia start failed " + NativeAgent.safaiaStatus());
+            }
+        } else if (!enabled && consoleOn) {
+            NativeAgent.safaiaStop();
+        }
+        consoleOn = enabled;
+        ChangeListener listener = changeListener;
+        if (listener != null) {
+            handler.post(() -> listener.onConsoleChanged(enabled));
+        }
+        changed();
+        try {
+            return new JSONObject().put("ok", true).put("enabled", enabled);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    synchronized boolean consoleEnabled() {
+        return consoleOn;
+    }
+
+    private JSONObject consoleJson() throws JSONException {
+        JSONObject console = new JSONObject()
+                .put("enabled", consoleOn)
+                .put("overlay_permission", android.provider.Settings.canDrawOverlays(app));
+        if (consoleOn) {
+            JSONObject status = new JSONObject(NativeAgent.safaiaStatus());
+            JSONArray sessions = status.optJSONArray("sessions");
+            int ready = 0;
+            String client = null;
+            for (int index = 0; sessions != null && index < sessions.length(); index++) {
+                JSONObject item = sessions.optJSONObject(index);
+                if (item != null && item.optBoolean("ready")) {
+                    ready++;
+                    client = item.optString("client", null);
+                }
+            }
+            console.put("running", status.optBoolean("running"))
+                    .put("connected", ready > 0)
+                    .put("client", client)
+                    .put("last_error", status.opt("last_error"));
+        }
+        return console;
+    }
+
+    /** 配对成功后原生链路会带回电脑签发的长期令牌：与当前端点一起保存，之后重启也能自动连上。 */
+    private synchronized void collectIssuedToken() {
+        String token = NativeAgent.takeIssuedToken();
+        if (token == null || linkEndpoint == null) {
+            return;
+        }
+        try {
+            write(new File(app.getFilesDir(), LINK_SETTINGS),
+                    new JSONObject().put("endpoint", linkEndpoint).put("token", token).toString());
+            Log.i(TAG, "pc_link paired, long-term token saved for " + linkEndpoint);
+        } catch (JSONException e) {
+            Log.w(TAG, "cannot save issued token", e);
         }
     }
 
@@ -605,6 +689,7 @@ final class AgentController {
                     .put("readiness", Readiness.evaluate(app, runtime.optBoolean("confirmed")))
                     .put("runtime_hub", hub)
                     .put("link", link)
+                    .put("console", consoleJson())
                     .put("game", session != null ? session.toJson(true) : new JSONObject().put("phase", PHASE_NONE));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
@@ -629,7 +714,8 @@ final class AgentController {
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                // 链路状态在原生侧变化，没有回调：有监听者或会话活动时定期刷新
+                // 链路状态在原生侧变化，没有回调：定期取回新签发的令牌并刷新
+                collectIssuedToken();
                 push(false);
                 handler.postDelayed(this, PUSH_INTERVAL_MS);
             }
