@@ -221,6 +221,7 @@ class Runtime(object):
         self.server_source = None  # 'event_bus' | 'run_in_server'
         self._binder = _TickBinder(self)  # 原生回调按方法名查找绑定对象，必须保持引用
         self.state = {'level_id': None, 'sampled_at': None}  # 只由 pump（游戏主线程）写入
+        self.launcher_hidden = False  # 网易启动画面是否已被隐藏（见 _sync_launcher_scene）
         self._thread = threading.Thread(target=self._connection_loop, name='netherlink-runtime')
         self._thread.daemon = True
         self._thread.start()
@@ -353,6 +354,7 @@ class Runtime(object):
         self.state = {'level_id': self._level_id(), 'sampled_at': time.time()}
         if self.state['level_id'] is None:
             self._fail_server_queue('world unloaded before the server task ran')
+        self._sync_launcher_scene(self.state['level_id'] is not None)
         processed = 0
         while processed < _MAX_TASKS_PER_PUMP:
             with self._queue_lock:
@@ -370,6 +372,22 @@ class Runtime(object):
         result['queued_ms'] = int((time.time() - task.received_at) * 1000) - result['duration_ms']
         self.stats['completed'] += 1
         self._reply(task.request_id, result=result)
+
+    def _sync_launcher_scene(self, in_world):
+        """网易的启动画面（launcher_scene，显示"检查资源更新中…"）原本由 SDK 登录后关闭；离线进世界跳过了 SDK，
+        需要我们关闭它，否则它一直盖在游戏画面上。只在世界中隐藏，离开世界后恢复（主菜单就是它），
+        这样加载过程与退出世界后都不会黑屏。只在状态变化时操作一次。"""
+        if in_world == self.launcher_hidden:
+            return
+        try:
+            module = sys.modules.get('launcher.launcher')
+            scene = getattr(module, 'base_scene', None)
+            if scene is None or scene.getName() != 'launcher_scene':
+                return
+            scene.setVisible(not in_world)
+            self.launcher_hidden = in_world
+        except Exception:
+            self.launcher_hidden = in_world  # 失败不重试，避免每帧报错
 
     @staticmethod
     def _level_id():
