@@ -35,3 +35,6 @@ if(TARGET nl_host_ui)
     netherlink_add_test(qr_tests qr_tests.cpp)
     target_link_libraries(qr_tests PRIVATE NetherLink::host_ui)
 endif()
+
+netherlink_add_test(game_session_tests game_session_tests.cpp)
+target_link_libraries(game_session_tests PRIVATE NetherLink::agent_core)

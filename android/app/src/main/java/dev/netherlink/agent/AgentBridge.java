@@ -34,8 +34,8 @@ final class AgentBridge {
     }
 
     /**
-     * 原生 agent 的通知（原生 io 线程上调用，立即返回）：
-     * runtime.world {in_world, level_id}（游戏内运行时）、sync.progress（PC 同步 Mod 的进度，显示提示悬浮窗）。
+     * 原生 agent 的通知（原生 io 线程上调用，必须立即返回，不能同步调用会再进入原生侧的方法）：
+     * session.changed（游戏会话变化：刷新保活锁与状态推送）、sync.progress（PC 同步 Mod 的进度，显示提示悬浮窗）。
      */
     @SuppressWarnings("unused") // 由原生代码调用
     static void onRuntimeEvent(String method, String paramsJson) {
@@ -51,14 +51,8 @@ final class AgentBridge {
             }
             return;
         }
-        if (!"runtime.world".equals(method)) {
-            return;
-        }
-        try {
-            JSONObject params = new JSONObject(paramsJson);
-            controller.onRuntimeWorld(params.optBoolean("in_world"), params.optString("level_id", null));
-        } catch (JSONException e) {
-            Log.w(TAG, "bad runtime event " + paramsJson);
+        if ("session.changed".equals(method)) {
+            controller.onSessionChanged();
         }
     }
 }

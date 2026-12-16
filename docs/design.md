@@ -487,6 +487,11 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
   - 装好运行时的会话只以 `runtime.world` 推进阶段；宿主的 `offline_world_entered`（`level_id` 有效时就到）只留作时间线证据，没有运行时时才用它。
   `nlk reload world` 先读当前 epoch，再等它变大，所以返回时已经确认重新进入世界。
 
+**游戏会话状态机在原生 agent 里（2026-12-16 从 Java 下沉）**：`agent::GameSessions`（`src/agent/core/game_session.*`）负责阶段、`world_epoch`、时间线、持久化（`files/agent/session.json`，格式与原 Java 实现相同）、`launch --reuse` 判断与各种结束原因，有单元测试逐条锁定原来的行为。
+Java 的 `AgentController` 只做 Android 平台相关的事：拉起与结束游戏进程、binder 死亡通知、查询游戏进程是否还在与系统退出原因、保活锁与界面推送，查好后经 `NativeAgent.session(op, args)` 交给原生侧；启动看门狗、重新登记宽限、停止兜底这些定时检查仍由 Java 按时触发。
+运行时的 `runtime.world` 直接在原生侧更新会话，不再绕道 Java；会话变化时原生侧直接把状态推给 PC，并通知 Java 刷新保活锁与界面。
+回归：`tools/dev/e2e_smoke.py` 在真机或模拟器上跑一遍主要命令（含"agent 进程被杀后游戏重新登记、会话继续"），重构前后各跑一次对比。
+
 **手机 agent 提供给 PC 的方法（已实现）**：
 - `agent.status`：运行时接入点与链路状态，`state` 中是应用状态（游戏会话含时间线、dev 运行时、就绪条件）。
 - `game.launch {world?, world_name?, reuse?}`：由 Java 的 AgentController 处理，原生 io 线程经 JNI 交给 control 线程，完成后异步回复。dev 版未安装或未确认时返回 `needs_user_action`。

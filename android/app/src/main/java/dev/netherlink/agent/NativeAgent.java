@@ -76,4 +76,10 @@ public final class NativeAgent {
 
     /** 应用状态（游戏会话、dev 运行时、就绪条件）变化：供 agent.status 读取，并作为 agent.state 通知推给 PC。 */
     public static native void publishState(String stateJson);
+
+    /**
+     * 游戏会话状态机（原生 GameSessions）的一个操作：op 与参数见 agent_jni.cpp 的 sessionOnIo，返回 JSON 文本。
+     * 在调用线程上阻塞到原生 io 线程处理完；不能在原生回调（AgentBridge）里同步调用。
+     */
+    public static native String session(String op, String argsJson);
 }

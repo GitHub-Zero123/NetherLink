@@ -3,6 +3,7 @@
 // Java 侧经 JNI 调用，所有工作都投递到 io 线程执行。
 
 #include "netherlink/agent/game_methods.hpp"
+#include "netherlink/agent/game_session.hpp"
 #include "netherlink/agent/mod_store.hpp"
 #include "netherlink/agent/pc_link.hpp"
 #include "netherlink/agent/runtime_hub.hpp"
@@ -59,6 +60,17 @@ JNIEnv* attachedEnv() {
     return env;
 }
 
+// 容错取值：缺失或类型不对（例如 null）时用默认值。json::value() 遇到类型不符会抛异常，不能用在外部输入上。
+std::string textParam(const json& params, const char* name) {
+    const auto found = params.find(name);
+    return found != params.end() && found->is_string() ? found->get<std::string>() : std::string();
+}
+
+bool boolParam(const json& params, const char* name) {
+    const auto found = params.find(name);
+    return found != params.end() && found->is_boolean() && found->get<bool>();
+}
+
 std::uint64_t unsignedParam(const json& params, const char* name, const std::uint64_t fallback) {
     const auto found = params.find(name);
     if (found == params.end() || !found->is_number_integer() || found->get<std::int64_t>() < 0) {
@@ -96,7 +108,20 @@ public:
         }
         port_     = started.value();
         // 运行时的进出世界通知交给 Java（AgentController 更新游戏阶段与 world_epoch）
+        // 游戏会话状态机（原在 Java AgentController，见 game_session.hpp）；保存在 <filesDir>/agent/session.json，与原来相同
+        sessions_ = std::make_unique<nl::agent::GameSessions>(std::filesystem::path(filesDir_) / "agent" / "session.json");
+        sessions_->setOnChanged([this] { onSessionChanged(); });
+        // 运行时的进出世界通知直接更新会话（不再绕道 Java）；其他通知交给 Java
         hub_->setNotificationHandler([this](const std::string& method, const json& params) {
+            if (method == "runtime.world") {
+                try {
+                    // 离开世界时 level_id 是 null
+                    sessions_->runtimeWorld(boolParam(params, "in_world"), textParam(params, "level_id"));
+                } catch (const std::exception& error) {
+                    __android_log_print(ANDROID_LOG_ERROR, kTag, "runtime.world failed: %s", error.what());
+                }
+                return;
+            }
             forwardEventToJava(method, params);
         });
         registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
@@ -117,7 +142,7 @@ public:
                 store.worldRoots.emplace_back(externalDir_);
             }
             store.worldRoots.emplace_back(filesDir_);
-            store.gameState = [this] { return appState_.value("game", json::object()); };
+            store.gameState = [this] { return sessions_->snapshot(false); };
             // 上传进度交给 Java 显示同步提示悬浮窗（游戏里、NetherLink 界面上都能看到）
             store.onUploadProgress = [this](const json& event) { forwardEventToJava("sync.progress", event); };
             acceptChannel_ = nl::agent::addStoreMethods(*methods, std::move(store));
@@ -265,22 +290,96 @@ public:
         });
     }
 
-    // Java 推送的应用状态（游戏会话、dev 运行时、就绪条件）：保存供 agent.status 使用，并通知 PC。
+    // Java 推送的应用状态（dev 运行时、就绪条件），加上本地的游戏会话，保存供 agent.status 使用，并通知 PC。
     void publishState(std::string text) {
         asio::post(io_, [this, text = std::move(text)] {
             json value = json::parse(text, nullptr, false);
             if (!value.is_object()) {
                 return;
             }
+            value.erase("game"); // 游戏会话以原生状态机为准
             appState_ = std::move(value);
-            if (link_) {
-                (void)link_->notify("agent.state", appState_); // 不在线时丢弃：PC 上线时会读 agent.status
+            publishOnIo();
+        });
+    }
+
+    // 游戏会话的操作（Java AgentController 经 NativeAgent.session 调用）。返回 JSON 文本。
+    std::string session(std::string op, std::string argsText) {
+        return call([this, op = std::move(op), argsText = std::move(argsText)] {
+            const json args = json::parse(argsText.empty() ? std::string("{}") : argsText, nullptr, false);
+            if (!sessions_ || !args.is_object()) {
+                return json{{"ok", false}, {"error", {{"code", "internal_error"}, {"message", "agent is not started"}}}}.dump();
+            }
+            try {
+                return sessionOnIo(op, args).dump(-1, ' ', false, json::error_handler_t::replace);
+            } catch (const std::exception& error) { // 绝不让会话操作的意外结束 agent 进程
+                __android_log_print(ANDROID_LOG_ERROR, kTag, "session %s failed: %s", op.c_str(), error.what());
+                return json{{"ok", false}, {"error", {{"code", "internal_error"}, {"message", error.what()}}}}.dump();
             }
         });
     }
 
 private:
     Agent() : work_(asio::make_work_guard(io_)) {}
+
+    json sessionOnIo(const std::string& op, const json& args) {
+        const auto id = textParam(args, "session");
+        if (op == "restore") {
+            const bool reattach = sessions_->restore(boolParam(args, "game_alive"));
+            return json{{"reattach", reattach}, {"session", sessions_->sessionId()}};
+        }
+        if (op == "reattach_timeout") {
+            sessions_->reattachTimeout(id);
+        } else if (op == "reusable") {
+            auto reuse = sessions_->reusable(textParam(args, "world"));
+            return reuse ? *reuse : json(nullptr);
+        } else if (op == "replace_live") {
+            const auto reason = textParam(args, "reason");
+            return json{{"replaced", sessions_->replaceLive(reason.empty() ? std::string("replaced") : reason, textParam(args, "message"))}};
+        } else if (op == "launched") {
+            sessions_->launched(args);
+        } else if (op == "launch_check") {
+            sessions_->launchCheck(id, boolParam(args, "game_alive"));
+        } else if (op == "stop") {
+            return sessions_->stop(boolParam(args, "has_client"));
+        } else if (op == "stop_fallback") {
+            sessions_->stopFallback(id);
+        } else if (op == "attach") {
+            const auto pid = args.find("pid");
+            return sessions_->attach(id, pid != args.end() && pid->is_number_integer() ? pid->get<int>() : 0,
+                                     [this] { return hub_->openSession(); });
+        } else if (op == "attach_failed") {
+            sessions_->attachFailed(id);
+        } else if (op == "game_event") {
+            const auto detail = args.find("detail");
+            sessions_->gameEvent(id, textParam(args, "stage"), detail != args.end() ? *detail : json());
+        } else if (op == "game_died") {
+            sessions_->gameDied(id);
+        } else if (op == "exit_details") {
+            const auto info = args.find("info");
+            sessions_->exitDetails(id, info != args.end() ? *info : json::object());
+        } else if (op == "state") {
+            return sessions_->snapshot(true);
+        } else if (op == "live") {
+            return json{{"live", sessions_->live()}, {"session", sessions_->sessionId()}};
+        } else {
+            return json{{"ok", false}, {"error", {{"code", "invalid_argument"}, {"message", "unknown session op " + op}}}};
+        }
+        return json::object();
+    }
+
+    // 会话变化：更新给 PC 的状态并推送；通知 Java 刷新界面与通知栏、保活锁（AgentBridge 立即返回）。
+    void onSessionChanged() {
+        publishOnIo();
+        forwardEventToJava("session.changed", json::object());
+    }
+
+    void publishOnIo() {
+        appState_["game"] = sessions_ ? sessions_->snapshot(true) : json{{"phase", "none"}};
+        if (link_) {
+            (void)link_->notify("agent.state", appState_); // 不在线时丢弃：PC 上线时会读 agent.status
+        }
+    }
 
     json statusOnIo() const {
         json value      = hub_->status();
@@ -339,6 +438,7 @@ private:
     std::mutex                                                  mutex_;
     int                                                         port_ = 0;
     std::string                                                 filesDir_;
+    std::unique_ptr<nl::agent::GameSessions>                    sessions_;
     std::string                                                 externalDir_;
     nl::link::ChannelAcceptor                                   acceptChannel_;
     json                                                        appState_ = json::object();
@@ -548,6 +648,13 @@ extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_complete
     if (Agent::instance().started()) {
         Agent::instance().completeJavaRequest(static_cast<std::uint64_t>(id), toUtf8(env, resultJson));
     }
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_session(JNIEnv* env, jclass, jstring op, jstring args) {
+    if (!Agent::instance().started()) {
+        return toJava(env, R"({"ok":false,"error":{"code":"internal_error","message":"agent is not started"}})");
+    }
+    return toJava(env, Agent::instance().session(toUtf8(env, op), args ? toUtf8(env, args) : std::string()));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_publishState(JNIEnv* env, jclass, jstring stateJson) {

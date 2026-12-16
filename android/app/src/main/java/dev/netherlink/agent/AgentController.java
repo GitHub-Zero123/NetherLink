@@ -31,7 +31,9 @@ import java.util.List;
 import dev.netherlink.runtime.DevRuntime;
 
 /**
- * :agent 进程的控制中心：游戏会话的生命周期、状态快照与推送、保活锁、PC 链路设置。
+ * :agent 进程的控制中心：Android 平台相关的部分（拉起与结束游戏进程、binder 死亡通知、系统退出原因、
+ * 保活锁、状态推送、PC 链路设置）。游戏会话的状态机与时间线在原生 agent（GameSessions，见 game_session.hpp），
+ * 这里查好平台信息后经 NativeAgent.session 交给它；定时检查（启动看门狗、重新登记宽限、停止兜底）也从这里按时触发。
  * 主界面、:game 进程（经 IAgentService）与调试意图（经 AgentService）都走这里，PC 侧的 game.* 之后也接到这里。
  *
  * 不变量：游戏不会在没有 agent 的情况下运行。
@@ -44,7 +46,6 @@ import dev.netherlink.runtime.DevRuntime;
  */
 final class AgentController {
     private static final String TAG = "NetherLink";
-    private static final String SESSION_FILE = "agent/session.json";
     private static final String LINK_SETTINGS = "pc-link.json";
     private static final String DEVICE_ID = "device-id.txt";
 
@@ -53,85 +54,14 @@ final class AgentController {
     private static final long STOP_FALLBACK_MS = 3_000;
     private static final long PUSH_INTERVAL_MS = 1_000;
     private static final long RUNTIME_CACHE_MS = 5_000;
-    private static final int MAX_EVENTS = 60;
 
+    // 阶段名（与原生 GameSessions 相同），通知栏文案用
     static final String PHASE_NONE = "none";
     static final String PHASE_LAUNCHING = "launching";   // 已发出启动，游戏进程尚未登记
     static final String PHASE_REATTACHING = "reattaching"; // agent 重启后等待游戏重新登记
     static final String PHASE_LOADING = "loading";       // 游戏进程已登记，尚未进入世界
     static final String PHASE_IN_WORLD = "in_world";
     static final String PHASE_EXITED = "exited";
-
-    /** 一次游戏会话。字段只在持有 AgentController 锁时访问。 */
-    static final class GameSession {
-        String id;
-        String dir;
-        String worldId;
-        String worldName;
-        String phase = PHASE_NONE;
-        int pid;
-        long startedAt;
-        long attachedAt;
-        int worldEpoch;
-        int attaches;
-        String token;
-        String lastStage;
-        String resumePhase; // agent 重启前的阶段：游戏重新登记后恢复
-        boolean stopRequested;
-        JSONObject exit;
-        IGameClient client;
-        IBinder.DeathRecipient death;
-        boolean runtimeInstalled; // 本会话装好了游戏内运行时：进出世界以 runtime.world 为准（见 onGameEvent）
-        final ArrayDeque<JSONObject> events = new ArrayDeque<>();
-
-        boolean live() {
-            return !PHASE_NONE.equals(phase) && !PHASE_EXITED.equals(phase);
-        }
-
-        JSONObject toJson(boolean withEvents) throws JSONException {
-            JSONObject json = new JSONObject()
-                    .put("session", id)
-                    .put("dir", dir)
-                    .put("world_id", worldId)
-                    .put("world_name", worldName)
-                    .put("phase", phase)
-                    .put("pid", pid)
-                    .put("started_at", startedAt)
-                    .put("attached_at", attachedAt)
-                    .put("world_epoch", worldEpoch)
-                    .put("attaches", attaches)
-                    .put("stage", lastStage)
-                    .put("exit", exit);
-            if (withEvents) {
-                json.put("events", new JSONArray(events));
-            }
-            return json;
-        }
-
-        static GameSession fromJson(JSONObject json) {
-            GameSession session = new GameSession();
-            session.id = json.optString("session", null);
-            session.dir = json.optString("dir", null);
-            session.worldId = json.optString("world_id", null);
-            session.worldName = json.optString("world_name", null);
-            session.phase = json.optString("phase", PHASE_NONE);
-            session.pid = json.optInt("pid");
-            session.startedAt = json.optLong("started_at");
-            session.attachedAt = json.optLong("attached_at");
-            session.worldEpoch = json.optInt("world_epoch");
-            session.attaches = json.optInt("attaches");
-            session.lastStage = json.optString("stage", null);
-            session.exit = json.optJSONObject("exit");
-            JSONArray events = json.optJSONArray("events");
-            for (int index = 0; events != null && index < events.length(); index++) {
-                JSONObject event = events.optJSONObject(index);
-                if (event != null) {
-                    session.events.addLast(event);
-                }
-            }
-            return session;
-        }
-    }
 
     interface ChangeListener {
         void onStateChanged(JSONObject state);
@@ -165,7 +95,10 @@ final class AgentController {
     private final PowerManager.WakeLock gameWakeLock;
     private final WifiManager.WifiLock wifiLock;
     private int runtimePort;
-    private GameSession session;
+    // 当前会话已登记的游戏进程（binder 是平台对象，留在 Java）；会话本身在原生侧
+    private String clientSession;
+    private IGameClient gameClient;
+    private IBinder.DeathRecipient gameDeath;
     private ChangeListener changeListener;
     private String lastPushed;
     private DevRuntime.Info runtimeCache;
@@ -217,113 +150,72 @@ final class AgentController {
     }
 
     private void restoreSession() {
-        JSONObject saved = readJson(new File(app.getFilesDir(), SESSION_FILE));
-        if (saved == null) {
-            return;
+        // 游戏进程已经不在（例如应用被更新、整个应用被结束）时原生侧直接判定会话结束；
+        // 还在时进入 reattaching：它的绑定会让它很快重新登记，等不到就判定游戏已随 agent 一起结束
+        JSONObject restored = session("restore", args("game_alive", GameLauncher.findGamePid(app) > 0));
+        if (restored != null && restored.optBoolean("reattach")) {
+            final String id = restored.optString("session");
+            handler.postDelayed(() -> session("reattach_timeout", args("session", id)), REATTACH_GRACE_MS);
         }
-        GameSession restored = GameSession.fromJson(saved);
-        if (restored.id == null) {
-            return;
-        }
-        session = restored;
-        if (!restored.live()) {
-            return;
-        }
-        // 游戏进程已经不在（例如应用被更新、整个应用被结束）：直接判定会话结束，不必等待
-        if (GameLauncher.findGamePid(app) <= 0) {
-            addEvent(session, "agent_restarted", null);
-            finishExit(session, "lost", "后台服务重启时游戏已经结束", null);
-            return;
-        }
-        // agent 重启时游戏还在：它的绑定会让它很快重新登记；等不到就判定游戏已随 agent 一起结束
-        session.resumePhase = PHASE_LAUNCHING.equals(restored.phase) ? PHASE_LOADING : restored.phase;
-        session.phase = PHASE_REATTACHING;
-        addEvent(session, "agent_restarted", null);
-        final String id = restored.id;
-        handler.postDelayed(() -> {
-            synchronized (AgentController.this) {
-                if (session != null && id.equals(session.id) && PHASE_REATTACHING.equals(session.phase)) {
-                    finishExit(session, "lost", "agent 重启后游戏没有重新连接", null);
-                }
-            }
-        }, REATTACH_GRACE_MS);
         updateLocks();
     }
 
     // ---- 游戏生命周期 --------------------------------------------------------
 
     synchronized JSONObject launch(GameLauncher.Request request) {
-        if (session != null && session.live()) {
-            // 新的启动替换旧会话：旧进程由 GameLauncher 结束，旧会话按"被替换"收尾
-            GameSession previous = session;
-            unlinkClient(previous);
-            finishExit(previous, "replaced", "被新的启动替换", null);
+        // 新的启动替换旧会话：旧进程由 GameLauncher 结束，旧会话按"被替换"收尾
+        JSONObject replaced = session("replace_live", args("reason", "replaced", "message", "被新的启动替换"));
+        if (replaced != null && !replaced.optString("replaced").isEmpty()) {
+            unlinkClient();
         }
         JSONObject result = GameLauncher.launch(app, request);
         if (!result.optBoolean("ok")) {
             changed();
             return result;
         }
-        GameSession next = new GameSession();
-        next.id = result.optString("session");
-        next.dir = result.optString("session_dir");
-        next.worldId = result.optString("world_id");
-        next.worldName = result.optString("world_name");
-        next.token = result.optString("runtime_token", null);
-        next.phase = PHASE_LAUNCHING;
-        next.startedAt = System.currentTimeMillis();
-        addEvent(next, "launch_requested", null);
-        session = next;
+        session("launched", result);
         result.remove("runtime_token"); // 令牌只留在 agent 与游戏之间
-        persist();
         updateLocks();
-        final String id = next.id;
+        final String id = result.optString("session");
         handler.postDelayed(() -> checkLaunch(id), LAUNCH_WATCHDOG_MS);
         changed();
         return result;
     }
 
     private synchronized void checkLaunch(String id) {
-        if (session == null || !id.equals(session.id) || !PHASE_LAUNCHING.equals(session.phase)) {
-            return;
-        }
-        if (GameLauncher.findGamePid(app) <= 0) {
-            finishExit(session, "failed_to_start", "游戏进程没有启动或已退出，且未连接 agent", null);
-        } else {
-            addEvent(session, "launch_slow", null);
-            changed();
-        }
+        session("launch_check", args("session", id, "game_alive", GameLauncher.findGamePid(app) > 0));
     }
 
     synchronized JSONObject stop() {
         try {
-            if (session == null || !session.live()) {
+            String current = currentSessionId();
+            boolean hasClient = gameClient != null && current != null && current.equals(clientSession);
+            JSONObject stopped = session("stop", args("has_client", hasClient));
+            if (stopped == null || !stopped.optBoolean("stopped")) {
                 return new JSONObject().put("ok", true).put("stopped", false);
             }
-            session.stopRequested = true;
-            addEvent(session, "stop_requested", null);
+            final String id = stopped.optString("session");
             GameLauncher.killGameProcess(app);
-            final GameSession target = session;
-            if (target.client == null) {
-                finishExit(target, "stopped", "已停止", null);
-            } else {
+            if (hasClient) {
+                // 等 binder 死亡通知；收不到时兜底结束
                 handler.postDelayed(() -> {
                     synchronized (AgentController.this) {
-                        if (target.live()) {
-                            unlinkClient(target);
-                            finishExit(target, "stopped", "已停止", null);
+                        if (id.equals(clientSession)) {
+                            unlinkClient();
                         }
+                        session("stop_fallback", args("session", id));
                     }
                 }, STOP_FALLBACK_MS);
             }
+            updateLocks();
             changed();
-            return new JSONObject().put("ok", true).put("stopped", true).put("session", target.id);
+            return new JSONObject().put("ok", true).put("stopped", true).put("session", id);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
     }
 
-    /** :game 登记。返回运行时接入点；会话未知时（例如 agent 重启且记录丢失）按游戏报告的会话接管。 */
+    /** :game 登记。返回运行时接入点；会话未知时（例如 agent 重启且记录丢失）原生侧按游戏报告的会话接管。 */
     synchronized JSONObject attachGame(String sessionId, int pid, IGameClient client) {
         try {
             if (runtimePort <= 0) {
@@ -333,91 +225,37 @@ final class AgentController {
                     return failure("internal_error", "运行时接入点未能启动");
                 }
             }
-            if (session == null || !sessionId.equals(session.id) || PHASE_EXITED.equals(session.phase)) {
-                if (session != null && session.live()) {
-                    unlinkClient(session);
-                    finishExit(session, "replaced", "另一个游戏进程登记了新的会话", null);
-                }
-                GameSession adopted = new GameSession();
-                adopted.id = sessionId;
-                adopted.startedAt = System.currentTimeMillis();
-                addEvent(adopted, "adopted", null);
-                session = adopted;
+            JSONObject attached = session("attach", args("session", sessionId, "pid", pid));
+            if (attached == null || !attached.has("token")) {
+                return failure("internal_error", "agent 无法登记游戏会话");
             }
-            GameSession current = session;
-            unlinkClient(current);
-            if (current.token == null) {
-                current.token = NativeAgent.openRuntimeSession(); // agent 重启后：新的接入点，旧令牌已失效
-            }
-            current.pid = pid;
-            current.client = client;
-            current.attachedAt = System.currentTimeMillis();
-            current.attaches++;
-            if (PHASE_REATTACHING.equals(current.phase) && current.resumePhase != null) {
-                current.phase = current.resumePhase;
-                current.resumePhase = null;
-            } else if (PHASE_LAUNCHING.equals(current.phase) || PHASE_REATTACHING.equals(current.phase)
-                    || PHASE_NONE.equals(current.phase)) {
-                current.phase = PHASE_LOADING;
-            }
-            addEvent(current, current.attaches == 1 ? "game_attached" : "game_reattached", null);
-            final GameSession target = current;
-            IBinder.DeathRecipient death = () -> onGameDied(target);
+            unlinkClient(); // 旧的游戏进程（被替换的会话，或同一会话之前的登记）
+            final String id = sessionId;
+            IBinder.DeathRecipient death = () -> onGameDied(id, pid);
             try {
                 client.asBinder().linkToDeath(death, 0);
-                current.death = death;
             } catch (RemoteException e) {
                 // 登记过程中游戏已经退出
-                finishExit(current, "died", "游戏进程在登记时退出", null);
+                session("attach_failed", args("session", sessionId));
                 return failure("game_not_running", "游戏进程已退出");
             }
-            persist();
+            clientSession = sessionId;
+            gameClient = client;
+            gameDeath = death;
             updateLocks();
             changed();
-            return new JSONObject().put("ok", true).put("port", runtimePort).put("token", current.token);
+            return new JSONObject().put("ok", true).put("port", runtimePort).put("token", attached.optString("token"));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
     }
 
-    /**
-     * 游戏内运行时报告进出世界（每个 tick 采样 clientlevel 的 level_id，变化时通知，重连时补发）。
-     * 进入世界：阶段改为 in_world，world_epoch 加一（重载存档后调用方等它变大）；离开世界：回到 loading。
-     * agent 重启后等待游戏重新登记时（reattaching）不处理，登记会恢复原来的阶段。
-     */
-    void onRuntimeWorld(boolean inWorld, String levelId) {
-        handler.post(() -> {
-            synchronized (AgentController.this) {
-                if (session == null || !session.live() || PHASE_REATTACHING.equals(session.phase)) {
-                    return;
-                }
-                JSONObject detail = null;
-                try {
-                    detail = new JSONObject().put("level_id", levelId);
-                } catch (JSONException ignored) {
-                    // 不影响阶段更新
-                }
-                if (inWorld && !PHASE_IN_WORLD.equals(session.phase)) {
-                    session.phase = PHASE_IN_WORLD;
-                    session.worldEpoch++;
-                    addEvent(session, "world_entered", detail);
-                } else if (!inWorld && PHASE_IN_WORLD.equals(session.phase)) {
-                    session.phase = PHASE_LOADING;
-                    addEvent(session, "world_left", detail);
-                } else {
-                    return;
-                }
-                persist();
-                changed();
-            }
-        });
-    }
-
-    synchronized void onGameEvent(String sessionId, String stage, String detailJson) {
-        if (session == null || !session.id.equals(sessionId) || stage == null) {
+    /** 宿主上报的启动证据与阶段（进出世界由原生侧从游戏内运行时直接得知）。 */
+    void onGameEvent(String sessionId, String stage, String detailJson) {
+        if (sessionId == null || stage == null) {
             return;
         }
-        JSONObject detail = null;
+        Object detail = null;
         if (detailJson != null) {
             try {
                 detail = new JSONObject(detailJson);
@@ -425,45 +263,24 @@ final class AgentController {
                 // 非 JSON 的细节忽略
             }
         }
-        // 每帧级别的请求记录不进入时间线
-        if (!stage.startsWith("py_") && !stage.equals("screen")) {
-            addEvent(session, stage, detail);
-        }
-        session.lastStage = stage;
-        if ("runtime_installed".equals(stage)) {
-            session.runtimeInstalled = true;
-        }
-        // 有游戏内运行时时，阶段只以它的 runtime.world 为准：它等玩家加载完成才报告进入世界，
-        // 而宿主的 offline_world_entered 在 level_id 有效时就到了（比加载完成早 10–15 秒），只留作时间线证据。
-        // 没有运行时（例如安装失败）时仍用它推进阶段。
-        if ("offline_world_entered".equals(stage) && !session.runtimeInstalled && !PHASE_IN_WORLD.equals(session.phase)) {
-            // 运行时的 runtime.world 可能先到（见 onRuntimeWorld）：同一次进入世界只计一次
-            session.phase = PHASE_IN_WORLD;
-            session.worldEpoch++;
-            persist();
-        }
-        changed();
+        session("game_event", args("session", sessionId, "stage", stage, "detail", detail));
     }
 
-    private void onGameDied(GameSession target) {
+    private void onGameDied(String sessionId, int pid) {
         synchronized (this) {
-            if (!target.live()) {
-                return;
+            if (sessionId.equals(clientSession)) {
+                gameClient = null;
+                gameDeath = null;
+                clientSession = null;
             }
-            target.client = null;
-            target.death = null;
-            if (target.stopRequested) {
-                finishExit(target, "stopped", "已停止", null);
-                return;
-            }
-            finishExit(target, "died", "游戏进程退出", null);
+            session("game_died", args("session", sessionId));
+            updateLocks();
         }
         // 系统的退出记录可能稍后才可读
-        final int pid = target.pid;
-        handler.postDelayed(() -> enrichExit(target, pid), 800);
+        handler.postDelayed(() -> enrichExit(sessionId, pid), 800);
     }
 
-    private void enrichExit(GameSession target, int pid) {
+    private void enrichExit(String sessionId, int pid) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || pid <= 0) {
             return;
         }
@@ -473,49 +290,73 @@ final class AgentController {
             return;
         }
         ApplicationExitInfo info = infos.get(0);
-        synchronized (this) {
-            if (target.exit == null) {
-                return;
-            }
-            try {
-                target.exit.put("system_reason", exitReasonName(info.getReason()))
-                        .put("system_description", info.getDescription())
-                        .put("status", info.getStatus())
-                        .put("importance", info.getImportance());
-            } catch (JSONException ignored) {
-                // 同上
-            }
-            persist();
-            changed();
-        }
-    }
-
-    private void finishExit(GameSession target, String reason, String message, JSONObject detail) {
-        target.phase = PHASE_EXITED;
         try {
-            target.exit = new JSONObject().put("reason", reason).put("message", message)
-                    .put("at", System.currentTimeMillis()).put("detail", detail);
+            JSONObject details = new JSONObject()
+                    .put("system_reason", exitReasonName(info.getReason()))
+                    .put("system_description", info.getDescription())
+                    .put("status", info.getStatus())
+                    .put("importance", info.getImportance());
+            session("exit_details", args("session", sessionId, "info", details));
         } catch (JSONException ignored) {
-            // 同上
-        }
-        addEvent(target, "exited", target.exit);
-        if (target == session) {
-            persist();
-            updateLocks();
-            changed();
+            // 不影响会话
         }
     }
 
-    private void unlinkClient(GameSession target) {
-        if (target.client != null && target.death != null) {
+    private void unlinkClient() {
+        if (gameClient != null && gameDeath != null) {
             try {
-                target.client.asBinder().unlinkToDeath(target.death, 0);
+                gameClient.asBinder().unlinkToDeath(gameDeath, 0);
             } catch (RuntimeException ignored) {
                 // 已经死亡
             }
         }
-        target.client = null;
-        target.death = null;
+        gameClient = null;
+        gameDeath = null;
+        clientSession = null;
+    }
+
+    // ---- 原生会话状态机 --------------------------------------------------------
+
+    /** 原生 GameSessions 的一个操作（op 见 agent_jni.cpp 的 sessionOnIo），返回结果；没有结果（null）或 agent 未启动时为 null。 */
+    private static JSONObject session(String op, JSONObject arguments) {
+        String raw = NativeAgent.session(op, arguments == null ? "{}" : arguments.toString());
+        if (raw == null || raw.equals("null")) {
+            return null;
+        }
+        try {
+            JSONObject result = new JSONObject(raw);
+            if (result.has("error") && !result.optBoolean("ok", true)) {
+                Log.w(TAG, "session " + op + " failed: " + raw);
+                return null;
+            }
+            return result;
+        } catch (JSONException e) {
+            Log.w(TAG, "session " + op + " returned " + raw);
+            return null;
+        }
+    }
+
+    private static JSONObject args(Object... pairs) {
+        JSONObject value = new JSONObject();
+        try {
+            for (int index = 0; index + 1 < pairs.length; index += 2) {
+                value.put((String) pairs[index], pairs[index + 1] == null ? JSONObject.NULL : pairs[index + 1]);
+            }
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        return value;
+    }
+
+    private static boolean sessionLive() {
+        JSONObject live = session("live", null);
+        return live != null && live.optBoolean("live");
+    }
+
+    private static String currentSessionId() {
+        JSONObject live = session("live", null);
+        String id = live != null ? live.optString("session", "") : "";
+        return id.isEmpty() ? null : id;
     }
 
     private static String exitReasonName(int reason) {
@@ -645,7 +486,7 @@ final class AgentController {
      * 或 AI 路线有游戏会话（PC 经 logs 读日志）。都不需要时停掉，省去持续的发现广播。停止不清空已收到的日志。
      */
     private void syncSafaia() {
-        boolean wanted = consoleOn || (session != null && session.live());
+        boolean wanted = consoleOn || sessionLive();
         if (wanted && !safaiaOn) {
             if (!NativeAgent.safaiaStart()) {
                 Log.w(TAG, "safaia start failed " + NativeAgent.safaiaStatus());
@@ -766,7 +607,8 @@ final class AgentController {
     private JSONObject shot(JSONObject params) {
         IGameClient client;
         synchronized (this) {
-            client = session != null && session.live() ? session.client : null;
+            String current = currentSessionId();
+            client = current != null && current.equals(clientSession) && sessionLive() ? gameClient : null;
         }
         if (client == null) {
             return failure("game_not_running", "游戏没有在运行");
@@ -798,16 +640,14 @@ final class AgentController {
     }
 
     private synchronized JSONObject launchFromPc(JSONObject params) {
-        String world = params.optString("world", "");
-        if (params.optBoolean("reuse") && session != null && session.live()
-                && (world.isEmpty() || world.equals(session.worldId))) {
-            try {
-                return new JSONObject().put("ok", true).put("reused", true)
-                        .put("session", session.id).put("world_id", session.worldId)
-                        .put("world_name", session.worldName).put("phase", session.phase)
-                        .put("world_epoch", session.worldEpoch);
-            } catch (JSONException e) {
-                throw new IllegalStateException(e);
+        if (params.optBoolean("reuse")) {
+            JSONObject reuse = session("reusable", args("world", params.optString("world", "")));
+            if (reuse != null) {
+                try {
+                    return reuse.put("ok", true);
+                } catch (JSONException e) {
+                    throw new IllegalStateException(e);
+                }
             }
         }
         JSONObject runtime;
@@ -834,11 +674,10 @@ final class AgentController {
 
     private String lastPublished;
 
-    /** 推给 PC 的状态：游戏会话（含时间线）、dev 运行时、就绪条件。只在变化时推送。 */
+    /** 推给 PC 的状态：dev 运行时、就绪条件（游戏会话由原生侧直接合并）。只在变化时推送。 */
     private void publishToPc(JSONObject snapshot) {
         try {
             JSONObject state = new JSONObject()
-                    .put("game", snapshot.opt("game"))
                     .put("runtime", snapshot.opt("runtime"))
                     .put("readiness", snapshot.opt("readiness"));
             String text = state.toString();
@@ -878,10 +717,15 @@ final class AgentController {
                     .put("runtime_hub", hub)
                     .put("link", link)
                     .put("console", consoleJson())
-                    .put("game", session != null ? session.toJson(true) : new JSONObject().put("phase", PHASE_NONE));
+                    .put("game", gameJson());
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private static JSONObject gameJson() throws JSONException {
+        JSONObject game = session("state", null);
+        return game != null ? game : new JSONObject().put("phase", PHASE_NONE);
     }
 
     void register(IAgentListener listener) {
@@ -891,6 +735,16 @@ final class AgentController {
 
     void unregister(IAgentListener listener) {
         listeners.unregister(listener);
+    }
+
+    /** 原生会话状态变化（原生 io 线程上调用，立即返回）：在 control 线程上刷新保活锁与推送。 */
+    void onSessionChanged() {
+        handler.post(() -> {
+            synchronized (AgentController.this) {
+                updateLocks();
+            }
+            push(false);
+        });
     }
 
     /** 状态有变化：推送给监听者并刷新通知（在 control 线程上执行）。 */
@@ -941,7 +795,7 @@ final class AgentController {
     /** 游戏运行期间保持 CPU 唤醒；配置了 PC 链路时保持 Wi-Fi 高性能模式，避免省电造成的延迟尖峰。 */
     private void updateLocks() {
         syncSafaia();
-        boolean gameActive = session != null && session.live();
+        boolean gameActive = sessionLive();
         if (gameActive && !gameWakeLock.isHeld()) {
             gameWakeLock.acquire();
         } else if (!gameActive && gameWakeLock.isHeld()) {
@@ -955,29 +809,7 @@ final class AgentController {
         }
     }
 
-    // ---- 持久化 --------------------------------------------------------------
-
-    private void persist() {
-        if (session == null) {
-            return;
-        }
-        try {
-            write(new File(app.getFilesDir(), SESSION_FILE), session.toJson(true).toString()); // 时间线随会话保存，agent 重启后仍可查看
-        } catch (JSONException e) {
-            Log.w(TAG, "cannot serialize session", e);
-        }
-    }
-
-    private static void addEvent(GameSession target, String stage, JSONObject detail) {
-        try {
-            target.events.addLast(new JSONObject().put("t", System.currentTimeMillis()).put("stage", stage).put("detail", detail));
-        } catch (JSONException ignored) {
-            // 同上
-        }
-        while (target.events.size() > MAX_EVENTS) {
-            target.events.removeFirst();
-        }
-    }
+    // ---- 工具 ----------------------------------------------------------------
 
     static JSONObject failure(String code, String message) {
         try {
