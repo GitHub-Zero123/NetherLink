@@ -49,6 +49,9 @@ if(WIN32)
     target_link_libraries(netherlink_asio INTERFACE ws2_32 mswsock)
 endif()
 
+# zstd：Mod 上传流的压缩（两端各用一份同版本的源码）
+add_subdirectory(third_party/zstd)
+
 add_subdirectory(src/common)
 add_subdirectory(src/proto)
 add_subdirectory(src/link)
