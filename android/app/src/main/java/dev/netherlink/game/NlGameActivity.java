@@ -1,6 +1,9 @@
 package dev.netherlink.game;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.loader.ResourcesLoader;
 import android.content.res.loader.ResourcesProvider;
 import android.os.Bundle;
@@ -14,7 +17,8 @@ import java.io.IOException;
  * 1. 让 Activity 的资源与主题来自 dev 版 APK（ResourcesLoader，API 30+；主题 ID 读自 dev 版 Manifest）；
  * 2. getClassLoader 返回游戏类加载器；
  * 3. 跳过网易 SDK 初始化与登录（unisdkInit），改为引擎就绪后经 Python 桥离线进世界（OfflineLauncher）；
- * 4. 记录生命周期证据。
+ * 4. 不注册 dev 版的移动网络提醒（见 registerReceiver）；
+ * 5. 记录生命周期证据。
  * 除 unisdkInit 外，不改写任何 native 回调的行为（setRuntimeMsg、tick 只观察后交还父类）。
  *
  * 本类只在游戏类加载器中使用；编译时依赖 engine-contract 中的空声明。
@@ -25,8 +29,12 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
     private static String runtimeLibDir;
     private static String sessionDir;
 
+    /** dev 版在 onResume 注册、onPause 注销的网络监听：Wi-Fi 断开且有移动网络时弹"正在使用移动网络"提醒。 */
+    private static final String NETWORK_NAG = "com.mojang.minecraftpe.mcNetWorkStateReceiver";
+
     private OfflineLauncher launcher;
     private AgentLink agentLink;
+    private BroadcastReceiver suppressedReceiver;
 
     /** 由 GameComponentFactory 在构造实例前通过反射调用。 */
     public static void configure(String apk, String[] splits, String libDir, String session) {
@@ -122,6 +130,32 @@ public class NlGameActivity extends com.mojang.minecraftpe.MainActivity {
         });
         Bootstrap.setSink(agentLink::report);
         agentLink.bind();
+    }
+
+    /**
+     * 不注册移动网络提醒。它用 onReceive 收到的 Context 弹 AlertDialog，而本类的 base context 是带 dev 版资源的
+     * 配置 Context（见 attachBaseContext），不是 Activity，没有窗口令牌：一弹就抛 BadTokenException，整个游戏进程崩溃
+     * （模拟器的虚拟 Wi-Fi 偶尔掉线就会触发）。这个提醒对 AI 驱动没有意义，弹出来还会挡住游戏，所以直接不注册。
+     * 其他监听原样交给父类。
+     */
+    @Override
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        if (receiver != null && NETWORK_NAG.equals(receiver.getClass().getName())) {
+            if (suppressedReceiver == null) {
+                Bootstrap.record("network_nag_suppressed");
+            }
+            suppressedReceiver = receiver;
+            return null;
+        }
+        return super.registerReceiver(receiver, filter);
+    }
+
+    @Override
+    public void unregisterReceiver(BroadcastReceiver receiver) {
+        if (receiver != null && receiver == suppressedReceiver) {
+            return; // 从未注册：交给父类会抛 IllegalArgumentException
+        }
+        super.unregisterReceiver(receiver);
     }
 
     /** 跳过网易 SDK 初始化：它会进入用户协议与账号登录，自动化测试不需要也不能依赖它。 */
