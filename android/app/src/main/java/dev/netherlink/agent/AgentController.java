@@ -421,7 +421,7 @@ final class AgentController {
                 .put("version_code", info.versionCode)
                 .put("signer", info.signerSha256)
                 .put("verified", info.verified)
-                .put("verified_versions", new JSONArray(java.util.Arrays.asList(DevRuntime.VERIFIED_VERSION_NAMES)))
+                .put("verified_versions", new JSONArray(java.util.Arrays.asList(DevRuntime.VERIFIED_SERIES)))
                 .put("usable", info.engineLibraryPresent)
                 .put("engine_present", info.engineLibraryPresent)
                 .put("confirmed", DevRuntime.isConfirmed(app, info));

@@ -25,14 +25,14 @@ public final class DevRuntime {
     public static final String GAME_ACTIVITY = "com.mojang.minecraftpe.MainActivity";
 
     /**
-     * NetherLink 实际验证过的版本（versionCode 与对应的版本名）。其他版本不拒绝：引擎接口在版本之间通常不变，
-     * 但没有验证过，向导里明确告知用户已验证的是哪个版本、可能存在兼容问题，由用户自己确认是否使用。
+     * NetherLink 验证过的大版本（版本名的前两段）。同一大版本内的小版本只是补丁修复，视为已验证。
+     * 其他大版本不拒绝：引擎接口在版本之间通常不变，但没有验证过，向导里明确告知用户已验证的是哪些版本、
+     * 可能存在兼容问题，由用户自己确认是否使用。
+     * 实测记录：3.10.100.301421（模拟器）、3.9.100.297020（真机）。
      */
-    private static final long[] VERIFIED_VERSION_CODES = {
-            840301421L,
-    };
-    public static final String[] VERIFIED_VERSION_NAMES = {
-            "3.10.100.301421",
+    public static final String[] VERIFIED_SERIES = {
+            "3.9",
+            "3.10",
     };
 
     /**
@@ -82,7 +82,7 @@ public final class DevRuntime {
         result.splitSourceDirs = app.splitSourceDirs == null ? new String[0] : app.splitSourceDirs;
         result.nativeLibraryDir = app.nativeLibraryDir;
         result.signerSha256 = signerDigest(info.signingInfo);
-        result.verified = isVerified(result.versionCode);
+        result.verified = isVerified(result.versionName);
         result.engineLibraryPresent = app.nativeLibraryDir != null
                 && new File(app.nativeLibraryDir, "libminecraftpe.so").isFile();
         result.gameActivityTheme = resolveGameActivityTheme(pm, app);
@@ -98,9 +98,22 @@ public final class DevRuntime {
         }
     }
 
-    public static boolean isVerified(long versionCode) {
-        for (long verified : VERIFIED_VERSION_CODES) {
-            if (verified == versionCode) {
+    /** 版本名的大版本（前两段），例如 3.10.100.301421 → 3.10；无法解析时为 null。 */
+    public static String seriesOf(String versionName) {
+        if (versionName == null) {
+            return null;
+        }
+        String[] parts = versionName.trim().split("\\.");
+        if (parts.length < 2 || !parts[0].matches("\\d+") || !parts[1].matches("\\d+")) {
+            return null;
+        }
+        return Integer.parseInt(parts[0]) + "." + Integer.parseInt(parts[1]);
+    }
+
+    public static boolean isVerified(String versionName) {
+        String series = seriesOf(versionName);
+        for (String verified : VERIFIED_SERIES) {
+            if (verified.equals(series)) {
                 return true;
             }
         }

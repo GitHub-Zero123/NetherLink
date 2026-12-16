@@ -305,7 +305,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
             JSONArray versions = runtime.optJSONArray("verified_versions");
             StringBuilder list = new StringBuilder();
             for (int index = 0; versions != null && index < versions.length(); index++) {
-                list.append(index == 0 ? "" : "、").append(versions.optString(index));
+                list.append(index == 0 ? "" : "、").append(versions.optString(index)).append(".x");
             }
             TextView warning = ui.caption("NetherLink 已在 " + list + " 上验证。当前版本 " + runtime.optString("version")
                     + " 未经验证：引擎接口在版本之间通常不变，但可能出现启动失败、进不了世界或部分功能异常。"

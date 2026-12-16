@@ -382,8 +382,9 @@ AI   nlk launch      → 之后与 MCDK 的体感一致
 
 1. 在 Manifest 中声明 `<queries><package android:name="com.netease.mctest"/></queries>`（Android 11+ 的包可见性），**不需要** `QUERY_ALL_PACKAGES`。
 2. 运行时读取 `ApplicationInfo`，拿到 `sourceDir`（base.apk）、`nativeLibraryDir` 和 `versionCode`。
-3. **版本确认**：已验证的 versionCode 记在 `DevRuntime.VERIFIED_VERSION_CODES`（当前 3.10.100.301421）。其他版本不拒绝——引擎接口在版本之间通常不变——
-   向导里标为"未验证"，写明已验证的版本和可能的兼容问题，由用户确认后使用。确认记录绑定 versionCode 与签名，任一变化都需要重新确认。
+3. **版本确认**：按大版本（版本名前两段）验证，记在 `DevRuntime.VERIFIED_SERIES`（当前 3.9、3.10；实测过 3.9.100.297020 真机、3.10.100.301421 模拟器），
+   同一大版本内的小版本是补丁修复，视为已验证。其他大版本不拒绝——引擎接口在版本之间通常不变——
+   向导里标为"未验证"，写明已验证的大版本和可能的兼容问题，由用户确认后使用。确认记录绑定 versionCode 与签名，任一变化都需要重新确认。
    唯一的硬条件是引擎库 `libminecraftpe.so`（arm64）存在，缺失时为 `runtime_engine_missing`。`runtime` 状态里有 `verified`、`verified_versions`、`usable`。
 4. **代码（已实现，`android/`）**：`AppComponentFactory` 拦截 Manifest 中声明的 `com.mojang.minecraftpe.MainActivity`，构造游戏类加载器 `DexClassLoader([NetherLink base.apk, dev base.apk(+splits)], 父 = 平台加载器)`，实例化 **`NlGameActivity extends com.mojang.minecraftpe.MainActivity`**。这个薄子类只负责资源、`getClassLoader` 和生命周期证据，其余全部沿用 dev 版自己的实现。
    - 与 mcpywrap 的区别：mcpywrap 用 903 行的类**整体替换** `MainActivity`，并给几百个 native 回调写桩；薄子类只覆盖几个方法，对版本变化不敏感得多。
