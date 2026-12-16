@@ -147,6 +147,36 @@ std::vector<CommandSpec> buildCommands() {
     );
 
     const auto session = sessionHandlers();
+    const auto shot = flag("shot", "Also capture the game after the request; returns a local image path");
+    const auto screen = valued("screen", "name", "Full screen name, e.g. hud.hud_screen; actions require it on top");
+    const auto observe = flag("observe", "Include the player and screen state after the actions");
+    list.push_back({"observe", "Read the current world, player, screen stack, canvas, pixels and input support",
+                    {shot, timeoutOption("10")}, {}, "M4", session.automation, {}});
+    list.push_back({"ui", "Inspect the engine UI or click a visible control (not an Android system view)",
+                    {screen, valued("path", "path", "Full control path or unique slash-delimited suffix"),
+                     valued("text", "text", "Visible caption, exact match preferred over substring"),
+                     flag("all", "Include non-interactive controls in tree"),
+                     valued("depth", "n", "Tree depth from root (0..36)"),
+                     valued("limit", "n", "Page size for tree/find (1..100, default 30; capped at 8 KiB)"),
+                     valued("offset", "n", "Continue from the last page's next offset"),
+                     shot, observe, timeoutOption("10")},
+                    {positional("operation", "list screens; tree/find controls; inspect, click or wait for a target",
+                                true, {"list", "tree", "find", "inspect", "click", "wait"})},
+                    "M4", session.automation, {}});
+    list.push_back({"input", "Send bounded input to the running game; automatic release",
+                    {valued("duration", "ms", "Hold, move or key (1..5000 ms); swipe (16..3000 ms)"),
+                     valued("unit", "unit", "tap/hold coordinates: relative (0..1, default), px or ui", {"relative", "px", "ui"}),
+                     screen, shot, observe, timeoutOption("10")},
+                    {positional("action", "tap/hold x y; swipe x y to_x to_y (relative); key binding; move direction; walk_to x z (direct, <=16 blocks); look pitch yaw; jump; back",
+                                true, {"tap", "hold", "swipe", "key", "move", "walk_to", "look", "jump", "back"}),
+                     {"args", "Action arguments. Move: forward, back, left or right. Look: degrees", false, {}, true}},
+                    "M4", session.automation, {}});
+    list.push_back({"act", "Run up to 32 actions on client ticks, stopping at the first failure; use wait_ui to assert effects",
+                    {valued("file", "path", "JSON array or {actions:[...]}; '-' reads stdin", {}, 'f'),
+                     valued("actions", "json", "Inline JSON steps: input actions, click, wait_ui or wait (duration_ms)"),
+                     flag("cancel", "Cancel the running sequence and release held input"),
+                     shot, observe, timeoutOption("10")},
+                    {}, "M4", session.automation, {}});
     list.push_back({"pair", "Open the pairing window on the PC screen; exits 10 with the steps for the user",
                     {flag("usb", "Also send the pairing request to the phone over USB (adb); the user confirms it on the phone. Turns the USB route on"),
                      valued("serial", "serial", "With --usb: only this adb device (see `adb devices`); default: every connected phone")},

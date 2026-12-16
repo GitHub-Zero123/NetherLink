@@ -72,7 +72,10 @@ Result<ParsedArgs> parseArgs(const std::span<const std::string> args) {
     for (std::size_t index = 0; index < args.size(); ++index) {
         const std::string& token = args[index];
 
-        const bool isOption = !optionsTerminated && token.size() > 1 && token[0] == '-';
+        // Negative pitch, yaw and key codes are positional values, not grouped short options.
+        const bool inputNumber = parsed.command == "input" && !parsed.positionals.empty() && token.size() > 1 &&
+                                 token[0] == '-' && ((token[1] >= '0' && token[1] <= '9') || token[1] == '.');
+        const bool isOption = !optionsTerminated && !inputNumber && token.size() > 1 && token[0] == '-';
         if (!optionsTerminated && token == "--") {
             optionsTerminated = true;
             continue;

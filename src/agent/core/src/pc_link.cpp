@@ -81,6 +81,9 @@ public:
         timer_.cancel();
         probeTimer_.cancel();
         pairingTimer_.cancel();
+        if (online_ && options_.onOffline) {
+            options_.onOffline();
+        }
         online_ = switching_ = false;
         if (link_) {
             auto previous = std::move(*link_);
@@ -350,6 +353,9 @@ private:
             return;
         }
         if (online_) {
+            if (options_.onOffline) {
+                options_.onOffline();
+            }
             // 在线后断开：下一轮从头开始（优先 USB）；改走 USB 时立即重连，否则先退避一下
             online_ = false;
             index_  = 0;

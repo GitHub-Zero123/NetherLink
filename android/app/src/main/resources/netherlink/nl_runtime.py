@@ -174,14 +174,15 @@ def _execute(code, namespace, side, request_id):
 # 运行时
 
 class _Task(object):
-    __slots__ = ('request_id', 'side', 'code', 'received_at', 'kind', 'params')
+    __slots__ = ('request_id', 'side', 'code', 'received_at', 'kind', 'params', 'connection')
 
     def __init__(self, request_id, side, code, kind='exec', params=None):
         self.request_id = request_id
         self.side = side
         self.code = code
         self.received_at = time.time()
-        self.kind = kind          # exec | reload_python | reload_world
+        self.kind = kind          # exec | reload_python | reload_world | automation
+        self.connection = None
         self.params = params or {}
 
 
@@ -214,6 +215,9 @@ class Runtime(object):
             'server': {'__name__': '__netherlink_server__'},
         }
         self._client_tasks = collections.deque()
+        self._automation_script = config.get('automation_script')
+        self._automation = None
+        self._action = None
         self._queue_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._sock = None
@@ -333,6 +337,15 @@ class Runtime(object):
                 return
             with self._queue_lock:
                 self._client_tasks.append(_Task(request_id, side, code))  # 服务端任务也先在主线程 pump 中投递
+        elif method == 'gesture.done':
+            with self._queue_lock:
+                self._client_tasks.append(_Task(request_id, 'client', None, 'gesture_done', params))
+            self._reply(request_id, result={})
+        elif method == 'game.automation':
+            task = _Task(request_id, 'client', None, 'automation', params)
+            task.connection = self._sock
+            with self._queue_lock:
+                self._client_tasks.append(task)
         elif method == 'py.reload':
             modules = params.get('modules') or []
             if not isinstance(modules, list) or not all(isinstance(name, basestring) for name in modules):
@@ -348,7 +361,7 @@ class Runtime(object):
             self._reply(request_id, error=(-32601, 'unknown method %s' % method, 'not_implemented'))
 
     def _notify(self, method, params):
-        self._send({'jsonrpc': '2.0', 'method': method, 'params': params})
+        return self._send({'jsonrpc': '2.0', 'method': method, 'params': params})
 
     def _reply(self, request_id, result=None, error=None):
         message = {'jsonrpc': '2.0', 'id': request_id}
@@ -405,12 +418,90 @@ class Runtime(object):
             if task.kind == 'reload_python':
                 self._complete(task, self._reload_python(task.params.get('modules')))
             elif task.kind == 'reload_world':
+                self._cancel_action('World reload', 'game_world_not_ready')
                 self._reload_world(task)
+            elif task.kind == 'automation':
+                self._automation_request(task)
+            elif task.kind == 'gesture_done':
+                if self._action:
+                    self._action[1].gesture_done(task.params)
             elif task.side == 'client':
                 self._complete(task, _execute(task.code, self.namespaces['client'], 'client', task.request_id))
             else:
                 self._dispatch_server(task)
+        if self._action:
+            task, job = self._action
+            if self._sock is not task.connection or not ready or job.engine.level != level or self._world_reload:
+                self._cancel_action('Session or world ended', 'game_world_not_ready')
+            else:
+                result = job.tick(time.time())
+                if result is not None:
+                    self._action = None
+                    if task.params.get('observe'):
+                        result['observation'] = self._automation.optional(job.engine.observe)
+                    self._answer_action(task, result)
         return processed
+
+    def _answer_action(self, task, result):
+        # 新连接的 RPC id 可能重新从 1 开始，旧任务不能在新连接上回复。
+        if self._sock is task.connection:
+            self.stats['completed'] += 1
+            result['elapsed_ms'] = int((time.time() - task.received_at) * 1000)
+            self._reply(task.request_id, result=_json_safe(result))
+
+    def _cancel_action(self, reason, code):
+        if not self._action:
+            return False
+        task, job = self._action
+        self._action = None
+        self._answer_action(task, job.finish({'code': code, 'message': reason}))
+        return True
+
+    def _automation_request(self, task):
+        if task.connection is not self._sock:
+            return
+        params = task.params
+        op = params.get('op')
+        if op == 'cancel':
+            code = params.get('reason')
+            if code not in ('device_offline', 'game_world_not_ready'):
+                code = 'invalid_argument'
+            cancelled = self._cancel_action('Action cancelled', code)
+            self._answer_action(task, {'cancelled': cancelled})
+            return
+        if not self.state.get('ready') or self._world_reload:
+            self._reply(task.request_id, error=(-32000, 'Wait for the game world', 'game_world_not_ready'))
+            return
+        try:
+            if self._automation is None:
+                module = types.ModuleType('_nl_automation')
+                execfile(self._automation_script, module.__dict__)
+                self._automation = module
+            api = self._automation
+            deadline = task.received_at + params['timeout_ms'] / 1000.0
+            if time.time() >= deadline:
+                raise api.ActionError('Expired before execution', 'timeout')
+            engine = api.Engine()
+            engine.runtime = self
+            if op in ('observe', 'list', 'tree', 'find', 'inspect'):
+                result = api.query(engine, params)
+                result['busy'] = bool(self._action)
+                self._answer_action(task, result)
+            elif op == 'act':
+                if self._action:
+                    raise api.ActionError('Another sequence is active; use nlk act --cancel')
+                self._action = (task, api.Job(engine, params.get('actions'), deadline))
+            else:
+                raise api.ActionError('Unknown automation operation')
+        except Exception as exc:
+            if self._automation is None:
+                self._reply(task.request_id, error=(-32000, 'Cannot load automation: ' + str(exc), 'not_implemented'))
+            else:
+                error = self._automation.failure(exc)
+                result = {'error': error}
+                if 'index' in error:
+                    result.update(completed=0, index=error.pop('index'), steps=[])
+                self._answer_action(task, result)
 
     # --- 重载（游戏主线程） ------------------------------------------------------
 

@@ -2,6 +2,7 @@
 // 每个命令都是一次性的：经本机控制通道问 daemon，阻塞到完成或超时，输出一个 JSON。
 
 #include "session_commands.hpp"
+#include "automation.hpp"
 
 #include "daemon_client.hpp"
 #include "log_output.hpp"
@@ -10,6 +11,7 @@
 #include "netherlink/common/file_tree.hpp"
 #include "netherlink/host/adb.hpp"
 #include "netherlink/host/log_filter.hpp"
+#include "netherlink/host/local_machine.hpp"
 #include "netherlink/host/mcdev_project.hpp"
 #include "netherlink/host/mod_sync.hpp"
 
@@ -719,7 +721,8 @@ std::filesystem::path defaultShotPath(const std::string& format) {
 #endif
     char name[64];
     std::strftime(name, sizeof(name), "shot-%Y%m%d-%H%M%S", &local);
-    return std::filesystem::current_path() / ".netherlink" / "shots" / (std::string(name) + "." + format);
+    // Several actions can capture evidence within one second, including from parallel CLI processes.
+    return std::filesystem::current_path() / ".netherlink" / "shots" / (std::string(name) + "-" + host::randomHex(4) + "." + format);
 }
 
 Result<CommandOutcome> runShot(const ParsedArgs& args, Context& context) {
@@ -817,6 +820,53 @@ Result<CommandOutcome> runShot(const ParsedArgs& args, Context& context) {
                     {"full_height", captured.result.value("full_height", 0)},
                     {"region", region.is_null() ? json::array({0, 0, 1, 1}) : region},
                     {"region_px", captured.result.value("region_px", json::object())}};
+    return outcome;
+}
+
+Result<CommandOutcome> runAutomation(const ParsedArgs& args, Context& context) {
+    auto timeout = timeoutArg(args, 10);
+    if (!timeout || timeout.value().count() < 1 || timeout.value() > 60s) {
+        return makeError(ErrorCode::invalid_argument, "--timeout must be between 0.001 and 60 seconds");
+    }
+    auto params = automationParams(args);
+    if (!params) {
+        return std::move(params).error();
+    }
+    params.value()["timeout_ms"] = timeout.value().count();
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    const auto response = deviceCall(daemon.value(), deviceArg(args), "game.automation", std::move(params).value(),
+                                     timeout.value() + 5s);
+    if (!response.ok) {
+        auto failure = failed(response);
+        if (failure.failure->code == ErrorCode::not_implemented) {
+            failure.failure->hint = "Install the automation-enabled NetherLink APK and restart the test game";
+        }
+        return failure;
+    }
+    CommandOutcome outcome;
+    outcome.data = response.result;
+    if (const auto error = outcome.data.find("error"); error != outcome.data.end() && error->is_object()) {
+        const auto code = errorCodeFromString(error->value("code", "")).value_or(ErrorCode::internal_error);
+        const auto prefix = outcome.data.contains("index") ? "Step " + std::to_string(outcome.data.value("index", 0) + 1) + ": " : "";
+        outcome.failure = makeError(code, prefix + error->value("message", "Game action failed"));
+    }
+    if (args.has("shot")) {
+        // A failed screenshot must not turn a successful input into a retryable command.
+        ParsedArgs capture;
+        capture.command = "shot";
+        if (args.has("device")) {
+            capture.options["device"] = {*args.value("device")};
+        }
+        auto image = runShot(capture, context);
+        if (image && !image.value().failure) {
+            outcome.data["shot"] = std::move(image.value().data);
+        } else {
+            outcome.data["shot_error"] = image ? image.value().failure->message : image.error().message;
+        }
+    }
     return outcome;
 }
 
@@ -1617,6 +1667,7 @@ SessionHandlers sessionHandlers() {
     handlers.wait    = runWait;
     handlers.status  = runStatus;
     handlers.exec    = runExec;
+    handlers.automation = runAutomation;
     handlers.logs    = runLogs;
     handlers.call    = runCall;
     handlers.reload  = runReload;

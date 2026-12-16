@@ -1,5 +1,6 @@
 add_library(nl_cli STATIC
     src/args.cpp
+    src/automation.cpp
     src/commands.cpp
     src/exit_codes.cpp
     src/log_output.cpp

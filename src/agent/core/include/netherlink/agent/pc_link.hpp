@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,6 +47,7 @@ struct PcLinkOptions {
     std::chrono::milliseconds usbProbeInterval{5'000}; // 0 表示不试
     link::MuxSessionOptions   mux;
     link::ChannelAcceptor     acceptChannel; // PC 打开的数据通道（例如 Mod 上传）；为空时全部拒绝
+    std::function<void()>     onOffline;     // 在线链路断开时立即撤销仍在执行的输入
 };
 
 class PcLink {

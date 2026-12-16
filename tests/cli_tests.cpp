@@ -1,4 +1,5 @@
 #include "netherlink/cli/app.hpp"
+#include "automation.hpp"
 #include "test_support.hpp"
 
 #include <nlohmann/json.hpp>
@@ -159,6 +160,9 @@ void schemaDescribesEverything() {
     CHECK(available.at("sync"));
     CHECK(available.at("shot"));
     CHECK(available.at("test"));
+    for (auto command : {"observe", "ui", "input", "act"}) {
+        CHECK(available.at(command));
+    }
     CHECK(!available.at("doctor"));
     CHECK(available.count("logs") == 1);
 
@@ -194,6 +198,37 @@ void helpAndGuide() {
     const auto guide = singleJson(runCli({"guide", "--json"}));
     CHECK(guide["data"]["format"] == "markdown");
     CHECK(guide["data"]["text"].get<std::string>().find("nlk schema --json") != std::string::npos);
+}
+
+void automationCommands() {
+    const auto params = [](std::vector<std::string> argv) {
+        auto parsed = nl::cli::parseArgs(argv);
+        CHECK(parsed.ok());
+        return nl::cli::automationParams(parsed.value()).value();
+    };
+    auto look = params({"input", "look", "-15.5", "-90", "--observe"});
+    CHECK(look["actions"][0]["pitch"] == -15.5 && look["actions"][0]["yaw"] == -90 && look["observe"] == true);
+    auto tap = params({"input", "tap", "65", "37", "--unit", "ui"});
+    CHECK(tap["actions"][0]["unit"] == "ui");
+    CHECK(params({"input", "walk_to", "-3.5", "8"})["actions"][0]["x"] == -3.5);
+    auto swipe = params({"input", "swipe", "0", "0.1", "0.4", "1", "--duration", "300"});
+    CHECK(swipe["actions"][0]["to_x"] == 0.4 && swipe["actions"][0]["duration_ms"] == 300);
+    auto click = params({"ui", "click", "--text", "主线关卡", "--screen", "hud.hud_screen"});
+    CHECK(click["op"] == "act" && click["actions"][0]["text"] == "主线关卡");
+    CHECK(params({"ui", "wait", "--path", "panel/button"})["actions"][0]["type"] == "wait_ui");
+    CHECK(params({"ui", "tree", "--all", "--limit", "8"})["limit"] == 8);
+    CHECK(params({"act", "--actions", R"({"actions":[{"type":"jump"}]})"})["actions"].size() == 1);
+    CHECK(params({"act", "--cancel"})["op"] == "cancel");
+    for (auto argv : std::vector<std::vector<std::string>>{
+             {"ui", "click"}, {"ui", "wait"}, {"ui", "list", "--text", "oops"}, {"ui", "tree", "--limit", "101"},
+             {"input", "look", "-91", "0"}, {"input", "tap", "nan", "0.2"}, {"input", "tap", "1.1", "0"},
+             {"input", "move", "forward", "--duration", "5001"}, {"input", "swipe", "0", "0", "1"},
+             {"input", "hold", "0.8"}, {"act", "--actions", "[]"}, {"act", "--cancel", "-f", "ignored"}}) {
+        argv.push_back("--json");
+        const auto response = runCli(argv);
+        CHECK(response.exitCode == 2);
+        CHECK(singleJson(response)["error"]["code"] == "invalid_argument");
+    }
 }
 
 void exitCodeMapping() {
@@ -232,6 +267,7 @@ int main() {
     plannedCommandsReportNotImplemented();
     schemaDescribesEverything();
     helpAndGuide();
+    automationCommands();
     exitCodeMapping();
     doubleDashStopsOptions();
     return nl::test::finish("cli_tests");

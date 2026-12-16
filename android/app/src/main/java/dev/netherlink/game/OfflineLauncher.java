@@ -121,6 +121,7 @@ final class OfflineLauncher {
             // 在进入任何世界之前安装运行时：Python 虚拟机全局存在，模块不随世界回收
             File runtimeScript = new File(sessionDir, "nl_runtime.py");
             copyResource("netherlink/nl_runtime.py", runtimeScript);
+            copyResource("netherlink/nl_automation.py", new File(sessionDir, "nl_automation.py"));
             launcher.runtimeScriptPath = runtimeScript.getAbsolutePath();
             launcher.dataRoots = roots;
             // 重载存档时运行时要重新进入同一个世界：安卓版没有 restart_local_game，只能退出后再执行一次进世界脚本
@@ -165,6 +166,7 @@ final class OfflineLauncher {
                 .put("port", port)
                 .put("token", token)
                 .put("session", sessionName)
+                .put("automation_script", new File(new File(runtimeScriptPath).getParent(), "nl_automation.py").getAbsolutePath())
                 .put("data_roots", dataRoots != null ? dataRoots : new JSONArray()) // 运行时据此找到行为包里的脚本（热更）
                 .put("start_world", startWorld != null ? startWorld : JSONObject.NULL);
         return rpc("__builtin__", "execfile", new JSONArray()

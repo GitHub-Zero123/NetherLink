@@ -522,6 +522,8 @@ void execReachesTheRuntime() {
 
     // 游戏未运行
     auto notRunning = pc.request("game.exec", {{"side", "client"}, {"code", "1+1"}});
+    CHECK(pc.request("game.automation", {{"op", "observe"}}).error().code == ErrorCode::game_not_running);
+    CHECK(pc.request("game.automation", {{"op", "act"}, {"timeout_ms", 60001}}).error().code == ErrorCode::invalid_argument);
     CHECK(!notRunning.ok() && notRunning.error().code == ErrorCode::game_not_running);
     CHECK(pc.request("game.exec", {{"side", "nowhere"}, {"code", "1"}}).error().code == ErrorCode::invalid_argument);
     CHECK(pc.request("game.exec", {{"side", "client"}}).error().code == ErrorCode::invalid_argument);
@@ -532,6 +534,19 @@ void execReachesTheRuntime() {
     nl::test::FakeRuntime runtime(runtimePort);
     runtime.hello(token);
     CHECK(waitUntil([&] { return agentIo.call([&] { return runtimeHub->status().value("connected", false); }); }));
+
+    std::thread observer([&] {
+        auto message = runtime.receive();
+        if (message) {
+            runtime.send({{"jsonrpc", "2.0"}, {"id", (*message)["id"]},
+                          {"result", {{"method", (*message)["method"]}, {"params", (*message)["params"]}}}});
+        }
+    });
+    auto observation = pc.request("game.automation", {{"op", "find"}, {"text", "主线关卡"}});
+    observer.join();
+    CHECK(observation && observation.value()["method"] == "game.automation");
+    CHECK(observation && observation.value()["params"]["text"] == "主线关卡");
+    CHECK(observation && observation.value()["params"]["timeout_ms"] == 10000);
 
     // 运行时在独立线程中应答：py.exec 回显代码，运行时内的 Python 异常作为正常结果返回
     std::thread responder([&] {

@@ -28,7 +28,13 @@ if(TARGET nl_host_core)
 endif()
 
 if(TARGET nl_cli)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME netherlink.automation_runtime
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/automation_tests.py")
+    endif()
     netherlink_add_test(cli_tests cli_tests.cpp)
+    target_include_directories(cli_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/host/cli/src")
     target_link_libraries(cli_tests PRIVATE NetherLink::cli)
     netherlink_add_test(log_cli_tests log_cli_tests.cpp)
     target_compile_definitions(log_cli_tests PRIVATE NETHERLINK_VERSION="${PROJECT_VERSION}")

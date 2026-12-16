@@ -39,6 +39,7 @@ final class AgentLink implements ServiceConnection {
     private static final int MAX_PENDING_EVENTS = 200;
 
     private final Activity activity;
+    private final GameGesture gestures = new GameGesture();
     private final String sessionId;
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -56,6 +57,11 @@ final class AgentLink implements ServiceConnection {
         @Override
         public String capture(String paramsJson, String path) {
             return ScreenCapture.capture(activity, paramsJson, path); // binder 线程：阻塞等主线程抓完
+        }
+
+        @Override
+        public String gesture(String paramsJson) {
+            return gestures.dispatch(activity, paramsJson);
         }
     };
 
@@ -85,6 +91,7 @@ final class AgentLink implements ServiceConnection {
     }
 
     void unbind() {
+        gestures.cancel();
         main.removeCallbacks(agentLost);
         if (bound) {
             bound = false;
@@ -145,6 +152,7 @@ final class AgentLink implements ServiceConnection {
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        gestures.cancel();
         // agent 进程退出：绑定仍在，系统会重启它并再次回调 onServiceConnected
         agent = null;
         Bootstrap.record("agent_disconnected", Bootstrap.detail("grace_ms", AGENT_LOST_GRACE_MS));

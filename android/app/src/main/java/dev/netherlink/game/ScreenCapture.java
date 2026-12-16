@@ -159,7 +159,7 @@ final class ScreenCapture {
         return new Handler(thread.getLooper());
     }
 
-    private static SurfaceView findSurface(View view) {
+    static SurfaceView findSurface(View view) {
         if (view instanceof SurfaceView) {
             return (SurfaceView) view;
         }

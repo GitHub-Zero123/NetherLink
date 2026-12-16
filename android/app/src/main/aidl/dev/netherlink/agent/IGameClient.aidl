@@ -7,4 +7,7 @@ interface IGameClient {
     // 截图：用 PixelCopy 抓游戏窗口，按 {scale, format: png|jpg, quality} 缩放编码后写到 path（agent 指定，
     // 在 nl/outbox 下）。阻塞到完成，返回 {"ok":true,"width":..,"height":..,"bytes":..} 或 {"ok":false,"error":{code,message}}
     String capture(String paramsJson, String path);
+
+    // 只向当前游戏窗口分发，一次有界手势或取消请求。
+    String gesture(String paramsJson);
 }

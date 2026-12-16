@@ -15,6 +15,7 @@ struct SessionHandlers {
     CommandHandler wait;
     CommandHandler status;
     CommandHandler exec;
+    CommandHandler automation;
     CommandHandler logs;
     CommandHandler call;
     CommandHandler reload;

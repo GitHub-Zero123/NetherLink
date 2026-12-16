@@ -1,0 +1,11 @@
+{
+  "actions": [
+    {"type": "wait_ui", "screen": "hud.hud_screen", "path": "QuZero_MainUI_main/panel/button"},
+    {"type": "click", "screen": "hud.hud_screen", "path": "QuZero_MainUI_main/panel/button"},
+    {"type": "wait_ui", "text": "主线关卡"},
+    {"type": "click", "text": "主线关卡"},
+    {"type": "wait_ui", "text": "前院关卡"},
+    {"type": "click", "text": "前院关卡"},
+    {"type": "wait_ui", "path": "levelbutton1/button", "text": "1"}
+  ]
+}

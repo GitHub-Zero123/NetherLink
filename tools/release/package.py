@@ -4,7 +4,8 @@
     python tools/release/package.py [--vcvars "<vcvars64.bat>"] [--java-home <JDK 17>] [--skip-build] [--allow-debug-signing]
 
 包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
-使用教程.md、AI使用说明.md（与 nlk guide 相同）、licenses/（第三方许可证）。旁边生成 SHA256SUMS.txt。
+使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档及示例、licenses/（第三方许可证）。
+旁边生成 SHA256SUMS.txt。
 
 APK 必须用发布密钥签名（见 android/app/build.gradle.kts 的签名说明）；用调试密钥签名的只能加 --allow-debug-signing
 打成测试包，文件名带 -debugsigned。
@@ -130,6 +131,12 @@ def main():
     shutil.copy2(apk, os.path.join(stage, 'NetherLink-%s.apk' % ver))
     shutil.copy2(os.path.join(ROOT, 'docs', '使用教程.md'), os.path.join(stage, '使用教程.md'))
     shutil.copy2(os.path.join(ROOT, 'docs', 'agents.md'), os.path.join(stage, 'AI使用说明.md'))
+    shutil.copy2(os.path.join(ROOT, 'CHANGELOG.md'), os.path.join(stage, '更新日志.md'))
+    # 保持文档与示例的相对路径，离线解压后链接和命令仍然可用。
+    for relative in ('docs/automation.md', 'tools/dev/scenarios/qupvz-levels.json'):
+        target = os.path.join(stage, relative)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy2(os.path.join(ROOT, relative), target)
     licenses = {
         'THIRD_PARTY_NOTICES.md': os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
         'zstd-LICENSE.txt': os.path.join(ROOT, 'third_party', 'zstd', 'LICENSE'),

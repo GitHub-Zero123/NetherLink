@@ -612,6 +612,26 @@ final class AgentController {
      */
     void handlePcRequest(long id, String method, JSONObject params) {
         handler.post(() -> {
+            if ("runtime.gesture".equals(method)) {
+                // 手势等待在单独的线程中，避免阻塞状态推送、停止游戏和取消动作。
+                IGameClient target;
+                synchronized (this) {
+                    target = clientSession != null && params.optString("session").equals(clientSession)
+                            && clientSession.equals(currentSessionId()) && sessionLive() ? gameClient : null;
+                }
+                if (target == null) {
+                    NativeAgent.completeRequest(id, failure("game_not_running", "游戏会话已结束").toString());
+                    return;
+                }
+                new Thread(() -> {
+                    try {
+                        NativeAgent.completeRequest(id, target.gesture(params.toString()));
+                    } catch (RemoteException | RuntimeException error) {
+                        NativeAgent.completeRequest(id, failure("game_not_running", "游戏手势调用失败").toString());
+                    }
+                }, "nl-gesture").start();
+                return;
+            }
             JSONObject result;
             try {
                 switch (method) {

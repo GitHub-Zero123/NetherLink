@@ -12,7 +12,8 @@
   <a href="#第一次调试">第一次调试</a> ·
   <a href="#同步与热重载">同步与热重载</a> ·
   <a href="#自动化测试">自动化测试</a> ·
-  <a href="#常见问题">常见问题</a>
+  <a href="#常见问题">常见问题</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod。游戏跑在安卓手机或模拟器上。你在电脑上改完脚本，运行一次 `nlk sync`，就能在游戏里验证改动。
@@ -42,7 +43,7 @@ NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod�
 | 环境 | 需要准备 |
 | --- | --- |
 | Windows x64 | `nlk.exe`，将它所在的目录加入 `PATH` |
-| 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装 NetherLink 的 `app-debug.apk` |
+| 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装同一发布包中的 `NetherLink-<版本>.apk` |
 | 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》（`com.netease.mctest`）；已验证 **3.9.x、3.10.x**，其他版本由用户在 App 里确认后使用 |
 
 [从源码构建 Windows 工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
@@ -94,6 +95,20 @@ nlk exec --side server -c "s.GetPlayerList()" --json
 JSON 输出将返回值、打印输出和异常分开放在 `data.value`、`data.stdout`、`data.exception`。Python 抛异常时退出码为 `6`，即使外层 `ok` 为 `true`，也要检查 `data.exception.traceback`。
 
 `nlk logs` 默认过滤后超过 50 行或 8 KiB 就写入临时 JSONL 文件，只返回摘要和路径。用 `--mode file` 强制写文件，或用 `--mode inline` 直接输出全部结果。临时文件满 24 小时后在下次读取日志时清理。
+
+## 游戏操作与 UI 测试
+
+使用配套版本的 CLI 和 APK，在已进入世界的前台游戏中执行。操作通过 NetherLink 发送，不需要 ADB 或无障碍权限。
+
+```powershell
+nlk observe --shot --json             # 玩家状态、界面栈、画布大小和截图路径
+nlk ui tree --limit 12 --json         # 当前屏幕的交互控件
+nlk ui find --text "主线关卡" --json
+nlk ui click --text "主线关卡" --shot --json
+nlk ui wait --text "前院关卡" --timeout 5 --json
+```
+
+按钮名称取决于具体 Mod。可按控件路径点击，或直接模拟触屏、按键和短距离移动。参见[自动化指令与验收示例](docs/automation.md)。
 
 ## 同步与热重载
 

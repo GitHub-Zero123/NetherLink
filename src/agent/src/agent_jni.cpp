@@ -114,6 +114,17 @@ public:
         sessions_->setOnChanged([this] { onSessionChanged(); });
         // 运行时的进出世界通知直接更新会话（不再绕道 Java）；其他通知交给 Java
         hub_->setNotificationHandler([this](const std::string& method, const json& params) {
+            // 引擎没有连续指针移动接口。只转发运行时生成的有界滑动，完成后回到同一动作。
+            if (method == "runtime.gesture") {
+                const auto id = textParam(params, "id");
+                forwardToJava(method, params, [this, id, cancel = boolParam(params, "cancel")](nl::Result<json> result) {
+                    if (cancel) return;
+                    json response{{"id", id}, {"ok", result.ok()}};
+                    if (!result) response["message"] = result.error().message;
+                    hub_->request("gesture.done", std::move(response), std::chrono::seconds(2), [](nl::Result<json>) {});
+                });
+                return;
+            }
             if (method == "runtime.world") {
                 try {
                     // 离开世界时 level_id 是 null
@@ -241,6 +252,7 @@ public:
                 options.pairingTimeout = std::chrono::seconds(15);
             }
             options.acceptChannel = acceptChannel_; // Mod 上传的数据通道
+            options.onOffline = [this] { cancelAutomation("device_offline"); };
             link_ = nl::agent::PcLink::create(io_, *registry_, std::move(options), methods_);
             link_->start();
             __android_log_print(ANDROID_LOG_INFO, kTag, "pc link started: %s", uri.c_str());
@@ -395,7 +407,11 @@ private:
             sessions_->attachFailed(id);
         } else if (op == "game_event") {
             const auto detail = args.find("detail");
-            sessions_->gameEvent(id, textParam(args, "stage"), detail != args.end() ? *detail : json());
+            const auto stage = textParam(args, "stage");
+            if (stage == "on_pause" && id == sessions_->sessionId()) {
+                cancelAutomation("game_world_not_ready");
+            }
+            sessions_->gameEvent(id, stage, detail != args.end() ? *detail : json());
         } else if (op == "game_died") {
             sessions_->gameDied(id);
         } else if (op == "exit_details") {
@@ -409,6 +425,11 @@ private:
             return json{{"ok", false}, {"error", {{"code", "invalid_argument"}, {"message", "unknown session op " + op}}}};
         }
         return json::object();
+    }
+
+    void cancelAutomation(const std::string& reason) {
+        hub_->request("game.automation", {{"op", "cancel"}, {"reason", reason}},
+                      std::chrono::seconds(2), [](nl::Result<json>) {});
     }
 
     // 会话变化：更新给 PC 的状态并推送；通知 Java 刷新界面与通知栏、保活锁（AgentBridge 立即返回）。
