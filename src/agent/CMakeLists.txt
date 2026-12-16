@@ -7,3 +7,9 @@ add_library(netherlink_agent SHARED
 netherlink_target_defaults(netherlink_agent)
 target_link_libraries(netherlink_agent PRIVATE NetherLink::agent_core log)
 target_compile_definitions(netherlink_agent PRIVATE NETHERLINK_VERSION="${PROJECT_VERSION}")
+# 16 KB 内存页对齐：部分新机型（Android 15+）用 16 KB 页，4 KB 对齐的库在那里加载不了，后台服务就起不来。
+# 只用于这个库：游戏进程里的 libnetherlink_game.so 保持 4 KB——游戏本体 libminecraftpe.so 本来就是 4 KB 对齐，
+# 而且 x86 模拟器的 ARM 翻译（berberis）在游戏进程里加载 16 KB 对齐的库会卡死（实测）。
+if(ANDROID)
+    target_link_options(netherlink_agent PRIVATE "-Wl,-z,max-page-size=16384")
+endif()

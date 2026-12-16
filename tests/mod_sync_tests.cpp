@@ -52,7 +52,7 @@ public:
         store.gameState  = [this] { return game_; };
         nl::agent::PcLinkOptions options;
         options.acceptChannel = nl::agent::addStoreMethods(*methods, store);
-        options.endpoint      = pc;
+        options.endpoints     = {pc};
         options.token         = "phone-token";
         options.deviceId      = "phone0000000000001";
         options.deviceName    = "Test Phone";

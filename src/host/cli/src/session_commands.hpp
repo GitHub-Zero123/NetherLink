@@ -9,6 +9,7 @@ struct SessionHandlers {
     CommandHandler daemon;
     CommandHandler devices;
     CommandHandler pair;
+    CommandHandler usb;
     CommandHandler launch;
     CommandHandler stop;
     CommandHandler wait;
@@ -29,6 +30,7 @@ struct SessionHandlers {
     HumanFormatter humanWorld;
     HumanFormatter humanShot;
     HumanFormatter humanTest;
+    HumanFormatter humanUsb;
 };
 
 [[nodiscard]] SessionHandlers sessionHandlers();

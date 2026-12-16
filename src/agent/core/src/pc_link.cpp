@@ -11,6 +11,10 @@
 
 namespace nl::agent {
 
+bool isLoopbackHost(const std::string_view host) noexcept {
+    return host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
 namespace {
 
 using json  = nlohmann::json;
@@ -30,13 +34,20 @@ public:
         asio::io_context& io, link::TransportRegistry& registry, PcLinkOptions options,
         std::shared_ptr<const link::RpcMethodTable> methods
     )
-        : io_(io), registry_(registry), options_(std::move(options)), methods_(std::move(methods)), timer_(io) {}
+        : io_(io), registry_(registry), options_(std::move(options)), methods_(std::move(methods)), timer_(io), probeTimer_(io) {}
 
     void start() override {
         if (state_ != State::idle && state_ != State::stopped) {
             return;
         }
         backoff_ = options_.minBackoff;
+        index_   = 0;
+        if (options_.endpoints.empty()) {
+            lastError_ = makeError(ErrorCode::invalid_argument, "No PC endpoint to connect to");
+            state_     = State::rejected;
+            return;
+        }
+        beginRound();
         dial();
     }
 
@@ -44,6 +55,7 @@ public:
         ++generation_; // 让所有在途回调失效
         state_ = State::stopped;
         timer_.cancel();
+        probeTimer_.cancel();
         if (link_) {
             auto previous = std::move(*link_);
             link_.reset();
@@ -65,9 +77,15 @@ public:
     }
 
     [[nodiscard]] json status() const override {
+        json endpoints = json::array();
+        for (const auto& endpoint : options_.endpoints) {
+            endpoints.push_back(link::toUri(endpoint));
+        }
         json value{
             {"state", stateName(state_)},
-            {"endpoint", link::toUri(options_.endpoint)},
+            {"endpoint", options_.endpoints.empty() ? json(nullptr) : json(link::toUri(current()))},
+            {"endpoints", std::move(endpoints)},
+            {"route", options_.endpoints.empty() ? json(nullptr) : json(routeOf(current()))},
             {"device_id", options_.deviceId},
             {"attempts", attempts_},
             {"connects", connects_},
@@ -100,24 +118,33 @@ private:
         return "idle";
     }
 
+    static std::string routeOf(const link::Endpoint& endpoint) {
+        return isLoopbackHost(endpoint.host) ? "usb" : "lan";
+    }
+
+    const link::Endpoint& current() const { return options_.endpoints[index_ % options_.endpoints.size()]; }
+
+    void beginRound() { roundSize_ = 0; }
+
     void dial() {
-        auto transport = registry_.find(options_.endpoint);
+        const auto& endpoint = current();
+        auto transport = registry_.find(endpoint);
         if (!transport) {
-            lastError_ = transport.error();
-            state_     = State::rejected; // 本构建没有这种传输：重试也没有意义
+            // 本构建没有这种传输：这个端点重试也没有意义
+            nextEndpoint(transport.error());
             return;
         }
         state_ = State::connecting;
         ++attempts_;
         transport.value()->asyncDial(
-            options_.endpoint,
+            endpoint,
             [weak = weak_from_this(), generation = generation_](Result<std::unique_ptr<link::IByteStream>> stream) {
                 auto self = weak.lock();
                 if (!self || generation != self->generation_) {
                     return;
                 }
                 if (!stream) {
-                    self->retryLater(std::move(stream).error());
+                    self->nextEndpoint(std::move(stream).error());
                     return;
                 }
                 self->handshake(std::move(stream).value());
@@ -143,6 +170,7 @@ private:
             {"token", options_.token},
             {"device", {{"id", options_.deviceId}, {"name", options_.deviceName}}},
             {"agent_version", options_.agentVersion},
+            {"endpoint", link::toUri(current())}, // PC 据此显示路线（USB / 局域网）
         };
         link_->rpc->call(
             std::string(link::kHelloMethod), std::move(params), options_.helloTimeout,
@@ -160,14 +188,19 @@ private:
         if (!result) {
             auto error = std::move(result).error();
             if (error.code == ErrorCode::device_not_paired || error.code == ErrorCode::protocol_error) {
-                lastError_ = error;
-                state_     = State::rejected;
                 ++generation_;
                 if (link_) {
                     auto previous = std::move(*link_);
                     link_.reset();
                     previous.close(error);
                 }
+                // 回环端点可能是别的电脑的 adb reverse：只跳过它，换下一个端点；只有一个端点时照旧停止
+                if (options_.endpoints.size() > 1 && isLoopbackHost(current().host)) {
+                    nextEndpoint(std::move(error));
+                    return;
+                }
+                lastError_ = error;
+                state_     = State::rejected;
                 return;
             }
             if (link_) {
@@ -187,6 +220,71 @@ private:
         backoff_ = options_.minBackoff;
         lastError_.reset();
         ++connects_;
+        online_    = true;
+        switching_ = false;
+        scheduleUsbProbe();
+    }
+
+    // ---- 插上线后改走 USB ----------------------------------------------------------
+
+    const link::Endpoint* usbEndpoint() const {
+        for (const auto& endpoint : options_.endpoints) {
+            if (isLoopbackHost(endpoint.host)) {
+                return &endpoint;
+            }
+        }
+        return nullptr;
+    }
+
+    void scheduleUsbProbe() {
+        if (options_.usbProbeInterval.count() <= 0 || isLoopbackHost(current().host) || !usbEndpoint()) {
+            return;
+        }
+        probeTimer_.expires_after(options_.usbProbeInterval);
+        probeTimer_.async_wait([weak = weak_from_this(), generation = generation_, serial = linkSerial_](const asio::error_code& error) {
+            auto self = weak.lock();
+            if (error || !self || generation != self->generation_ || serial != self->linkSerial_) {
+                return;
+            }
+            self->probeUsb();
+        });
+    }
+
+    void probeUsb() {
+        if (state_ != State::online || Clock::now() < probeSuppressedUntil_) {
+            scheduleUsbProbe();
+            return;
+        }
+        const auto* endpoint = usbEndpoint();
+        if (!endpoint) {
+            return;
+        }
+        auto transport = registry_.find(*endpoint);
+        if (!transport) {
+            return;
+        }
+        transport.value()->asyncDial(
+            *endpoint,
+            [weak = weak_from_this(), generation = generation_, serial = linkSerial_](Result<std::unique_ptr<link::IByteStream>> stream) {
+                auto self = weak.lock();
+                if (!self || generation != self->generation_ || serial != self->linkSerial_) {
+                    if (stream) {
+                        stream.value()->close();
+                    }
+                    return;
+                }
+                if (!stream) {
+                    self->scheduleUsbProbe(); // 线没插或电脑没开 USB 路线
+                    return;
+                }
+                stream.value()->close();
+                // 回环端点有人监听：断开局域网连接，下一轮从回环端点开始（PC 端看到同一设备的新连接会替换旧的）
+                self->switching_ = true;
+                if (self->link_) {
+                    self->link_->close(makeError(ErrorCode::device_offline, "Switching to the USB route"));
+                }
+            }
+        );
     }
 
     void onLinkClosed(const Error& reason) {
@@ -194,7 +292,39 @@ private:
         if (state_ == State::stopped || state_ == State::rejected) {
             return;
         }
-        retryLater(reason);
+        if (online_) {
+            // 在线后断开：下一轮从头开始（优先 USB）；改走 USB 时立即重连，否则先退避一下
+            online_ = false;
+            index_  = 0;
+            beginRound();
+            if (switching_) {
+                lastError_ = reason;
+                dial();
+                return;
+            }
+            retryLater(reason);
+            return;
+        }
+        nextEndpoint(reason); // 握手阶段断开：换下一个端点
+    }
+
+    // 当前端点不通（或回环端点拒绝）：换下一个；整轮都试过才退避。
+    void nextEndpoint(Error reason) {
+        if (switching_ && isLoopbackHost(current().host)) {
+            // 改走 USB 没成功（例如别的电脑的 adb reverse）：回到局域网，一段时间内不再试
+            switching_            = false;
+            probeSuppressedUntil_ = Clock::now() + std::chrono::seconds(60);
+        }
+        ++roundSize_;
+        lastError_ = reason;
+        if (roundSize_ < options_.endpoints.size()) {
+            ++index_;
+            dial();
+            return;
+        }
+        index_ = 0;
+        beginRound();
+        retryLater(std::move(reason));
     }
 
     void retryLater(Error reason) {
@@ -216,6 +346,9 @@ private:
     PcLinkOptions                              options_;
     std::shared_ptr<const link::RpcMethodTable> methods_;
     asio::steady_timer                         timer_;
+    asio::steady_timer                         probeTimer_;
+    Clock::time_point                          probeSuppressedUntil_{};
+    bool                                       switching_ = false;
     std::optional<link::RpcLink>               link_;
     State                                      state_      = State::idle;
     std::uint64_t                              generation_ = 0;
@@ -227,6 +360,9 @@ private:
     json                                       pc_ = nullptr;
     std::optional<std::string>                 issuedToken_;
     Clock::time_point                          since_{};
+    std::size_t                                index_         = 0;
+    std::size_t                                roundSize_     = 0;
+    bool                                       online_        = false;
 };
 
 } // namespace

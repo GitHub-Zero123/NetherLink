@@ -9,6 +9,7 @@
 | --- | --- |
 | v0 | 以 ADB 为主干（已放弃） |
 | v1 | 不使用 ADB；第一版只做局域网；远程中转只预留入口 |
+| v2.3 | **可选的 USB 路线**（§6.4）：adb reverse 只当数据线隧道用，默认关闭；局域网仍是主路线 |
 | v1.1 | 实测 PC 直连手机游戏不稳定、手机本机连接稳定 → 游戏协议全部在手机端终结 |
 | v2 | 与 MCDK 解耦，是同级项目；以 CLI 为主力接口（`nlk.exe`），不以 MCP 为中心 |
 | **v2.2** | **新增用户调试路线**（§16）：启动原版 dev 应用（真实登录、已发布 Mod），日志与执行走 Safaia，手机端悬浮控制台 |
@@ -29,7 +30,7 @@
 ## 2. 已定决策
 
 1. Safaia 在安卓 dev 版生效，加载 dev 版发行的 libmc.so 即可，不需要注入。
-2. 不使用 ADB；第一版只做局域网。
+2. 主路线是局域网，不依赖 ADB。**USB 路线可选**（§6.4）：用户打开 USB 调试并 `nlk usb on` 后，adb reverse 只当数据线隧道用；不用 adb 控制游戏、读日志或传文件。
 3. 远程中转（手机和 PC 不在同一网络）只预留框架和入口，不做实现。
 4. 游戏协议只在手机本机处理，跨设备链路上只传 NetherLink 自己的命令和事件。依据：实测 PC 直连手机游戏不稳定，手机本机连接稳定。
 5. **CLI 优先**：`nlk.exe` 是主力接口，按"给 AI agent 用的现代 CLI"来设计。MCP 不在第一版范围内（§4.9）。
@@ -99,7 +100,8 @@ PC（Windows / MSVC）
 
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--name`、`--qr <png>`（备用路径） |
+| `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--usb`（经 adb 把配对请求发到手机，用户在手机上确认；同时打开 USB 路线）、`--serial`、`--name`、`--qr <png>`（备用路径） |
+| `nlk usb [on\|off]` | 可选的 USB 路线（§6.4）：on 之后 daemon 用 adb reverse 让插着线的手机走数据线；off 撤掉 reverse；默认显示状态 | |
 | `nlk devices` | 已配对设备、在线状态、链路质量、就绪条件 | `remove <设备>` |
 | `nlk doctor` | 逐项检查就绪条件（§7），一次性报出所有缺项和对应的 `user_steps` | `-d` |
 | `nlk launch` | 唤起游戏并进入世界；没给 `--world` 且找到 `.mcdev.json` 时按工程配置先同步再进入（见下方"MCDevTool 工程"） | `--project`、`--config`、`--set`、`--no-sync`、`--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）、`--fresh`（先删除存档数据，按存档设置重新生成；游戏正在这个存档里时先结束游戏） |
@@ -350,6 +352,21 @@ AI   nlk launch      → 之后与 MCDK 的体感一致
 - **重连**：设备断线后按指数退避重连，上限 10 秒，保证 daemon 重新拉起后很快恢复关联（§4.7）。
 - **设备固定走 Wi‑Fi**：用 `Network.bindSocket` 绑定到 Wi‑Fi 网络，避免系统在 Wi‑Fi 质量差时切到蜂窝网络。有活动会话时持有 `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)`。
 - **Windows 防火墙**：daemon 第一次监听时，Windows 会弹出放行提示，这是 PC 侧唯一的一次人工动作（§6.1）。`nlk doctor` 检查规则是否存在，缺失时在 `user_steps` 里给出操作步骤。
+
+### 6.4 USB 路线（可选，已实现，模拟器验证 2026-12-17）
+
+局域网连不通（防火墙、访客网络、AP 隔离、公司网络）或想要更低延迟时，用数据线。只用 adb 的一项能力：
+
+- **隧道**：`adb reverse tcp:47100 tcp:47100` 把手机上的 `127.0.0.1:47100` 转到电脑的 daemon。NetherLink 自己的链路（RPC、数据通道、日志、截图、Mod 同步）原样跑在里面，协议不变。
+- **配对请求**（只在 `nlk pair --usb` 时）：`adb shell am start -a VIEW -n dev.netherlink/.app.LauncherActivity -d 'netherlink://pair?...&pc=<电脑名>'`。任何应用都能发这样的意图，所以 App 一律弹确认框，用户确认后才配对；首次设置没走完时，到"连接电脑"一步再弹。
+
+实现：
+
+- **默认关闭**。`nlk usb on` 写 `<home>/usb.json`，daemon 之后（含重启后）每 3 秒列一次 `adb devices`，给新出现的设备建 reverse，每 30 秒核对一次（adb server 重启、设备重插后 reverse 会丢）。`nlk usb off` 撤掉自己建的 reverse。不打开就不碰 adb，也不会拉起 adb server。
+- **adb 来源**：用户自己的 adb（`NLK_ADB`、PATH、`ANDROID_HOME`/`ANDROID_SDK_ROOT`、Android Studio 默认位置），不随包分发，也不代为下载（platform-tools 的许可不允许再分发）。由 `nlk` 按自己当前的环境查找后传给 daemon 并记住（daemon 的环境是启动时的快照，看不到用户刚改的 PATH）；找不到时返回退出码 10，`user_steps` 指向官方下载页。子进程不弹窗、只继承输出管道（adb server 是常驻子进程，不能让它继承 daemon 的监听端口）。
+- **手机端**：保存的端点列表最前面总是 `nl+tcp://127.0.0.1:<端口>`（AgentController.withUsbFirst），每一轮按顺序拨号，回环端点被拒绝（可能是别的电脑的 adb reverse）只跳过它。经局域网在线时每 5 秒试连一次回环端点，连得上就断开重连改走 USB（中断约 1 秒）；改走失败则 60 秒内不再试。
+- **路线显示**：手机在 `link.hello` 里报告自己拨的端点，PC 据此给出 `route: usb | lan`（不能看来源地址：模拟器经 10.0.2.2 连进来时来源也是 127.0.0.1）。`nlk status` 显示 `(online, usb)`，手机主页显示"USB 数据线"。
+- **实测**（模拟器）：USB 配对 → `route usb`；拔线（`adb reconnect` 且 reverse 已撤）→ 自动回到局域网；重新插上 → 约 10 秒内自动切回 USB；经 USB 跑完 21 项端到端回归。
 
 ## 7. 设备端：NetherLink App
 

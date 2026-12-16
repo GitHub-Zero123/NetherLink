@@ -81,7 +81,7 @@ public:
     // 配对窗口结束：paired | expired | too_many_attempts | cancelled
     virtual void setOnPairingClosed(std::function<void(const std::string& reason)> handler) = 0;
 
-    // [{id, name, agent_version, remote, connected_ms, rtt_ms}]
+    // [{id, name, agent_version, remote, route, connected_ms, rtt_ms}]；route：usb（adb reverse）| lan | null（旧版 agent）
     [[nodiscard]] virtual nlohmann::json devices() const = 0;
     // {listening, endpoint, devices, accepted_connections, rejected_connections, pairing}
     [[nodiscard]] virtual nlohmann::json status() const = 0;

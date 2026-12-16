@@ -243,6 +243,10 @@ struct PcSide {
 struct DeviceSide {
     DeviceSide(const nl::link::Endpoint& endpoint, std::string token, std::string id = "device-1",
                std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr)
+        : DeviceSide(std::vector<nl::link::Endpoint>{endpoint}, std::move(token), std::move(id), std::move(methods)) {}
+
+    DeviceSide(std::vector<nl::link::Endpoint> endpoints, std::string token, std::string id = "device-1",
+               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr)
         : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         if (!methods) {
             methods = std::make_shared<nl::link::RpcMethodTable>();
@@ -251,7 +255,7 @@ struct DeviceSide {
             };
         }
         nl::agent::PcLinkOptions options;
-        options.endpoint     = endpoint;
+        options.endpoints    = std::move(endpoints);
         options.token        = std::move(token);
         options.deviceId     = id;
         options.deviceName   = "Phone " + id;
@@ -299,6 +303,25 @@ void handshakeAndRequest() {
 
     const auto devices = pc.status()["devices"];
     CHECK(devices.size() == 1 && devices[0]["agent_version"] == "test");
+}
+
+// 多个端点（USB 回环在前、局域网在后）：第一个连不上就换下一个；回环端点上的拒绝只跳过它
+void triesEndpointsInOrder() {
+    PcSide pc("secret-token");
+    auto   closed = pc.endpoint;
+    closed.port   = 1; // 没人监听：连接被拒绝
+    DeviceSide device(std::vector<nl::link::Endpoint>{closed, pc.endpoint}, "secret-token");
+    CHECK(waitUntil([&] { return device.state() == "online"; }));
+    CHECK(device.status().value("endpoint", "") == nl::link::toUri(pc.endpoint));
+    CHECK(device.status().value("route", "") == "usb"); // 127.0.0.1 是回环端点
+    CHECK(device.status()["endpoints"].size() == 2);
+    CHECK(waitUntil([&] { return pc.deviceCount() == 1; }));
+    CHECK(pc.status()["devices"][0].value("route", "") == "usb");
+
+    PcSide other("other-token"); // 例如另一台电脑的 adb reverse：拒绝这台设备
+    DeviceSide skipped(std::vector<nl::link::Endpoint>{other.endpoint, pc.endpoint}, "secret-token", "device-2");
+    CHECK(waitUntil([&] { return skipped.state() == "online"; }));
+    CHECK(skipped.status().value("endpoint", "") == nl::link::toUri(pc.endpoint));
 }
 
 void wrongTokenIsRejected() {
@@ -464,7 +487,7 @@ void execReachesTheRuntime() {
 
     auto registry = nl::link::makeDefaultTransportRegistry(agentIo.io());
     nl::agent::PcLinkOptions options;
-    options.endpoint = pc.endpoint;
+    options.endpoints = {pc.endpoint};
     options.token    = "token";
     options.deviceId = "phone";
     auto link        = nl::agent::PcLink::create(agentIo.io(), registry, options, methods);
@@ -527,6 +550,7 @@ void execReachesTheRuntime() {
 } // namespace
 
 int main() {
+    triesEndpointsInOrder();
     rpcPeerSemantics();
     muxIdleTimeout();
     handshakeAndRequest();

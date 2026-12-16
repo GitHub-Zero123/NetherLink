@@ -72,8 +72,15 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         super.onCreate(saved);
         boolean fromHistory = (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
         boolean debugLaunch = saved == null && !fromHistory && isDebugLaunch(getIntent());
+        String pairingRequest = saved == null && !fromHistory ? pairingRequest(getIntent()) : null;
         if (!debugLaunch && !Onboarding.isDone(this)) {
-            startActivity(new Intent(this, OnboardingActivity.class));
+            Intent onboarding = new Intent(this, OnboardingActivity.class);
+            if (pairingRequest != null) {
+                // 向导走到"连接电脑"一步时再请用户确认
+                onboarding.putExtra(OnboardingActivity.EXTRA_PAIRING_URI, pairingRequest)
+                        .putExtra(OnboardingActivity.EXTRA_PAIRING_EXTERNAL, true);
+            }
+            startActivity(onboarding);
             finish();
             return;
         }
@@ -86,14 +93,22 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         if (debugLaunch) {
             handleDebugLaunch(getIntent());
         }
+        if (pairingRequest != null) {
+            openPairing(pairingRequest, false, true);
+        }
         consumeIntent();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0 && isDebugLaunch(intent)) {
+        boolean fromHistory = (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (!fromHistory && isDebugLaunch(intent)) {
             handleDebugLaunch(intent);
+        }
+        String pairingRequest = fromHistory ? null : pairingRequest(intent);
+        if (pairingRequest != null) {
+            openPairing(pairingRequest, false, true);
         }
         consumeIntent();
     }
@@ -118,6 +133,18 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
 
     private void consumeIntent() {
         setIntent(new Intent(Intent.ACTION_MAIN).setClass(this, LauncherActivity.class));
+    }
+
+    /**
+     * 电脑经 adb 发来的配对请求（nlk pair --usb）：am start -a VIEW -d "netherlink://pair?..." -n 本应用。
+     * 只取出 URI，是否连接由用户在确认对话框里决定。
+     */
+    private static String pairingRequest(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) {
+            return null;
+        }
+        String uri = intent.getDataString();
+        return uri != null && uri.regionMatches(true, 0, "netherlink://pair?", 0, "netherlink://pair?".length()) ? uri : null;
     }
 
     private static boolean isDebugLaunch(Intent intent) {
@@ -587,7 +614,8 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             if ("online".equals(linkState)) {
                 String remote = transport != null ? transport.optString("remote") : "";
                 Object rtt = link.opt("rtt_ms");
-                pcSubtitle.setText(remote + (rtt instanceof Number ? " · 延迟 " + rtt + " ms" : ""));
+                String route = "usb".equals(link.optString("route")) ? "USB 数据线" : remote;
+                pcSubtitle.setText(route + (rtt instanceof Number ? " · 延迟 " + rtt + " ms" : ""));
             } else if (link.optBoolean("configured")) {
                 pcSubtitle.setText(link.optString("endpoint").replace("nl+tcp://", "") + " · 已尝试 " + link.optInt("attempts") + " 次");
             } else {
@@ -661,7 +689,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             scan.setCompoundDrawablePadding(ui.dp(8));
         }
         row.addView(scan);
-        row.addView(ui.button("输入配对码", Ui.ButtonStyle.TEXT, v -> openPairing(null, true)), ui.start(Ui.wrap(), 8));
+        row.addView(ui.button("输入配对码", Ui.ButtonStyle.TEXT, v -> openPairing(null, true, false)), ui.start(Ui.wrap(), 8));
         return row;
     }
 
@@ -676,17 +704,18 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             return;
         }
         if (resultCode == RESULT_OK && data != null) {
-            openPairing(data.getStringExtra(ScannerActivity.EXTRA_RESULT), false);
+            openPairing(data.getStringExtra(ScannerActivity.EXTRA_RESULT), false, false);
         } else if (resultCode == ScannerActivity.RESULT_MANUAL) {
-            openPairing(null, true);
+            openPairing(null, true, false);
         }
     }
 
     /** 连接页负责连接过程与结果展示（扫码结果在那里直接连接）。 */
-    private void openPairing(String pairingUri, boolean manual) {
+    private void openPairing(String pairingUri, boolean manual, boolean external) {
         startActivity(new Intent(this, OnboardingActivity.class)
                 .putExtra(OnboardingActivity.EXTRA_STEP, OnboardingActivity.STEP_CONNECT)
                 .putExtra(OnboardingActivity.EXTRA_PAIRING_URI, pairingUri)
+                .putExtra(OnboardingActivity.EXTRA_PAIRING_EXTERNAL, external)
                 .putExtra(OnboardingActivity.EXTRA_MANUAL, manual));
     }
 

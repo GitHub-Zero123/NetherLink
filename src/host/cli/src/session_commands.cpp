@@ -7,6 +7,7 @@
 
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/file_tree.hpp"
+#include "netherlink/host/adb.hpp"
 #include "netherlink/host/mcdev_project.hpp"
 #include "netherlink/host/mod_sync.hpp"
 
@@ -104,8 +105,9 @@ json summarize(const json& state) {
 }
 
 // 没有配对过手机时，需要设备的命令直接打开配对窗口，并把配对步骤交给用户（design.md §6.2）。
-CommandOutcome needsPairing(const DaemonConnection& daemon, const std::string& rerun) {
-    const auto opened = callDaemon(daemon, "pair.open", json::object(), 15s);
+CommandOutcome needsPairing(const DaemonConnection& daemon, const std::string& rerun, json params = json::object()) {
+    // USB 配对时 daemon 要先跑几次 adb（第一次还会拉起 adb server），多给些时间
+    const auto opened = callDaemon(daemon, "pair.open", std::move(params), 60s);
     CommandOutcome outcome;
     if (!opened.ok) {
         return failed(opened);
@@ -203,18 +205,141 @@ Result<CommandOutcome> runDevices(const ParsedArgs&, Context& context) {
     return outcome;
 }
 
-Result<CommandOutcome> runPair(const ParsedArgs&, Context& context) {
+std::optional<std::filesystem::path> findAdbFor(const Context& context);
+std::string                          pathUtf8(const std::filesystem::path& path);
+
+Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
+    if (args.has("serial") && !args.has("usb")) {
+        return makeError(ErrorCode::invalid_argument, "--serial only applies with --usb");
+    }
     auto daemon = ensureDaemon(context);
     if (!daemon) {
         return std::move(daemon).error();
     }
-    auto outcome = needsPairing(daemon.value(), "nlk devices");
-    if (outcome.failure && outcome.failure->code == ErrorCode::needs_user_action) {
-        outcome.failure->message = "A pairing window is open on the PC screen (code "
-                                 + outcome.details.data.value("code", std::string()) + ")";
-        outcome.details.then = "nlk wait device --timeout 300";
+    json params = json::object();
+    if (args.has("usb")) {
+        params["usb"] = true;
+        if (const auto adb = findAdbFor(context)) {
+            params["adb"] = pathUtf8(*adb);
+        }
+        if (const auto serial = args.value("serial")) {
+            params["serial"] = *serial;
+        }
+    }
+    auto outcome = needsPairing(daemon.value(), "nlk devices", params);
+    if (!outcome.failure || outcome.failure->code != ErrorCode::needs_user_action) {
+        return outcome;
+    }
+    const auto code = outcome.details.data.value("code", std::string());
+    outcome.failure->message = "A pairing window is open on the PC screen (code " + code + ")";
+    outcome.details.then     = "nlk wait device --timeout 300";
+    if (!args.has("usb")) {
+        return outcome;
+    }
+    // USB：经 adb 发到手机的配对请求，由用户在手机上确认
+    const auto usb     = outcome.details.data.value("usb", json::object());
+    std::vector<std::string> sent;
+    std::vector<std::string> problems;
+    for (const auto& device : usb.value("devices", json::array())) {
+        if (device.value("sent", false)) {
+            sent.push_back(device.value("serial", ""));
+        } else {
+            problems.push_back(device.value("serial", "") + ": " + device.value("error", json("")).get<std::string>());
+            if (device.value("state", "") == "unauthorized") {
+                problems.back() += "（在手机上允许这台电脑的 USB 调试）";
+            }
+        }
+    }
+    if (!usb.value("error", json()).is_null()) {
+        problems.push_back(usb.at("error").get<std::string>());
+    }
+    if (usb.value("adb_missing", false)) {
+        // 没有 adb：先按步骤装好，再重新运行；配对窗口照样开着，也可以先扫码
+        outcome.failure->message = "adb was not found, so the pairing request was not sent over USB; a pairing window is open on the PC screen (code "
+                                 + code + ")";
+        std::vector<std::string> steps;
+        for (const auto& step : usb.value("user_steps", json::array())) {
+            steps.push_back(step.get<std::string>());
+        }
+        steps.push_back("或者先不用数据线：在手机上扫码，或点“输入配对码”输入 " + code);
+        outcome.details.userSteps = std::move(steps);
+        outcome.details.then      = "nlk pair --usb";
+        return outcome;
+    }
+    if (!sent.empty()) {
+        std::string serials;
+        for (const auto& serial : sent) {
+            serials += (serials.empty() ? "" : ", ") + serial;
+        }
+        outcome.failure->message = "Sent the pairing request over USB to " + serials + "; confirm it on the phone (code " + code + ")";
+        outcome.details.userSteps = {
+            "在手机上 NetherLink 弹出的对话框里点“确认连接”（还没完成首次设置时，会在“连接电脑”这一步弹出）",
+            "没有弹出时：打开 NetherLink 点“输入配对码”，输入 " + code,
+        };
+    } else {
+        outcome.failure->message = "Could not send the pairing request over USB"
+                                 + (problems.empty() ? std::string() : " (" + problems.front() + ")")
+                                 + "; a pairing window is open on the PC screen (code " + code + ")";
+        outcome.details.userSteps.insert(outcome.details.userSteps.begin(),
+                                         "用数据线连接手机，打开开发者选项里的“USB 调试”并允许这台电脑，然后重新运行 nlk pair --usb");
     }
     return outcome;
+}
+
+std::optional<std::filesystem::path> findAdbFor(const Context& context) {
+    return host::adb::findAdb([&context](std::string_view name) -> std::optional<std::string> {
+        return context.environment != nullptr && context.environment->get ? context.environment->get(name) : std::nullopt;
+    });
+}
+
+std::string pathUtf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+Result<CommandOutcome> runUsb(const ParsedArgs& args, Context& context) {
+    const auto action = args.positionals.empty() ? std::string("status") : args.positionals.front();
+    auto       daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    json params{{"enabled", action == "on"}};
+    if (action == "on") {
+        if (const auto adb = findAdbFor(context)) {
+            params["adb"] = pathUtf8(*adb); // daemon 看不到用户刚改的 PATH，用 nlk 当前的环境找
+        }
+    }
+    const auto response = action == "status"
+                            ? callDaemon(daemon.value(), "usb.status", json::object(), 10s)
+                            : callDaemon(daemon.value(), "usb.set", params, 30s);
+    if (!response.ok) {
+        return failed(response, "nlk usb " + action);
+    }
+    CommandOutcome outcome;
+    outcome.data = response.result;
+    return outcome;
+}
+
+void humanUsb(const json& data, std::ostream& out) {
+    out << "usb route  " << (data.value("enabled", false) ? "on" : "off");
+    if (!data.value("adb", json()).is_null()) {
+        out << "  (adb " << data.at("adb").get<std::string>() << ")";
+    }
+    out << '\n';
+    for (const auto& device : data.value("devices", json::array())) {
+        out << "  " << device.value("serial", "") << "  " << device.value("state", "")
+            << (device.value("reverse", false) ? "  reverse ok" : "  no reverse");
+        if (device.contains("error")) {
+            out << "  " << device.at("error").get<std::string>();
+        }
+        out << '\n';
+    }
+    if (!data.value("last_error", json()).is_null()) {
+        out << "last error " << data.at("last_error").get<std::string>() << '\n';
+    }
+    if (data.value("enabled", false) && data.value("devices", json::array()).empty()) {
+        out << "no phone on USB (adb devices is empty)\n";
+    }
 }
 
 // ---- launch / stop / wait / status -------------------------------------------
@@ -476,7 +601,9 @@ Result<CommandOutcome> runStatus(const ParsedArgs& args, Context& context) {
 
 void humanStatus(const json& data, std::ostream& out) {
     const auto device = data.value("device", json::object());
-    out << "device   " << device.value("name", "?") << (device.value("online", false) ? " (online)" : " (offline)") << '\n';
+    const auto route  = device.value("link", json::object()).value("route", json());
+    out << "device   " << device.value("name", "?")
+        << (device.value("online", false) ? (route == "usb" ? " (online, usb)" : " (online)") : " (offline)") << '\n';
     out << "phase    " << data.value("phase", "none") << '\n';
     if (!data.value("session", json()).is_null()) {
         out << "session  " << data.value("session", "") << "  world " << data.value("world_id", json("")).dump()
@@ -1470,6 +1597,8 @@ SessionHandlers sessionHandlers() {
     handlers.daemon  = runDaemon;
     handlers.devices = runDevices;
     handlers.pair    = runPair;
+    handlers.usb     = runUsb;
+    handlers.humanUsb = humanUsb;
     handlers.launch  = runLaunch;
     handlers.stop    = runStop;
     handlers.wait    = runWait;

@@ -76,6 +76,12 @@ nlk stop --json                                             # 结束游戏
   - 结果里 `data.project` 给出读取的配置文件、存档、Mod 目录，以及 `ignored`（PC 专用的键）、`unsupported`（地图工程、实验玩法等，未生效）、`unknown`。
   - `reset_world: true` 时每次 `launch` 都重新生成存档；想保留当前进度用 `--reuse`（游戏已在这个存档里时不重置）。
   - 配置不在当前目录时用 `--project <目录>` 或 `--config <文件>`；`--no-sync` 只进入存档不同步。
+- **USB 路线（可选）**：手机和电脑连不进同一个局域网时，用户打开手机的 USB 调试、插上线后：
+  ```text
+  nlk usb on --json        # 让 daemon 用 adb reverse 维持数据线隧道（记住设置；找不到 adb 时按 error.hint 处理）
+  nlk pair --usb --json    # 未配对时：经 adb 把配对请求发到手机，按 user_steps 请用户在手机上点“确认连接”
+  ```
+  之后命令不变，全部流量走数据线；`nlk status` 显示 `(online, usb)`，`data.device.link.route` 是 `usb` 或 `lan`。拔线后自动回到局域网，插上后自动切回 USB。
 - **存档**：不同 Mod 的测试用不同存档，互不影响。
   ```text
   nlk world create titan --type flat --mode creative --json   # 只写设置，第一次进入时生成

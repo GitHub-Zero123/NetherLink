@@ -6,6 +6,7 @@ add_library(nl_host_core STATIC
     src/local_machine.cpp
     src/mod_sync.cpp
     src/mcdev_project.cpp
+    src/adb.cpp
 )
 add_library(NetherLink::host_core ALIAS nl_host_core)
 netherlink_target_defaults(nl_host_core)

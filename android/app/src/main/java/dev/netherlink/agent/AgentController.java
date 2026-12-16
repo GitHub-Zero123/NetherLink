@@ -439,6 +439,7 @@ final class AgentController {
             return failure("invalid_argument", "需要 endpoint 与 token");
         }
         String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
+        endpoint = withUsbFirst(endpoint);
         String raw = NativeAgent.connectPc(endpoint, token, deviceId(), deviceName);
         Log.i(TAG, "pc_link " + raw);
         try {
@@ -456,6 +457,35 @@ final class AgentController {
         } catch (JSONException e) {
             return failure("internal_error", "agent 返回了无法解析的结果");
         }
+    }
+
+    /**
+     * 端点列表（逗号分隔）最前面加上本机回环端点：电脑开了 USB 路线（nlk usb on）时，adb reverse 把它转到电脑，
+     * 线插着就走 USB，拔掉后原生链路自动换到后面的局域网端点。端口与列表里第一个 nl+tcp 端点相同。
+     */
+    static String withUsbFirst(String endpoints) {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        for (String item : endpoints.split(",")) {
+            item = item.trim();
+            if (!item.isEmpty() && !list.contains(item)) {
+                list.add(item);
+            }
+        }
+        String port = null;
+        for (String item : list) {
+            int colon = item.lastIndexOf(':');
+            if (item.startsWith("nl+tcp://") && colon > "nl+tcp://".length() && item.indexOf(']', colon) < 0) {
+                port = item.substring(colon + 1);
+                break;
+            }
+        }
+        if (port == null) {
+            return String.join(",", list);
+        }
+        String usb = "nl+tcp://127.0.0.1:" + port;
+        list.remove(usb);
+        list.add(0, usb);
+        return String.join(",", list);
     }
 
     // ---- 悬浮控制台（用户调试路线） -------------------------------------------

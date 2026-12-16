@@ -57,8 +57,23 @@ struct Connection {
     std::string        id;
     std::string        name;
     std::string        agentVersion;
+    std::string        route; // usb | lan；旧版 agent 不报告时为空
     Clock::time_point  since{};
 };
+
+// 设备在 link.hello 里报告它拨的端点：回环地址是 adb reverse 转来的 USB 路线。
+// 不能看连接的来源地址：模拟器经 10.0.2.2 连进来时来源也是 127.0.0.1。
+std::string routeOf(const std::string& endpointUri) {
+    if (endpointUri.empty()) {
+        return {};
+    }
+    const auto endpoint = link::parseEndpoint(endpointUri);
+    if (!endpoint) {
+        return {};
+    }
+    const auto& host = endpoint.value().host;
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "lan";
+}
 
 class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
 public:
@@ -250,6 +265,7 @@ private:
             {"name", connection.name},
             {"agent_version", connection.agentVersion},
             {"remote", connection.link.mux->info().remoteAddress},
+            {"route", connection.route.empty() ? json(nullptr) : json(connection.route)},
             {"connected_ms", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - connection.since).count()},
             {"rtt_ms", stats.rtt ? json(stats.rtt->count()) : json(nullptr)},
         };
@@ -389,6 +405,7 @@ private:
             connection.name = connection.id;
         }
         connection.agentVersion = stringField(params, "agent_version");
+        connection.route        = routeOf(stringField(params, "endpoint"));
         connection.since        = Clock::now();
 
         if (const auto previous = online_.find(connection.id); previous != online_.end() && previous->second != serial) {

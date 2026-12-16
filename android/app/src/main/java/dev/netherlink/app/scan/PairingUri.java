@@ -14,12 +14,15 @@ public final class PairingUri {
     public final String publicKey;
     public final List<String> endpoints;
     public final String token;
+    /** 电脑名（经 adb 发来的 USB 配对请求带上，用于确认对话框）；可为 null */
+    public final String pcName;
 
-    private PairingUri(int version, String publicKey, List<String> endpoints, String token) {
+    private PairingUri(int version, String publicKey, List<String> endpoints, String token, String pcName) {
         this.version = version;
         this.publicKey = publicKey;
         this.endpoints = endpoints;
         this.token = token;
+        this.pcName = pcName;
     }
 
     /** 不是 NetherLink 配对 URI 时返回 null。 */
@@ -35,6 +38,7 @@ public final class PairingUri {
         int version = 0;
         String publicKey = null;
         String token = null;
+        String pcName = null;
         List<String> endpoints = new ArrayList<>();
         for (String pair : trimmed.substring(prefix.length()).split("&")) {
             int equals = pair.indexOf('=');
@@ -57,6 +61,9 @@ public final class PairingUri {
                 case "ot":
                     token = value;
                     break;
+                case "pc":
+                    pcName = value;
+                    break;
                 case "ep":
                     if (value.startsWith("nl tcp://")) {
                         value = "nl+tcp://" + value.substring("nl tcp://".length()); // 被其他工具按表单编码过
@@ -70,7 +77,7 @@ public final class PairingUri {
         if (version != 1 || endpoints.isEmpty() || token == null || token.isEmpty()) {
             return null;
         }
-        return new PairingUri(version, publicKey, endpoints, token);
+        return new PairingUri(version, publicKey, endpoints, token, pcName);
     }
 
     /** 只解码 %XX，不把 '+' 当作空格。 */
@@ -93,6 +100,33 @@ public final class PairingUri {
             out.write(bytes[index]);
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** 本机回环端点：经 adb reverse 转到电脑的 USB 路线。 */
+    public static boolean isLoopback(String endpoint) {
+        String address = endpoint.replace("nl+tcp://", "");
+        return address.startsWith("127.0.0.1:") || address.startsWith("localhost:") || address.startsWith("[::1]:");
+    }
+
+    /** 带 USB（回环）端点：经 adb 发来的配对请求。 */
+    public boolean viaUsb() {
+        for (String endpoint : endpoints) {
+            if (isLoopback(endpoint)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 局域网端点（去掉回环端点）。 */
+    public List<String> lanEndpoints() {
+        List<String> lan = new ArrayList<>();
+        for (String endpoint : endpoints) {
+            if (!isLoopback(endpoint)) {
+                lan.add(endpoint);
+            }
+        }
+        return lan;
     }
 
     /** 界面上显示的地址，例如 192.168.1.10:47100。 */

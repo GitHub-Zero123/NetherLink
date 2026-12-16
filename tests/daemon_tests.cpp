@@ -56,7 +56,7 @@ public:
             reply(json{{"lines", lines}, {"next", 5}, {"last_seq", 5}});
         };
         nl::agent::PcLinkOptions options;
-        options.endpoint   = pc;
+        options.endpoints  = {pc};
         options.token      = "phone-token";
         options.deviceId   = "phone0000000000001";
         options.deviceName = "Test Phone";

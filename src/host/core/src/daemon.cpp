@@ -1,5 +1,6 @@
 #include "netherlink/host/daemon.hpp"
 
+#include "netherlink/host/adb.hpp"
 #include "netherlink/host/control.hpp"
 #include "netherlink/host/device_hub.hpp"
 #include "netherlink/host/local_machine.hpp"
@@ -10,6 +11,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -43,6 +45,22 @@ fs::path pathFromUtf8(const std::string& text) {
 
 std::int64_t unixMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// URI 查询参数的百分号编码（电脑名可能是中文）
+std::string percentEncode(const std::string_view text) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string           encoded;
+    for (const unsigned char c : text) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded += static_cast<char>(c);
+        } else {
+            encoded += '%';
+            encoded += kHex[c >> 4];
+            encoded += kHex[c & 15];
+        }
+    }
+    return encoded;
 }
 
 json readJsonFile(const fs::path& path) {
@@ -470,6 +488,9 @@ public:
             return error;
         }
         endpoint_ = listened.value();
+        if (usbEnabled()) {
+            (void)startUsb({}); // 用上次记住的 adb；找不到时记在 usb.status 里
+        }
 
         auto control = ControlServer::start(io_, options_.controlPort, token_,
                                             [this](const std::string& method, const json& params, ControlRespond respond) {
@@ -697,7 +718,11 @@ private:
         } else if (method == "logs.wait") {
             waitLogs(device, params, std::move(respond));
         } else if (method == "pair.open") {
-            openPairing(std::move(respond));
+            openPairing(params, std::move(respond));
+        } else if (method == "usb.status") {
+            respond(controlOk(usbStatus()));
+        } else if (method == "usb.set") {
+            setUsb(params.value("enabled", false), params.value("adb", ""), std::move(respond));
         } else if (method == "pair.cancel") {
             hub_->closePairing();
             respond(controlOk({{"cancelled", true}}));
@@ -738,6 +763,7 @@ private:
             list.push_back({{"id", record.id}, {"name", record.name}, {"online", record.online}, {"paired", record.paired},
                             {"agent_version", record.link.value("agent_version", "")},
                             {"remote", record.link.value("remote", "")}, {"rtt_ms", record.link.value("rtt_ms", json(nullptr))},
+                            {"route", record.online ? record.link.value("route", json(nullptr)) : json(nullptr)},
                             {"game", {{"phase", game.value("phase", "none")}, {"session", game.value("session", json(nullptr))},
                                       {"world_id", game.value("world_id", json(nullptr))}, {"world_epoch", game.value("world_epoch", 0)}}}});
         }
@@ -1011,7 +1037,7 @@ private:
 
     // ---- 配对 ------------------------------------------------------------------
 
-    void openPairing(ControlRespond respond) {
+    void openPairing(const json& params, ControlRespond respond) {
         PairingOffer offer;
         offer.code         = randomPairingCode();
         offer.oneTimeToken = randomHex(8);
@@ -1027,18 +1053,192 @@ private:
             hosts.push_back(endpoint_.host);
         }
         hosts.push_back("10.0.2.2"); // Android Studio 模拟器访问宿主机的地址
+        const bool usb = params.value("usb", false);
         std::string uri = "netherlink://pair?v=1";
+        if (usb) {
+            uri += "&ep=nl%2Btcp://127.0.0.1:" + port; // USB 路线（adb reverse）在前
+        }
         for (const auto& host : hosts) {
             uri += "&ep=nl%2Btcp://" + host + ":" + port;
         }
         uri += "&ot=" + offer.oneTimeToken;
+        if (usb) {
+            uri += "&pc=" + percentEncode(computerName()); // 手机上确认对话框里显示
+        }
         json pairing{{"code", offer.code}, {"uri", uri}, {"address", hosts.front() + ":" + port}, {"addresses", hosts},
                      {"pc_name", computerName()}, {"expires_in_s", offer.duration.count()}};
         log("pairing window opened");
         if (options_.onPairingOpened) {
             options_.onPairingOpened(pairing);
         }
-        respond(controlOk(std::move(pairing)));
+        if (!usb) {
+            respond(controlOk(std::move(pairing)));
+            return;
+        }
+        // USB 配对：确保 USB 路线开着，再经 adb 把配对请求发给手机上的 NetherLink（由用户在手机上确认）
+        if (auto started = enableUsb(params.value("adb", "")); !started) {
+            pairing["usb"] = {{"error", started.error().message}, {"devices", json::array()}, {"adb_missing", true},
+                              {"user_steps", adbInstallSteps()}};
+            respond(controlOk(std::move(pairing)));
+            return;
+        }
+        const auto serial = params.value("serial", "");
+        usb_->post([this, uri, serial, pairing = std::move(pairing), respond = std::move(respond)](adb::ReverseKeeper& keeper) mutable {
+            json results = json::array();
+            std::string error;
+            auto devices = keeper.refresh();
+            if (!devices) {
+                error = devices.error().message;
+            } else {
+                for (const auto& device : devices.value()) {
+                    if (!serial.empty() && device.serial != serial) {
+                        continue;
+                    }
+                    json item{{"serial", device.serial}, {"state", device.state}, {"sent", false}};
+                    if (device.state != "device") {
+                        item["error"] = device.state == "unauthorized" ? "USB debugging is not authorized on the phone yet"
+                                                                       : "The device is " + device.state;
+                        results.push_back(std::move(item));
+                        continue;
+                    }
+                    if (auto reversed = keeper.ensureReverse(device.serial); !reversed) {
+                        item["error"] = reversed.error().message;
+                        results.push_back(std::move(item));
+                        continue;
+                    }
+                    // 显式组件 + VIEW：只送到 NetherLink 自己；URI 用单引号，免得设备上的 sh 解释 & 与 ?
+                    auto sent = keeper.runAdb({"-s", device.serial, "shell",
+                                               "am start -a android.intent.action.VIEW -n dev.netherlink/.app.LauncherActivity -d "
+                                                   + adb::shellQuote(uri)},
+                                              std::chrono::seconds(15));
+                    if (!sent) {
+                        item["error"] = sent.error().message;
+                    } else if (sent.value().exitCode != 0 || sent.value().output.find("Error") != std::string::npos) {
+                        const auto& output = sent.value().output;
+                        const auto  at     = output.find("Error");
+                        item["error"] = output.substr(at == std::string::npos ? 0 : at, 200);
+                    } else {
+                        item["sent"] = true;
+                    }
+                    results.push_back(std::move(item));
+                }
+                if (!serial.empty() && results.empty()) {
+                    error = "No adb device with serial " + serial;
+                } else if (results.empty()) {
+                    error = "No phone is connected over USB (adb devices is empty)";
+                }
+            }
+            asio::post(io_, [pairing = std::move(pairing), results = std::move(results), error = std::move(error),
+                             respond = std::move(respond)]() mutable {
+                pairing["usb"] = {{"devices", std::move(results)}, {"error", error.empty() ? json(nullptr) : json(error)}};
+                respond(controlOk(std::move(pairing)));
+            });
+        });
+    }
+
+    // ---- USB 路线（adb reverse，可选） --------------------------------------------
+
+    fs::path usbPath() const { return options_.home / "usb.json"; }
+
+    // 没有 adb 时给用户的步骤：指向官方下载页，由用户自己下载安装
+    static std::vector<std::string> adbInstallSteps() {
+        return {
+            "打开 https://developer.android.com/tools/releases/platform-tools ，下载 Windows 版 SDK Platform-Tools 并解压"
+            "（由你自己下载并同意 Google 的条款；装过 Android Studio 的电脑已经有了）",
+            "把解压出的 platform-tools 目录加入 PATH，或设置环境变量 NLK_ADB 指向其中的 adb.exe，然后在新打开的终端里重新运行 nlk usb on",
+            "手机打开开发者选项里的“USB 调试”，用数据线连接电脑并允许这台电脑调试",
+        };
+    }
+
+    bool usbEnabled() const {
+        const auto value = readJsonFile(usbPath());
+        return value.is_object() && value.value("enabled", false);
+    }
+
+    // adb 的位置：nlk 按自己的环境找到后传来（daemon 的环境是它启动时的快照，用户刚改的 PATH 看不到），
+    // 没传时用上次记住的。都没有时返回 needs_user_action，由用户自己安装（不替用户下载）。
+    Result<void> startUsb(const std::string& given) {
+        std::error_code ignored;
+        std::optional<fs::path> adbPath;
+        if (!given.empty() && fs::is_regular_file(pathFromUtf8(given), ignored)) {
+            adbPath = pathFromUtf8(given);
+        } else if (const auto saved = readJsonFile(usbPath()); saved.is_object() && saved.value("adb", json()).is_string()
+                   && fs::is_regular_file(pathFromUtf8(saved.at("adb").get<std::string>()), ignored)) {
+            adbPath = pathFromUtf8(saved.at("adb").get<std::string>());
+        }
+        if (usb_ && (!adbPath || usb_->options().adb == *adbPath)) {
+            return {};
+        }
+        if (!adbPath) {
+            usbError_ = "adb was not found";
+            auto error = makeError(ErrorCode::needs_user_action, "adb was not found; the USB route needs Android SDK Platform-Tools",
+                                   "Install it yourself (NetherLink does not download it), then run nlk usb on again");
+            error.needsUserAction = true;
+            return error;
+        }
+        if (usb_) {
+            usb_->stop(false); // 换了一个 adb
+            usb_.reset();
+        }
+        usbError_.clear();
+        adb::ReverseKeeper::Options keeper;
+        keeper.adb  = *adbPath;
+        keeper.port = endpoint_.port;
+        keeper.log  = [this](const std::string& line) { asio::post(io_, [this, line] { log(line); }); };
+        usb_        = std::make_unique<adb::ReverseKeeper>(std::move(keeper));
+        log("usb route on, adb " + pathText(*adbPath));
+        return {};
+    }
+
+    // 打开并记住（下次 daemon 启动时自动打开，用同一个 adb）
+    Result<void> enableUsb(const std::string& given) {
+        auto started = startUsb(given);
+        json saved{{"enabled", true}};
+        if (usb_) {
+            saved["adb"] = pathText(usb_->options().adb);
+        }
+        writeJsonFile(usbPath(), saved);
+        return started;
+    }
+
+    void setUsb(const bool enabled, const std::string& adbParam, ControlRespond respond) {
+        if (enabled) {
+            if (auto started = enableUsb(adbParam); !started) {
+                respond(controlFail(std::move(started).error(), usbStatus(), "nlk usb on", adbInstallSteps()));
+                return;
+            }
+            // 先列一次设备并建立 reverse 再回复，结果里就能看到插着的手机
+            usb_->post([this, respond = std::move(respond)](adb::ReverseKeeper& keeper) mutable {
+                if (auto devices = keeper.refresh()) {
+                    for (const auto& device : devices.value()) {
+                        if (device.state == "device") {
+                            (void)keeper.ensureReverse(device.serial);
+                        }
+                    }
+                }
+                asio::post(io_, [this, respond = std::move(respond)] { respond(controlOk(usbStatus())); });
+            });
+            return;
+        } else {
+            writeJsonFile(usbPath(), {{"enabled", false}});
+            if (usb_) {
+                usb_->stop(true); // 撤掉自己建立的 adb reverse
+                usb_.reset();
+                log("usb route off");
+            }
+            usbError_.clear();
+        }
+        respond(controlOk(usbStatus()));
+    }
+
+    json usbStatus() const {
+        json status = usb_ ? usb_->status() : json{{"adb", nullptr}, {"devices", json::array()}, {"last_error", nullptr}};
+        status["enabled"] = usbEnabled();
+        status["running"] = usb_ != nullptr;
+        if (!usbError_.empty()) {
+            status["last_error"] = usbError_;
+        }
+        return status;
     }
 
     // ---- 生命周期 ----------------------------------------------------------------
@@ -1097,6 +1297,9 @@ private:
     Clock::time_point                                        lastCall_{};
     std::int64_t                                             startedAt_ = 0;
     bool                                                     stopped_   = false;
+    std::string                                              usbError_;
+    // 最后声明、最先析构：工作线程投递回 io_ 的任务要在 io_ 之前结束
+    std::unique_ptr<adb::ReverseKeeper>                      usb_;
 };
 
 } // namespace

@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <vector>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -200,18 +201,36 @@ public:
         });
     }
 
-    // 连接（或改连）PC。返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
+    // 连接（或改连）PC。uri 可以是逗号分隔的多个端点，按优先顺序（USB 的回环端点在前）。
+    // 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
     std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName) {
-        auto endpoint = nl::link::parseEndpoint(uri);
-        if (!endpoint) {
-            return json{{"ok", false}, {"error", errorJson(endpoint.error())}}.dump();
+        std::vector<nl::link::Endpoint> endpoints;
+        std::size_t                     begin = 0;
+        while (begin <= uri.size()) {
+            const auto end  = std::min(uri.find(',', begin), uri.size());
+            auto       item = uri.substr(begin, end - begin);
+            item.erase(0, item.find_first_not_of(" \t"));
+            item.erase(item.find_last_not_of(" \t") + 1);
+            if (!item.empty()) {
+                auto endpoint = nl::link::parseEndpoint(item);
+                if (!endpoint) {
+                    return json{{"ok", false}, {"error", errorJson(endpoint.error())}}.dump();
+                }
+                if (std::find(endpoints.begin(), endpoints.end(), endpoint.value()) == endpoints.end()) {
+                    endpoints.push_back(std::move(endpoint).value());
+                }
+            }
+            begin = end + 1;
+        }
+        if (endpoints.empty()) {
+            return json{{"ok", false}, {"error", {{"code", "invalid_argument"}, {"message", "No PC endpoint"}}}}.dump();
         }
         return call([&] {
             if (link_) {
                 link_->stop();
             }
             nl::agent::PcLinkOptions options;
-            options.endpoint     = endpoint.value();
+            options.endpoints    = std::move(endpoints);
             options.token        = std::move(token);
             options.deviceId     = std::move(deviceId);
             options.deviceName   = std::move(deviceName);

@@ -147,8 +147,20 @@ std::vector<CommandSpec> buildCommands() {
     );
 
     const auto session = sessionHandlers();
-    list.push_back({"pair", "Open the pairing window on the PC screen; exits 10 with the steps for the user", {}, {}, "M1",
-                    session.pair, {}});
+    list.push_back({"pair", "Open the pairing window on the PC screen; exits 10 with the steps for the user",
+                    {flag("usb", "Also send the pairing request to the phone over USB (adb); the user confirms it on the phone. Turns the USB route on"),
+                     valued("serial", "serial", "With --usb: only this adb device (see `adb devices`); default: every connected phone")},
+                    {}, "M1", session.pair, {}});
+    list.push_back(
+        {"usb",
+         "Optional USB route: keep `adb reverse` set up so a phone on a USB cable connects over it (falls back to Wi-Fi when unplugged)",
+         {},
+         {positional("action", "on: start using adb (remembered across restarts); off: stop and remove the reverse rules; default status", false,
+                     {"status", "on", "off"})},
+         "M1",
+         session.usb,
+         session.humanUsb}
+    );
     list.push_back({"devices", "List paired phones with online state and game phase", {}, {}, "M1", session.devices, {}});
     list.push_back(
         {"doctor",

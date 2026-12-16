@@ -36,6 +36,8 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     static final String EXTRA_PAIRING_URI = "pairing_uri";
     /** 从扫码页或主页选择"输入配对码"后进入：展开配对码。 */
     static final String EXTRA_MANUAL = "manual";
+    /** 配对请求来自应用外部（电脑经 adb 发来的 USB 配对）：连接前先请用户确认 */
+    static final String EXTRA_PAIRING_EXTERNAL = "pairing_external";
     private static final int REQUEST_SCAN = 10;
     static final int STEP_RUNTIME = 0;
     static final int STEP_BACKGROUND = 1;
@@ -67,6 +69,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     private LinearLayout codeBody;
     private boolean codeExpanded;
     private PairingUri pendingPairing;
+    private boolean pendingExternal;
     private EditText codeInput;
     private EditText addressInput;
     private TextView findStatus;
@@ -89,6 +92,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         codeExpanded = getIntent().getBooleanExtra(EXTRA_MANUAL, false) || PcFinder.isEmulator();
         finder = new PcFinder(this);
         pendingPairing = PairingUri.parse(getIntent().getStringExtra(EXTRA_PAIRING_URI));
+        pendingExternal = pendingPairing != null && getIntent().getBooleanExtra(EXTRA_PAIRING_EXTERNAL, false);
         setContentView(buildLayout());
         client = new AgentClient(this, this);
         enterStep(step);
@@ -230,6 +234,22 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
                 break;
         }
         render();
+        startPendingPairing();
+    }
+
+    /** 扫码结果或电脑经 USB 发来的配对请求：到了"连接电脑"一步、后台服务也连上了才处理。 */
+    private void startPendingPairing() {
+        if (pendingPairing == null || step != STEP_CONNECT || state == null) {
+            return;
+        }
+        PairingUri pairing = pendingPairing;
+        pendingPairing = null;
+        if (pendingExternal) {
+            pendingExternal = false;
+            confirmExternalPairing(pairing);
+        } else {
+            connectPairing(pairing);
+        }
     }
 
     // ---- 渲染 ----------------------------------------------------------------
@@ -245,11 +265,7 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
     public void onState(JSONObject next) {
         state = next;
         render();
-        if (pendingPairing != null && step == STEP_CONNECT) {
-            PairingUri pairing = pendingPairing;
-            pendingPairing = null;
-            connectPairing(pairing);
-        }
+        startPendingPairing();
     }
 
     private void render() {
@@ -807,14 +823,47 @@ public final class OnboardingActivity extends NlActivity implements AgentClient.
         }
     }
 
-    /** 配对窗口的二维码：试连其中的各个端点，用最先连通的那个与一次性令牌配对（Noise 配对落地后改为完整的配对握手）。 */
+    /**
+     * 电脑经 adb 发来的配对请求（nlk pair --usb）。任何应用都能发这样的意图，所以必须由用户确认：
+     * 确认后这台电脑可以在游戏里执行代码。
+     */
+    private void confirmExternalPairing(PairingUri pairing) {
+        String pc = pairing.pcName != null && !pairing.pcName.isEmpty() ? "电脑「" + pairing.pcName + "」" : "一台电脑";
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(pairing.viaUsb() ? "通过 USB 连接电脑？" : "连接电脑？")
+                .setMessage(pc + "请求与这台手机配对" + (pairing.viaUsb() ? "（经 USB 数据线）" : "") + "。\n\n"
+                        + "确认后，这台电脑可以启动游戏、同步 Mod 并在游戏里执行代码。只在你自己发起配对时确认。")
+                .setPositiveButton("确认连接", (dialog, which) -> connectPairing(pairing))
+                .setNegativeButton("取消", null)
+                .setCancelable(true)
+                .show();
+    }
+
+    /**
+     * 配对窗口的二维码：用最先连通的局域网端点与一次性令牌配对（Noise 配对落地后改为完整的配对握手）。
+     * 原生链路会先试本机回环端点（USB 路线，见 AgentController.withUsbFirst），所以 USB 配对时走数据线，
+     * 同时保存一个局域网端点，拔线后还能连上。
+     */
     private void connectPairing(PairingUri pairing) {
         busy = true;
         error = null;
         lastAttempt = "scan";
         dynamicKey = null;
         render();
-        client.call(service -> service.pairPc(PcFinder.firstReachable(pairing.endpoints), pairing.token), result -> {
+        client.call(service -> {
+            // USB 端点（如有）在前，再加一个连得上的局域网端点；不可达时 firstReachable 退回第一个
+            java.util.List<String> chosen = new java.util.ArrayList<>();
+            for (String endpoint : pairing.endpoints) {
+                if (PairingUri.isLoopback(endpoint)) {
+                    chosen.add(endpoint);
+                }
+            }
+            java.util.List<String> lan = pairing.lanEndpoints();
+            if (!lan.isEmpty()) {
+                chosen.add(PcFinder.firstReachable(lan));
+            }
+            return service.pairPc(String.join(",", chosen), pairing.token);
+        }, result -> {
             busy = false;
             if (!result.optBoolean("ok")) {
                 JSONObject failure = result.optJSONObject("error");

@@ -25,8 +25,6 @@ android {
                     "-DNETHERLINK_BUILD_TESTS=OFF",
                     "-DNETHERLINK_BUILD_SPIKES=OFF",
                     "-DANDROID_STL=c++_static",
-                    // 16 KB 内存页对齐：部分新机型（Android 15+）用 16 KB 页，4 KB 对齐的库无法加载
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                 )
                 targets += listOf("netherlink_agent", "netherlink_game")
             }
