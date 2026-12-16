@@ -4,11 +4,17 @@ add_library(nl_cli STATIC
     src/exit_codes.cpp
     src/output.cpp
     src/app.cpp
+    src/daemon_client.cpp
+    src/session_commands.cpp
 )
 add_library(NetherLink::cli ALIAS nl_cli)
 netherlink_target_defaults(nl_cli)
 target_include_directories(nl_cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(nl_cli PUBLIC NetherLink::common NetherLink::proto NetherLink::link NetherLink::json)
+target_link_libraries(nl_cli PUBLIC NetherLink::common NetherLink::proto NetherLink::link NetherLink::json NetherLink::host_core)
+if(WIN32)
+    # daemon 在桌面上弹配对窗口
+    target_link_libraries(nl_cli PRIVATE NetherLink::host_ui)
+endif()
 target_compile_definitions(
     nl_cli
     PRIVATE

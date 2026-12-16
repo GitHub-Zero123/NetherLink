@@ -141,6 +141,11 @@ final class AgentController {
 
     private static AgentController instance;
 
+    /** 已创建的实例；agent 尚未启动时为 null（供原生回调使用，不创建实例）。 */
+    static synchronized AgentController peek() {
+        return instance;
+    }
+
     static synchronized AgentController get(Context context) {
         if (instance == null) {
             instance = new AgentController(context.getApplicationContext());
@@ -368,6 +373,39 @@ final class AgentController {
         }
     }
 
+    /**
+     * 游戏内运行时报告进出世界（每个 tick 采样 clientlevel 的 level_id，变化时通知，重连时补发）。
+     * 进入世界：阶段改为 in_world，world_epoch 加一（重载存档后调用方等它变大）；离开世界：回到 loading。
+     * agent 重启后等待游戏重新登记时（reattaching）不处理，登记会恢复原来的阶段。
+     */
+    void onRuntimeWorld(boolean inWorld, String levelId) {
+        handler.post(() -> {
+            synchronized (AgentController.this) {
+                if (session == null || !session.live() || PHASE_REATTACHING.equals(session.phase)) {
+                    return;
+                }
+                JSONObject detail = null;
+                try {
+                    detail = new JSONObject().put("level_id", levelId);
+                } catch (JSONException ignored) {
+                    // 不影响阶段更新
+                }
+                if (inWorld && !PHASE_IN_WORLD.equals(session.phase)) {
+                    session.phase = PHASE_IN_WORLD;
+                    session.worldEpoch++;
+                    addEvent(session, "world_entered", detail);
+                } else if (!inWorld && PHASE_IN_WORLD.equals(session.phase)) {
+                    session.phase = PHASE_LOADING;
+                    addEvent(session, "world_left", detail);
+                } else {
+                    return;
+                }
+                persist();
+                changed();
+            }
+        });
+    }
+
     synchronized void onGameEvent(String sessionId, String stage, String detailJson) {
         if (session == null || !session.id.equals(sessionId) || stage == null) {
             return;
@@ -385,7 +423,8 @@ final class AgentController {
             addEvent(session, stage, detail);
         }
         session.lastStage = stage;
-        if ("offline_world_entered".equals(stage)) {
+        if ("offline_world_entered".equals(stage) && !PHASE_IN_WORLD.equals(session.phase)) {
+            // 运行时的 runtime.world 可能先到（见 onRuntimeWorld）：同一次进入世界只计一次
             session.phase = PHASE_IN_WORLD;
             session.worldEpoch++;
             persist();
@@ -572,14 +611,8 @@ final class AgentController {
      */
     synchronized JSONObject setConsole(boolean enabled) {
         AgentPrefs.setConsoleEnabled(app, enabled);
-        if (enabled && !consoleOn) {
-            if (!NativeAgent.safaiaStart()) {
-                Log.w(TAG, "safaia start failed " + NativeAgent.safaiaStatus());
-            }
-        } else if (!enabled && consoleOn) {
-            NativeAgent.safaiaStop();
-        }
         consoleOn = enabled;
+        syncSafaia();
         ChangeListener listener = changeListener;
         if (listener != null) {
             handler.post(() -> listener.onConsoleChanged(enabled));
@@ -590,6 +623,24 @@ final class AgentController {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private boolean safaiaOn;
+
+    /**
+     * Safaia（本机与游戏的日志、执行连接）在两种情况下运行：悬浮控制台开着（用户调试路线），
+     * 或 AI 路线有游戏会话（PC 经 logs 读日志）。都不需要时停掉，省去持续的发现广播。停止不清空已收到的日志。
+     */
+    private void syncSafaia() {
+        boolean wanted = consoleOn || (session != null && session.live());
+        if (wanted && !safaiaOn) {
+            if (!NativeAgent.safaiaStart()) {
+                Log.w(TAG, "safaia start failed " + NativeAgent.safaiaStatus());
+            }
+        } else if (!wanted && safaiaOn) {
+            NativeAgent.safaiaStop();
+        }
+        safaiaOn = wanted;
     }
 
     synchronized boolean consoleEnabled() {
@@ -663,6 +714,89 @@ final class AgentController {
         return id;
     }
 
+    // ---- PC 发起的请求（经原生链路，见 AgentBridge） ---------------------------
+
+    /**
+     * game.launch {world?, world_name?, reuse?}：reuse 时如果已有同一世界（未指定世界时任意世界）的活动会话，
+     * 直接返回它，不重启游戏。game.stop：结束游戏进程。都在 control 线程上执行，完成后回复原生侧。
+     */
+    void handlePcRequest(long id, String method, JSONObject params) {
+        handler.post(() -> {
+            JSONObject result;
+            try {
+                switch (method) {
+                    case "game.launch":
+                        result = launchFromPc(params);
+                        break;
+                    case "game.stop":
+                        result = stop();
+                        break;
+                    default:
+                        result = failure("invalid_argument", "未知方法 " + method);
+                        break;
+                }
+            } catch (RuntimeException error) {
+                Log.e(TAG, "pc_request " + method + " failed", error);
+                result = failure("internal_error", String.valueOf(error.getMessage()));
+            }
+            NativeAgent.completeRequest(id, result.toString());
+        });
+    }
+
+    private synchronized JSONObject launchFromPc(JSONObject params) {
+        String world = params.optString("world", "");
+        if (params.optBoolean("reuse") && session != null && session.live()
+                && (world.isEmpty() || world.equals(session.worldId))) {
+            try {
+                return new JSONObject().put("ok", true).put("reused", true)
+                        .put("session", session.id).put("world_id", session.worldId)
+                        .put("world_name", session.worldName).put("phase", session.phase)
+                        .put("world_epoch", session.worldEpoch);
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        JSONObject runtime;
+        try {
+            runtime = runtimeJson();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        if (!runtime.optBoolean("installed") || !runtime.optBoolean("confirmed")) {
+            return failure("needs_user_action", runtime.optBoolean("installed")
+                    ? "手机上的 dev 版还没有确认使用：请在 NetherLink 的首次向导中确认"
+                    : "手机上没有安装我的世界测试版（dev 版）");
+        }
+        JSONObject result = launch(GameLauncher.Request.fromJson(params.toString()));
+        try {
+            if (result.optBoolean("ok")) {
+                result.put("reused", false).put("phase", PHASE_LAUNCHING).put("world_epoch", 0);
+            }
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+        return result;
+    }
+
+    private String lastPublished;
+
+    /** 推给 PC 的状态：游戏会话（含时间线）、dev 运行时、就绪条件。只在变化时推送。 */
+    private void publishToPc(JSONObject snapshot) {
+        try {
+            JSONObject state = new JSONObject()
+                    .put("game", snapshot.opt("game"))
+                    .put("runtime", snapshot.opt("runtime"))
+                    .put("readiness", snapshot.opt("readiness"));
+            String text = state.toString();
+            if (!text.equals(lastPublished)) {
+                lastPublished = text;
+                NativeAgent.publishState(text);
+            }
+        } catch (JSONException e) {
+            Log.w(TAG, "cannot publish state", e);
+        }
+    }
+
     // ---- 状态与推送 ----------------------------------------------------------
 
     synchronized JSONObject state() {
@@ -724,6 +858,7 @@ final class AgentController {
 
     private void push(boolean force) {
         JSONObject snapshot = state();
+        publishToPc(snapshot);
         String text = snapshot.toString();
         if (!force && text.equals(lastPushed)) {
             return;
@@ -751,6 +886,7 @@ final class AgentController {
 
     /** 游戏运行期间保持 CPU 唤醒；配置了 PC 链路时保持 Wi-Fi 高性能模式，避免省电造成的延迟尖峰。 */
     private void updateLocks() {
+        syncSafaia();
         boolean gameActive = session != null && session.live();
         if (gameActive && !gameWakeLock.isHeld()) {
             gameWakeLock.acquire();

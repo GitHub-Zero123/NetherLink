@@ -57,6 +57,13 @@ public:
         return token;
     }
 
+    Result<void> notify(std::string method, json params) override {
+        if (state_ != State::online || !link_) {
+            return makeError(ErrorCode::device_offline, "The PC link is not online");
+        }
+        return link_->rpc->notify(std::move(method), std::move(params));
+    }
+
     [[nodiscard]] json status() const override {
         json value{
             {"state", stateName(state_)},

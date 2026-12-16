@@ -23,6 +23,7 @@
 // 模拟器访问宿主机回环用 10.0.2.2，所以监听 127.0.0.1 即可；真机需监听 0.0.0.0 并放行防火墙。
 
 #include "netherlink/host/device_hub.hpp"
+#include "netherlink/host/local_machine.hpp"
 #include "netherlink/link/endpoint.hpp"
 #include "netherlink/link/transport_registry.hpp"
 
@@ -31,7 +32,6 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <iphlpapi.h>
 #include <windows.h>
 #endif
 
@@ -80,52 +80,7 @@ void emit(const json& line) {
     std::cout << line.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
 }
 
-/** 本机可用的局域网 IPv4 地址（排除回环与链路本地地址）。 */
-// 本机可供手机连接的 IPv4 地址，最可能连得上的排在前面（配对窗口显示第一个）：
-// 有默认网关的物理网卡（以太网 / Wi-Fi）上的私有地址优先；Hyper-V / WSL 之类没有网关的虚拟网卡靠后；
-// 198.18.0.0/15（代理软件 TUN 模式常用的保留段）手机永远连不上，直接去掉。
-std::vector<std::string> lanAddresses() {
-    std::vector<std::string> result;
-#ifdef _WIN32
-    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
-    ULONG size = 16 * 1024;
-    std::vector<unsigned char> buffer(size);
-    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) == ERROR_BUFFER_OVERFLOW) {
-        buffer.resize(size);
-        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    }
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) {
-        return result;
-    }
-    std::vector<std::pair<int, std::string>> ranked;
-    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
-            continue;
-        }
-        const bool physical = adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211;
-        const bool gateway  = adapter->FirstGatewayAddress != nullptr;
-        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
-            const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-            const auto  value   = ntohl(address->sin_addr.s_addr);
-            const auto  a = value >> 24;
-            const auto  b = (value >> 16) & 0xFF;
-            if (a == 127 || (a == 169 && b == 254) || (a == 198 && (b == 18 || b == 19))) {
-                continue;
-            }
-            const bool privateRange = a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
-            char text[INET_ADDRSTRLEN] = {};
-            inet_ntop(AF_INET, &address->sin_addr, text, sizeof text);
-            ranked.emplace_back((gateway ? 4 : 0) + (physical ? 2 : 0) + (privateRange ? 1 : 0), text);
-        }
-    }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
-    for (auto& entry : ranked) {
-        result.push_back(std::move(entry.second));
-    }
-#endif
-    return result;
-}
+using nl::host::lanAddresses;
 
 std::string randomCode() {
     std::random_device                  device;
@@ -329,19 +284,7 @@ private:
     }
 
     static std::string computerName() {
-#ifndef _WIN32
-        return "PC";
-#else
-        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD   size = MAX_COMPUTERNAME_LENGTH + 1;
-        if (!GetComputerNameW(buffer, &size)) {
-            return "PC";
-        }
-        const int length = WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(size), nullptr, 0, nullptr, nullptr);
-        std::string out(static_cast<std::size_t>(length), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(size), out.data(), length, nullptr, nullptr);
-        return out;
-#endif
+        return nl::host::computerName();
     }
 
     json call(const std::string& method, json params, const std::chrono::milliseconds timeout) {

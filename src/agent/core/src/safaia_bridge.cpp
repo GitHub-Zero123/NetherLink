@@ -332,9 +332,14 @@ private:
         }
         bufferBytes_ += text.size();
         lines_.push_back({nextSeq_++, unixMillis(), level, session, std::move(text)});
-        while (lines_.size() > options_.capacity || (bufferBytes_ > kMaxBufferBytes && lines_.size() > 1)) {
-            bufferBytes_ -= lines_.front().text.size();
-            lines_.pop_front();
+        // 按块回收：超过行数或字节上限时，一次回收到上限的 80%，而不是每进一行出一行
+        if (lines_.size() > options_.capacity || bufferBytes_ > kMaxBufferBytes) {
+            const std::size_t keepLines = options_.capacity - options_.capacity / 5;
+            const std::size_t keepBytes = kMaxBufferBytes - kMaxBufferBytes / 5;
+            while (lines_.size() > 1 && (lines_.size() > keepLines || bufferBytes_ > keepBytes)) {
+                bufferBytes_ -= lines_.front().text.size();
+                lines_.pop_front();
+            }
         }
     }
 

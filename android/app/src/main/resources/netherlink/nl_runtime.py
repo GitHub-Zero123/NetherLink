@@ -20,6 +20,7 @@ Python 虚拟机在进程内全局存在，模块不随世界的加载与卸载�
 """
 import collections
 import json
+import os
 import socket
 import struct
 import sys
@@ -172,13 +173,15 @@ def _execute(code, namespace, side, request_id):
 # 运行时
 
 class _Task(object):
-    __slots__ = ('request_id', 'side', 'code', 'received_at')
+    __slots__ = ('request_id', 'side', 'code', 'received_at', 'kind', 'params')
 
-    def __init__(self, request_id, side, code):
+    def __init__(self, request_id, side, code, kind='exec', params=None):
         self.request_id = request_id
         self.side = side
         self.code = code
         self.received_at = time.time()
+        self.kind = kind          # exec | reload_python | reload_world
+        self.params = params or {}
 
 
 class _TickBinder(object):
@@ -221,6 +224,11 @@ class Runtime(object):
         self.server_source = None  # 'event_bus' | 'run_in_server'
         self._binder = _TickBinder(self)  # 原生回调按方法名查找绑定对象，必须保持引用
         self.state = {'level_id': None, 'sampled_at': None}  # 只由 pump（游戏主线程）写入
+        self._last_in_world = None  # 上次通知 agent 的世界状态（见 pump）
+        self.data_roots = list(config.get('data_roots') or [])  # 游戏数据目录，用于找到行为包里的脚本
+        self.reload_since = time.time()  # 文件修改时间晚于它的已加载模块视为"已改动"（见 _reload_python）
+        self.start_world = config.get('start_world')  # {'script', 'globals'}：重新进入世界用（见 _reload_world）
+        self._world_reload = None  # 进行中的存档重载：{'phase': leaving|entering, 'addons', 'since', 'left_at'}
         self.launcher_hidden = False  # 网易启动画面是否已被隐藏（见 _sync_launcher_scene）
         self._thread = threading.Thread(target=self._connection_loop, name='netherlink-runtime')
         self._thread.daemon = True
@@ -243,6 +251,9 @@ class Runtime(object):
                     'token': self.token, 'version': VERSION, 'session': self.session,
                     'python': sys.version, 'connects': self.stats['connects'],
                 })
+                # 重连后补发一次当前的世界状态（agent 可能在此期间重启过）
+                level_id = self.state['level_id']
+                self._notify('runtime.world', {'in_world': level_id is not None, 'level_id': level_id})
                 self._read_loop(sock)
             except Exception:
                 pass
@@ -317,6 +328,17 @@ class Runtime(object):
                 return
             with self._queue_lock:
                 self._client_tasks.append(_Task(request_id, side, code))  # 服务端任务也先在主线程 pump 中投递
+        elif method == 'py.reload':
+            modules = params.get('modules') or []
+            if not isinstance(modules, list) or not all(isinstance(name, basestring) for name in modules):
+                self._reply(request_id, error=(-32602, 'py.reload modules must be a list of module names', 'invalid_argument'))
+                return
+            with self._queue_lock:
+                self._client_tasks.append(_Task(request_id, 'client', None, 'reload_python', {'modules': modules}))
+        elif method == 'world.reload':
+            with self._queue_lock:
+                self._client_tasks.append(_Task(request_id, 'client', None, 'reload_world',
+                                                {'addons': bool(params.get('addons'))}))
         else:
             self._reply(request_id, error=(-32601, 'unknown method %s' % method, 'not_implemented'))
 
@@ -354,7 +376,14 @@ class Runtime(object):
         self.state = {'level_id': self._level_id(), 'sampled_at': time.time()}
         if self.state['level_id'] is None:
             self._fail_server_queue('world unloaded before the server task ran')
-        self._sync_launcher_scene(self.state['level_id'] is not None)
+        in_world = self.state['level_id'] is not None
+        self._sync_launcher_scene(in_world)
+        if in_world != self._last_in_world:
+            # 进出世界（包括重载存档）都通知 agent：它据此更新游戏阶段与 world_epoch
+            self._last_in_world = in_world
+            self._notify('runtime.world', {'in_world': in_world, 'level_id': self.state['level_id']})
+        if self._world_reload is not None:
+            self._advance_world_reload(in_world)
         processed = 0
         while processed < _MAX_TASKS_PER_PUMP:
             with self._queue_lock:
@@ -362,11 +391,177 @@ class Runtime(object):
                     break
                 task = self._client_tasks.popleft()
             processed += 1
-            if task.side == 'client':
+            if task.kind == 'reload_python':
+                self._complete(task, self._reload_python(task.params.get('modules')))
+            elif task.kind == 'reload_world':
+                self._reload_world(task)
+            elif task.side == 'client':
                 self._complete(task, _execute(task.code, self.namespaces['client'], 'client', task.request_id))
             else:
                 self._dispatch_server(task)
         return processed
+
+    # --- 重载（游戏主线程） ------------------------------------------------------
+
+    def _pack_dirs(self):
+        """行为包目录（每个包一个子目录）：全局的 behavior_packs 与各存档自带的 behavior_packs。
+        引擎的数据布局在 <根>/games/com.netease 与 <根> 两处都出现过（存档实测在 <根>/minecraftWorlds），两处都找。"""
+        dirs = []
+        for root in self.data_roots:
+            for base in (os.path.join(root, 'games', 'com.netease'), root):
+                parents = [os.path.join(base, 'behavior_packs'), os.path.join(base, 'development_behavior_packs')]
+                worlds = os.path.join(base, 'minecraftWorlds')
+                if os.path.isdir(worlds):
+                    for world in os.listdir(worlds):
+                        parents.append(os.path.join(worlds, world, 'behavior_packs'))
+                for parent in parents:
+                    if os.path.isdir(parent):
+                        for name in os.listdir(parent):
+                            path = os.path.join(parent, name)
+                            if os.path.isdir(path) and path not in dirs:
+                                dirs.append(path)
+        return dirs
+
+    @staticmethod
+    def _module_source(name, module, pack_dirs):
+        """模块的源文件。网易 Mod 的模块 __file__ 是点分形式（在包目录下拼出 .py），普通模块是真实路径。"""
+        path = getattr(module, '__file__', None)
+        if not path:
+            return None
+        if path.endswith(('.pyc', '.pyo')):
+            path = path[:-1]
+        if os.path.isabs(path):
+            return path if os.path.isfile(path) else None
+        relative = path if path.endswith('.py') else path.replace('.', '/') + '.py'
+        for candidate in (relative, name.replace('.', '/') + '.py'):
+            for pack in pack_dirs:
+                full = os.path.join(pack, candidate)
+                if os.path.isfile(full):
+                    return full
+        return None
+
+    def _reload_python(self, modules):
+        """热更 Python 模块（NetEase 的 xupdate.update：原地替换函数与类，已有对象随之更新）。
+        给出 modules 时只更新这些；否则更新源文件修改时间晚于上次重载的已加载模块。逐个捕获异常。"""
+        started = time.time()
+        try:
+            from common.utils import xupdate
+        except Exception:
+            xupdate = None
+        pack_dirs = self._pack_dirs()
+        targets, not_loaded = [], []
+        latest = self.reload_since
+        if modules:
+            for name in modules:
+                module = sys.modules.get(name)
+                if module is None:
+                    not_loaded.append(name)
+                else:
+                    targets.append((name, self._module_source(name, module, pack_dirs)))
+        else:
+            for name, module in list(sys.modules.items()):
+                if module is None or name in ('__main__', '_netherlink'):
+                    continue
+                path = self._module_source(name, module, pack_dirs)
+                if path is None:
+                    continue
+                try:
+                    mtime = os.stat(path).st_mtime
+                except OSError:
+                    continue
+                if mtime > self.reload_since:
+                    targets.append((name, path))
+                    latest = max(latest, mtime)
+        updated, failed = [], []
+        for name, path in sorted(targets):
+            try:
+                if xupdate is not None:
+                    xupdate.update(name)
+                else:
+                    reload(sys.modules[name])
+                updated.append({'module': name, 'file': path})
+            except BaseException as error:
+                failed.append({'module': name, 'file': path, 'type': _type_name(error), 'message': _safe_repr(error),
+                               'traceback': traceback.format_exc()})
+        self.reload_since = max(latest, started)
+        return {
+            'kind': 'python', 'mode': 'modules' if modules else 'changed', 'ok': not failed,
+            'updated': updated, 'failed': failed, 'not_loaded': not_loaded,
+            'engine': 'xupdate' if xupdate is not None else 'reload',
+            'pack_dirs': len(pack_dirs), 'duration_ms': int((time.time() - started) * 1000),
+        }
+
+    def _reload_world(self, task):
+        """重载存档（addons 时先重载资源）。安卓版的引擎没有 restart_local_game，所以拆成：先回复调用方，
+        退出世界（quit_local_game），离开后刷新资源（addons），再执行一次离线进世界脚本。之后由每个 tick 推进
+        （_advance_world_reload）。重新进入世界由 runtime.world 通知体现，agent 据此把 world_epoch 加一。"""
+        addons = task.params.get('addons')
+        level_id = self.state['level_id']
+        if level_id is None:
+            self._reply(task.request_id, error=(-32000, 'no world is loaded', 'game_world_not_ready'))
+            return
+        if self._world_reload is not None:
+            self._reply(task.request_id, error=(-32000, 'a world reload is already in progress', 'game_world_not_ready'))
+            return
+        try:
+            native = __import__('_clientlevel')
+            needed = ('quit_local_game', 'refresh_addons') if addons else ('quit_local_game',)
+            missing = [name for name in needed if not hasattr(native, name)]
+        except Exception:
+            missing = ['_clientlevel']
+        script = (self.start_world or {}).get('script')
+        if not script or not os.path.isfile(script):
+            missing.append('the world start script')
+        if missing:
+            self._reply(task.request_id, error=(-32000, 'cannot reload the world: missing ' + ', '.join(missing), 'not_implemented'))
+            return
+        self._reply(task.request_id, result={'kind': 'addons' if addons else 'world', 'restarting': True, 'level_id': level_id})
+        self.stats['completed'] += 1
+        self._world_reload = {'phase': 'leaving', 'addons': addons, 'since': time.time(), 'left_at': None}
+        try:
+            __import__('clientlevel').quit_local_game()
+        except Exception:
+            traceback.print_exc()
+            self._world_reload = None
+
+    def _advance_world_reload(self, in_world):
+        """每个 tick 推进存档重载。离开世界后稍等 1 秒让引擎回到主菜单，再进入；每段都有超时，失败写进游戏日志。"""
+        reload_state = self._world_reload
+        now = time.time()
+        if reload_state['phase'] == 'leaving':
+            if in_world:
+                if now - reload_state['since'] > 60:
+                    print('[NetherLink] world reload: the world did not unload within 60s')
+                    self._world_reload = None
+                return
+            if reload_state['left_at'] is None:
+                reload_state['left_at'] = now
+                reload_state['next_try'] = now + 1.0
+                return
+            if now < reload_state['next_try']:
+                return
+            # 刚离开世界时引擎还在收尾，play_world 会返回 False（不产生任何副作用）：每 2 秒重试，最多 60 秒
+            try:
+                if reload_state['addons'] and not reload_state.get('refreshed'):
+                    __import__('clientlevel').refresh_addons()
+                    reload_state['refreshed'] = True
+                start = self.start_world
+                scope = dict(start.get('globals') or {})
+                execfile(start['script'], scope)
+                reload_state['phase'] = 'entering'
+                reload_state['since'] = now
+            except Exception:
+                reload_state['attempts'] = reload_state.get('attempts', 0) + 1
+                if now - reload_state['left_at'] > 60:
+                    traceback.print_exc()
+                    print('[NetherLink] world reload: could not enter the world again after %d attempts' % reload_state['attempts'])
+                    self._world_reload = None
+                else:
+                    reload_state['next_try'] = now + 2.0
+        elif in_world or now - reload_state['since'] > 180:
+            if not in_world:
+                print('[NetherLink] world reload: the world was not entered again within 180s')
+            self._world_reload = None
 
     def _complete(self, task, result):
         result['queued_ms'] = int((time.time() - task.received_at) * 1000) - result['duration_ms']

@@ -3,7 +3,7 @@ add_executable(nl_link_console link_console/main.cpp)
 netherlink_target_defaults(nl_link_console)
 target_link_libraries(nl_link_console PRIVATE NetherLink::host_core)
 if(WIN32)
-    target_link_libraries(nl_link_console PRIVATE NetherLink::host_ui iphlpapi)
+    target_link_libraries(nl_link_console PRIVATE NetherLink::host_ui)
 endif()
 
 if(WIN32)

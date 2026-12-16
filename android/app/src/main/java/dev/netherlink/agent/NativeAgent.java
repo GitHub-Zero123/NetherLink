@@ -57,4 +57,12 @@ public final class NativeAgent {
 
     /** 在 "client" 或 "server" 执行代码，返回发出的会话数（0 表示没有连接上的游戏）。 */
     public static native int safaiaRun(String side, String code);
+
+    // ---- PC 发起、交给 Java 处理的请求（见 AgentBridge），以及推给 PC 的应用状态 ----
+
+    /** 回复 AgentBridge.onPcRequest 收到的请求：{"ok":true,...} 或 {"ok":false,"error":{code,message}}。 */
+    public static native void completeRequest(long id, String resultJson);
+
+    /** 应用状态（游戏会话、dev 运行时、就绪条件）变化：供 agent.status 读取，并作为 agent.state 通知推给 PC。 */
+    public static native void publishState(String stateJson);
 }

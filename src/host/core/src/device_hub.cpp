@@ -123,6 +123,14 @@ public:
 
     void setOnDeviceOnline(std::function<void(const json&)> handler) override { onOnline_ = std::move(handler); }
 
+    void setOnDeviceOffline(std::function<void(const std::string&)> handler) override { onOffline_ = std::move(handler); }
+
+    void setOnDeviceNotification(
+        std::function<void(const std::string&, const std::string&, const json&)> handler
+    ) override {
+        onNotification_ = std::move(handler);
+    }
+
     Result<void> openPairing(PairingOffer offer) override {
         if (offer.code.empty() && offer.oneTimeToken.empty()) {
             return makeError(ErrorCode::invalid_argument, "A pairing code or one-time token is required");
@@ -379,6 +387,16 @@ private:
             }
         }
         online_[connection.id] = serial;
+        connection.link.rpc->setNotificationHandler([weak = weak_from_this(), serial](const proto::RpcNotification& note) {
+            auto self = weak.lock();
+            if (!self || !self->onNotification_) {
+                return;
+            }
+            if (const auto found = self->connections_.find(serial); found != self->connections_.end()
+                && found->second->authenticated) {
+                self->onNotification_(found->second->id, note.method, note.params);
+            }
+        });
         json result{
             {"protocol", link::kLinkProtocolVersion},
             {"pc", {{"id", options_.pcId}, {"name", options_.pcName}}},
@@ -425,6 +443,9 @@ private:
         if (connection->authenticated) {
             if (const auto online = online_.find(connection->id); online != online_.end() && online->second == serial) {
                 online_.erase(online);
+                if (onOffline_) {
+                    onOffline_(connection->id);
+                }
             }
         }
     }
@@ -437,6 +458,8 @@ private:
     std::map<std::uint64_t, std::shared_ptr<Connection>> connections_;
     std::map<std::string, std::uint64_t>               online_;
     std::function<void(const json&)>                   onOnline_;
+    std::function<void(const std::string&)>            onOffline_;
+    std::function<void(const std::string&, const std::string&, const json&)> onNotification_;
     std::function<void(const json&, const std::string&)> onPaired_;
     std::function<void(const std::string&)>            onPairingClosed_;
     std::optional<Pairing>                             pairing_;

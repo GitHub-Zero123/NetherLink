@@ -51,6 +51,31 @@ void addGameMethods(link::RpcMethodTable& table, std::shared_ptr<RuntimeHub> hub
         hub->request("py.exec", json{{"side", *side}, {"code", *code}}, timeout.value(), reply);
     };
 
+    // 重载：python 热更已加载的模块（给出 modules 时只更新这些）；addons / world 重开存档（addons 先重载资源）。
+    // 存档重开后重新进入世界由运行时的 runtime.world 通知体现（world_epoch 加一），调用方据此等待。
+    table["game.reload"] = [hub](const json& params, const link::RpcReply& reply) {
+        const auto kind = params.value("kind", "");
+        if (kind != "python" && kind != "addons" && kind != "world") {
+            reply(makeError(ErrorCode::invalid_argument, "kind must be python, addons or world"));
+            return;
+        }
+        auto timeout = timeoutParam(params, 30'000);
+        if (!timeout) {
+            reply(std::move(timeout).error());
+            return;
+        }
+        if (kind == "python") {
+            json modules = params.value("modules", json::array());
+            if (!modules.is_array()) {
+                reply(makeError(ErrorCode::invalid_argument, "modules must be an array of module names"));
+                return;
+            }
+            hub->request("py.reload", json{{"modules", std::move(modules)}}, timeout.value(), reply);
+            return;
+        }
+        hub->request("world.reload", json{{"addons", kind == "addons"}}, timeout.value(), reply);
+    };
+
     table["game.ping"] = [hub](const json& params, const link::RpcReply& reply) {
         auto timeout = timeoutParam(params, kDefaultPingTimeoutMs);
         if (!timeout) {

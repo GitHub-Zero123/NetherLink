@@ -54,9 +54,19 @@ struct Context {
     const Environment* environment = nullptr;
 };
 
+// 失败时的附加信息（design.md §4.5）：接着执行的命令、需要用户做的事、失败时仍有意义的数据。
+struct FailureDetails {
+    std::string              then;
+    std::vector<std::string> userSteps;
+    nlohmann::json           data = nullptr;
+};
+
 struct CommandOutcome {
     nlohmann::json data     = nlohmann::json::object();
     int            exitCode = 0; // 例如 exec 中用户代码抛出异常：ok=true 但退出码为 6
+    // 有值时按失败输出（error + details），退出码由错误码决定。用于需要带 data / then / user_steps 的失败。
+    std::optional<Error> failure;
+    FailureDetails       details;
 };
 
 using CommandHandler = std::function<Result<CommandOutcome>(const ParsedArgs&, Context&)>;

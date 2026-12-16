@@ -71,8 +71,11 @@ import dev.netherlink.agent.NativeAgent;
 public final class ConsoleOverlay {
     private static final String TAG = "NetherLink";
     private static final long POLL_MS = 250;
+    /** 日志按块回收：超过上限时一次删掉最旧的一块（上限的 1/5），而不是每来一行删一行。 */
     private static final int MAX_ENTRIES = 3000;
+    private static final int TRIM_ENTRIES = MAX_ENTRIES / 5;
     private static final int MAX_OUTPUT = 600;
+    private static final int TRIM_OUTPUT = MAX_OUTPUT / 5;
     private static final int MAX_HISTORY = 20;
     /** 单条日志在界面上最多显示的字符数；全文仍可长按复制。超长行的测量与绘制很慢。 */
     private static final int MAX_DISPLAY_CHARS = 4000;
@@ -382,10 +385,10 @@ public final class ConsoleOverlay {
             }
             changed = true;
         }
-        // 一次性删掉超出的头部（逐条 remove(0) 每次都要整体搬移，突发大量日志时是平方级开销）
-        int excess = entries.size() - MAX_ENTRIES;
-        if (excess > 0) {
-            List<Entry> head = entries.subList(0, excess);
+        // 按块回收：超过上限才删，一次删到上限以下一整块。ArrayList 删头部要整体搬移，
+        // 这样每 TRIM_ENTRIES 行才搬一次，而不是每次拉取都搬
+        if (entries.size() > MAX_ENTRIES) {
+            List<Entry> head = entries.subList(0, entries.size() - MAX_ENTRIES + TRIM_ENTRIES);
             for (Entry removed : head) {
                 if ("error".equals(removed.level)) {
                     errorCount--;
@@ -396,7 +399,7 @@ public final class ConsoleOverlay {
             head.clear();
         }
         if (output.size() > MAX_OUTPUT) {
-            output.subList(0, output.size() - MAX_OUTPUT).clear();
+            output.subList(0, output.size() - MAX_OUTPUT + TRIM_OUTPUT).clear();
         }
         if (changed) {
             refreshList(anchor);

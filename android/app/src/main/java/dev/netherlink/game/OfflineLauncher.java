@@ -77,6 +77,8 @@ final class OfflineLauncher {
     private Step installStep;
     private String runtimeScriptPath;
     private String sessionName;
+    private JSONArray dataRoots;
+    private JSONObject startWorld;
     private boolean runtimeInstallDone;
     private int retargetPort;
     private String retargetToken;
@@ -127,6 +129,9 @@ final class OfflineLauncher {
                 }
             }
             launcher.runtimeScriptPath = runtimeScript.getAbsolutePath();
+            launcher.dataRoots = roots;
+            // 重载存档时运行时要重新进入同一个世界：安卓版没有 restart_local_game，只能退出后再执行一次进世界脚本
+            launcher.startWorld = new JSONObject().put("script", script.getAbsolutePath()).put("globals", globals);
             launcher.sessionName = sessionDir.getName();
             launcher.installStep = new Step("install_runtime",
                     launcher.installMessage(runtimePort, runtimeToken), 1, false, false);
@@ -152,7 +157,9 @@ final class OfflineLauncher {
         JSONObject runtimeConfig = new JSONObject()
                 .put("port", port)
                 .put("token", token)
-                .put("session", sessionName);
+                .put("session", sessionName)
+                .put("data_roots", dataRoots != null ? dataRoots : new JSONArray()) // 运行时据此找到行为包里的脚本（热更）
+                .put("start_world", startWorld != null ? startWorld : JSONObject.NULL);
         return rpc("__builtin__", "execfile", new JSONArray()
                 .put(runtimeScriptPath)
                 .put(new JSONObject().put("NL_RUNTIME_CONFIG", runtimeConfig)));

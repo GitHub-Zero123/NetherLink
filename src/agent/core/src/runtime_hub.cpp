@@ -171,7 +171,13 @@ public:
                 finish(id, response->result.value_or(json(nullptr)));
             }
         }
-        // 运行时目前不发送其他通知；收到时忽略，保持向前兼容
+        if (const auto* note = std::get_if<proto::RpcNotification>(&message); note != nullptr && onNotification_) {
+            onNotification_(note->method, note->params);
+        }
+    }
+
+    void setNotificationHandler(std::function<void(const std::string&, const json&)> handler) override {
+        onNotification_ = std::move(handler);
     }
 
     void onClosed(const std::shared_ptr<Connection>& connection) {
@@ -266,6 +272,7 @@ private:
     std::uint64_t                              connectionSerial_ = 0;
     std::uint64_t                              completed_ = 0;
     std::uint64_t                              rejected_ = 0;
+    std::function<void(const std::string&, const json&)> onNotification_;
 };
 
 void Connection::start(const std::chrono::milliseconds helloTimeout) {

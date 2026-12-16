@@ -102,15 +102,15 @@ PC（Windows / MSVC）
 | `nlk pair` | 开始配对：广播配对请求，立即返回退出码 10，`user_steps` 中带确认码（§6.2）。需要设备的命令在没有已配对设备时也会自动走这一步 | `--name`、`--qr <png>`（备用路径） |
 | `nlk devices` | 已配对设备、在线状态、链路质量、就绪条件 | `remove <设备>` |
 | `nlk doctor` | 逐项检查就绪条件（§7），一次性报出所有缺项和对应的 `user_steps` | `-d` |
-| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--fresh`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90） |
-| `nlk wait` | 等到某个状态：`device`（有设备在线）、`process`、`world`、`exited` | `--after <epoch>`、`--timeout` |
+| `nlk launch` | 唤起游戏并进入世界 | `--world`、`--reuse`（已在同一世界时直接返回）、`--wait process\|world\|none`（默认 world）、`--timeout`（默认 90）；`--fresh` 随存档重置在 M2 加入 |
+| `nlk wait` | 等到某个状态：`device`（有设备在线）、`process`、`world`、`exited` | `--session <id>`、`--after <epoch>`、`--timeout` |
 | `nlk status` | 设备、链路、游戏阶段、`world_epoch`、时间线、就绪条件。只读 daemon 的状态，不往手机发请求 | |
-| `nlk stop` | 保存退出 | `--no-save`、`--timeout` |
+| `nlk stop` | 结束游戏并等到退出（目前直接结束进程；保存退出随 M2 加入） | `--timeout` |
 | `nlk exec` | 在客户端或服务端执行 Python，结果分开给出 `value`、`stdout`、`exception` | `--side client\|server`、`-f <文件>` / `-` / `-c <代码>`、`--timeout` |
 | `nlk call <方法>` | 通用入口，直接调用 agent 的 RPC 方法 | `--args <JSON>`、`--args-file`、`--output`、`--timeout` |
-| `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--source game\|engine\|all`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout` |
+| `nlk logs` | 按游标读取日志；`--wait-for` 等到匹配就返回 | `--since`、`--limit`、`--grep` / `--regex`、`--wait-for <正则>`、`--timeout`；分源（`--source`）随 logcat 接入加入 |
 | `nlk shot` | 截图并保存到文件 | `-o`、`--scale`、`--format png\|jpg` |
-| `nlk reload` | 重载；`world` 返回新的 `world_epoch` | `python\|addons\|world` |
+| `nlk reload` | `python`：热更已加载、源文件改过的模块（逐个给出结果，有失败时退出码 6）；`addons` / `world`：重载资源与存档，等到重新进入世界才返回新的 `world_epoch` | `python\|addons\|world`、`--module <名>`（可重复，只用于 python）、`--timeout` |
 | `nlk sync [dir]` | 增量同步 Mod，自动判断重载方式 | `--reload auto\|none\|python\|addons`、`--dry-run` |
 | `nlk test` | 运行约定格式的测试入口并汇总结果（M3） | `--repeat`、`--until` |
 | `nlk daemon` | `start\|stop\|status`，一般不需要手动调用 | |
@@ -189,7 +189,14 @@ nlk shot -o .netherlink\tmp\after.png --scale 0.5
   - `nlk` 发现 daemon 不在时自动在后台拉起；CLI 与 daemon 版本不一致时，旧 daemon 退出，由新版本重新拉起。
   - **有已配对设备时不因空闲退出**，长连接一直在线；没有已配对设备、且 30 分钟没有调用时才退出。`nlk daemon stop` 显式结束。
   - daemon 被重新拉起后，需要设备的命令最多等 15 秒让设备重新拨入（手机端重连退避上限为 10 秒），超时返回退出码 3。
-- **与 `nlk` 之间**：命名管道 `\\.\pipe\netherlink-<用户>`，ACL 只允许当前用户访问；协议与设备链路的 control 层相同（`u32 BE 长度 + JSON-RPC 2.0`）。每次 `nlk` 调用一个短连接，一问一答。
+- **与 `nlk` 之间（已实现）**：`127.0.0.1` 上的 TCP 短连接，每次 `nlk` 调用一问一答；帧格式与设备链路的 control 层相同（`u32 BE 长度 + JSON`）。
+  端口和一个随机令牌写在 `<状态目录>\daemon.json`（用户私有目录），每个请求都要带令牌，只接受回环地址。原计划的命名管道（ACL 限当前用户）与此等价，留待需要时替换。
+  - 方法：`daemon.status`、`daemon.stop`、`devices`、`device.state`、`device.call`（转发给手机上的 agent）、`device.wait`、`logs.wait`、`pair.open`、`pair.cancel`。
+  - `device.wait` 由手机推送的 `agent.state` 驱动，不轮询；等进程或世界时游戏退出，立即以 `game_not_running` 失败并带上退出原因。超时与失败都带回当前状态。
+  - `logs.wait` 在 daemon 内每 300 ms 增量读一次手机的日志缓冲，按 ECMAScript 正则匹配。日志尚未落盘镜像（M2）。
+  - **自动拉起**：只有 `nlk` 本身会拉起 daemon（`nlk daemon run`，不继承任何句柄，并尝试脱离调用方的作业）。
+    调用方的作业不允许脱离时，daemon 会随作业一起结束，下一条命令再重新拉起；手机的重连退避保证它很快重新拨入。
+  - 状态目录：`NLK_HOME`，否则 `%LOCALAPPDATA%\NetherLink`；已配对设备的长期凭据在 `trusted.json`。设备监听端点可用 `NLK_LISTEN` 改。
 - **并发**：支持多个 agent 同时调用。同一设备的会话类操作（`launch`、`stop`、`sync`、`reload`）串行执行，`exec`、`call`、`logs`、`shot` 可以并发。
 - daemon 的启动、退出和错误写入 `%LOCALAPPDATA%\NetherLink\daemon.log`，`nlk doctor` 会读取它。
 
@@ -449,10 +456,32 @@ agent 在连上 PC 时上报一次每一项的状态，之后状态变化时再�
 | 自动进入世界 | 优先用 dev 版的 `dev_config.cppconfig`；不行再按 spike 第 1 项的结果处理 |
 | 日志 | Safaia（§8）＋ `logcat --pid=<game>`（App 可读自己 uid 的日志），分源记录游标，由 daemon 落盘 |
 | 执行 Python | `game.exec`（§8） |
-| 重载 | `game.reload`，由 `nlk sync` 根据变更类型自动选择 |
+| 重载 | `game.reload`，由 `nlk sync` 根据变更类型自动选择（见下方"重载"） |
 | 截图 | `:game` 用 PixelCopy 抓完整 Surface，按 `--scale` / `--format` 编码，走 bulk 通道，由 daemon 写入文件 |
 | 停止 | 请求保存退出 → 观察世界卸载 → 超时后结束 `:game`（参考 mcpywrap 的 exit_evidence） |
 | 崩溃 | `ApplicationExitInfo` 的退出原因和 tombstone 摘要，写入时间线 |
+
+**重载（已实现，模拟器验证，2026-12-16）**：
+- **python**：游戏内运行时用网易自带的 `common.utils.xupdate.update(模块名)`，原地替换函数与类，已持有的引用随之更新，与 MCDevTool 的机制相同。
+  - 给出 `modules` 时只更新这些。否则扫描已加载模块，源文件修改时间晚于上次重载的就更新。
+  - 网易 Mod 模块的 `__file__` 是点分形式，在行为包目录下拼出 `.py`。包目录取自 `<数据目录>` 与 `<数据目录>/games/com.netease` 下的 `behavior_packs`、各存档的 `behavior_packs`，数据目录由宿主在安装运行时时传入。
+  - 逐个模块捕获异常，失败的给出类型、消息与 traceback。
+  - 不做 MCDevTool 那种文件监听自动热更，由 AI 显式触发；`nlk sync` 知道改了哪些文件，会按模块名精确热更。
+  - **尚未用真实 Mod 验证**：测试世界里没有 Mod；用 `imp.load_source` 加载的临时模块无法经游戏的导入机制重新导入。真实 Mod 随第 3 步的 Mod 部署一起验证。
+- **addons / world**：**安卓版引擎没有 `restart_local_game`**。Python 层的同名包装存在，但原生的 `_clientlevel` 里没有这个函数，调用即抛 `AttributeError`。所以拆成三步：
+  1. 运行时先回复调用方，再 `quit_local_game` 退出到主菜单。
+  2. 离开世界后，重载资源时调用一次 `refresh_addons`。
+  3. 再执行一次离线进世界脚本。刚离开时引擎还在收尾，`play_world` 会返回 False（没有副作用），所以每 2 秒重试，最多 60 秒。
+  - 实测 `world` 约 19 秒，`addons` 约 16 秒。
+- **world_epoch**：运行时每个 tick 采样 `level_id`，进出世界时通知 agent（`runtime.world`），重连时补发。agent 进入世界时把 `world_epoch` 加一，离开时阶段回到 `loading`；与宿主的 `offline_world_entered` 谁先到都只计一次。
+  `nlk reload world` 先读当前 epoch，再等它变大，所以返回时已经确认重新进入世界。
+
+**手机 agent 提供给 PC 的方法（已实现）**：
+- `agent.status`：运行时接入点与链路状态，`state` 中是应用状态（游戏会话含时间线、dev 运行时、就绪条件）。
+- `game.launch {world?, world_name?, reuse?}`：由 Java 的 AgentController 处理，原生 io 线程经 JNI 交给 control 线程，完成后异步回复。dev 版未安装或未确认时返回 `needs_user_action`。
+- `game.stop`、`game.exec {side, code, timeout_ms}`、`game.reload {kind: python|addons|world, modules?}`、`game.ping`。
+- `logs {after | tail, limit}`：读 agent 内 Safaia 的日志环形缓冲。Safaia 在 AI 路线有游戏会话期间、或悬浮控制台开启时运行。
+- 应用状态变化时，手机向 PC 推送通知 `agent.state`；daemon 在设备上线时读一次 `agent.status` 补齐。
 
 ## 10. Mod 同步
 
@@ -553,7 +582,7 @@ NetherLink/
 | 阶段 | 交付 | 验收 |
 | --- | --- | --- |
 | **M0 Spike** | §12 的验证项、CMake 骨架、最小 `:game` 宿主 | 确定进世界方案、后台启动方案、执行通道 A/B |
-| **M1 关联与 CLI 骨架** | 分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
+| **M1 关联与 CLI 骨架** | 进度（2026-12-16）：daemon、配对码配对、`launch / stop / wait / status / exec / call / logs / devices / pair` 已完成，并在模拟器上端到端验证；M2 的 `reload` 与 `world_epoch` 也已完成；信标、Noise XX、`doctor` 未做。原计划分四步：① agent 前台服务 + `RuntimeHub`（已完成，spike-results #10）；② PC ↔ agent 局域网链路（已完成，#11）；③ daemon（长连接持有者、自动拉起、设备状态机）+ 逐网卡信标 + 点按配对（Noise XX、确认码、公钥固定、桌面配对窗口、扫码备用路径）+ 手机正式界面（替换 M0 临时界面：首次向导、电脑列表、扫码、就绪条件、待命页）与开机自启；④ `nlk` 命令接入：`launch / stop / wait / status / devices / exec / call / doctor`，就绪条件上报，JSON 与退出码约定。§11 的预留点一次落地 | 全新手机上，AI 发起首次连接，人只点一下即完成配对；此后手机重启、PC 重启都不需要人，AI 能直接 `launch` 并执行代码；断开 Wi‑Fi 后能续接 |
 | **M2 调试闭环** | `logs`（游标、`--wait-for`）、`shot`、`reload` 与 `world_epoch`、GameBridge 日志、日志续传与落盘 | 双端执行代码拿到结构化结果；拔掉 PC 网线 30 秒再接回，游戏会话不断、日志不丢 |
 | **M3 同步与测试** | `sync`、重载分类、`nlk test`、`docs/agents.md` | Claude Code 或 Codex 只靠 `nlk` 完成"改代码 → 同步 → 热更 → 测试 → 读日志 → 截图"，过程中不需要人碰手机 |
 | **U1 用户调试路线** | agent 内接入 MCDevLink `SafaiaService` 与日志环形缓冲、主页"开发者调试"入口（启动原版 dev 应用）、悬浮控制台（日志、执行） | 开发者登录开发者账号、运行已发布 Mod 时，在手机上实时看到日志并执行代码，全程不需要电脑 |

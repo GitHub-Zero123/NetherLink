@@ -25,9 +25,10 @@ void writeSuccess(
 );
 
 void writeFailure(
-    std::ostream& out, std::ostream& err, std::string_view command, const Error& error, const OutputOptions& options
+    std::ostream& out, std::ostream& err, std::string_view command, const Error& error, const OutputOptions& options,
+    const FailureDetails& details = {}
 );
 
-[[nodiscard]] nlohmann::json errorToJson(const Error& error);
+[[nodiscard]] nlohmann::json errorToJson(const Error& error, const FailureDetails& details = {});
 
 } // namespace nl::cli

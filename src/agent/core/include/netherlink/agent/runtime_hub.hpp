@@ -46,6 +46,9 @@ public:
     virtual void request(std::string method, nlohmann::json params, std::chrono::milliseconds timeout,
                          RuntimeResponse callback) = 0;
 
+    // 已认证的运行时发来的通知（runtime.hello 除外），例如 runtime.world {in_world, level_id}。
+    virtual void setNotificationHandler(std::function<void(const std::string& method, const nlohmann::json& params)> handler) = 0;
+
     // {listening_port, session_open, connected, hello, pending, completed, ...}
     [[nodiscard]] virtual nlohmann::json status() const = 0;
 };

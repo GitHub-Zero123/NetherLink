@@ -29,18 +29,30 @@
 
 3. **大内容走文件**：截图、完整日志写到磁盘，JSON 里只给路径，用你自己的文件工具读取。
 4. **不会有交互提示**。所有等待都有 `--timeout`；用 `--wait`、`--until` 代替自己写轮询。
-5. **有副作用的命令可以带 `--request-id <id>`**。网络中断后用同一个 id 重试，会拿到原结果而不会重复执行。
+5. `--request-id <id>` 目前只是被接受，还不保证幂等：网络中断后重试，有副作用的命令可能再执行一次。
 
 ## 推荐工作流
 
 ```text
-nlk launch --world test --wait world --json                         # 唤起游戏并进入世界
-nlk sync ./mods/MyMod --json                                        # 同步改动，自动选择重载方式
-nlk exec --side server -f tests/spawn_case.py --json                # 触发预留的测试入口
-nlk logs --grep "[NL_TEST]" --until "\"ok\":" --timeout 30 --json   # 等待结构化测试结果
-nlk shot -o .netherlink/tmp/after.png --scale 0.5 --json            # 只在需要视觉确认时截图
+nlk launch --reuse --json                                   # 唤起游戏并等到进入世界；已在世界里时直接返回
+nlk exec --side server -f tests/spawn_case.py --json        # 在服务端执行测试入口（-c 只用于单行代码）
+nlk logs --limit 1 --json                                   # 记下游标 data.next
+nlk logs --since <next> --wait-for "\[NL_TEST\]" --timeout 30 --json   # 等到结构化结果出现
+nlk reload python --json                                    # 热更改过的 Python 模块；data.failed 里是热更失败的模块（退出码 6）
+nlk reload world --json                                     # 重进存档（addons：先重载资源）；返回时已重新进入，world_epoch 变大
+nlk status --json                                           # 游戏阶段、world_epoch、会话时间线
+nlk stop --json                                             # 结束游戏
 ```
 
-- 在 Mod 里预留测试入口，用一行 `[NL_TEST] {"case":"...","ok":true,...}` 输出结果。比看截图、模拟点击可靠得多。
-- `nlk sync` 的结果如果写明 `requires: world_restart`，说明改动需要重进世界，这一步不会自动执行。
-- 会话日志、截图、执行记录都保存在项目的 `.netherlink/sessions/<id>/` 下，可以直接 grep。
+- **第一次连接手机**：`nlk launch` 等需要设备的命令在还没有配对过手机时，会在电脑上弹出配对窗口，并以退出码 10 返回。
+  把 `error.user_steps` 原样转告用户（扫码，或在手机上输入 6 位配对码），用户做完后执行 `error.then`。之后手机重启、电脑重启都不需要再配对。
+- **`exec` 的结果**：`data.value`（表达式的值，或语句里赋给 `_result` 的值）、`data.stdout`、`data.exception`（含 traceback）分开给出。
+  代码抛异常时外层仍是 `ok:true`，退出码 6；游戏没运行时退出码 4，按 `error.then` 先 `nlk launch --reuse`。
+- **日志**：按序号游标读取。`--since N` 只看 N 之后的行，结果里的 `next` 是下一次的游标；不带 `--since` 时 `--wait-for` 只看命令开始之后的新行。
+  等不到时退出码 5，`data.recent` 是最近读到的几行，`error.then` 是接着等的命令。
+- 在 Mod 里预留测试入口，用一行 `[NL_TEST] {"case":"...","ok":true,...}` 输出结果，比看截图、模拟点击可靠得多。
+- 手机上的游戏日志同时显示在手机的悬浮控制台里（开发者调试路线），两边读的是同一份缓冲。
+- 后台的 `nlk daemon` 由第一条需要它的命令自动拉起，一般不需要手动管理；`nlk daemon status` 查看它的状态。
+- `reload python` 只热更已经加载、并且源文件比上次重载新的模块；只想更新指定模块时用 `--module <名>`（可重复）。
+  改了 `manifest.json`、实体或方块定义等资源时用 `reload addons`；改了存档或需要从头初始化时用 `reload world`。安卓上重进存档约需 15–20 秒。
+- `sync`、`shot`、`test` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。

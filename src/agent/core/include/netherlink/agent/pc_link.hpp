@@ -28,7 +28,8 @@ struct PcLinkOptions {
     std::string               deviceName;
     std::string               agentVersion;
     std::chrono::milliseconds minBackoff{1'000};
-    std::chrono::milliseconds maxBackoff{30'000};
+    // 上限 10 秒：daemon 重新拉起后，需要设备的命令最多等 15 秒让手机重新拨入（design.md §4.7）
+    std::chrono::milliseconds maxBackoff{10'000};
     std::chrono::milliseconds helloTimeout{10'000};
     link::MuxSessionOptions   mux;
 };
@@ -49,6 +50,10 @@ public:
 
     // 配对时 PC 发放的长期凭据：PcLink 已改用它重连；调用方取走后负责持久化（只返回一次）。
     virtual std::optional<std::string> takeIssuedToken() = 0;
+
+    // 向 PC 发一条通知（例如游戏阶段变化 agent.state）。不在线时丢弃并返回 device_offline：
+    // PC 在设备上线时会主动读取一次完整状态，不需要补发。
+    virtual Result<void> notify(std::string method, nlohmann::json params) = 0;
 };
 
 } // namespace nl::agent

@@ -1,4 +1,5 @@
 #include "exit_codes.hpp"
+#include "session_commands.hpp"
 #include "netherlink/cli/app.hpp"
 #include "netherlink/cli/spec.hpp"
 
@@ -130,16 +131,10 @@ std::vector<CommandSpec> buildCommands() {
          humanHelp}
     );
 
-    list.push_back(
-        {"pair",
-         "Print a pairing URI and QR code, then wait for the phone to pair",
-         {valued("name", "label", "Name to remember the device by"), timeoutOption("300")},
-         {},
-         "M1",
-         {},
-         {}}
-    );
-    list.push_back({"devices", "List paired devices with online state and link quality", {}, {}, "M1", {}, {}});
+    const auto session = sessionHandlers();
+    list.push_back({"pair", "Open the pairing window on the PC screen; exits 10 with the steps for the user", {}, {}, "M1",
+                    session.pair, {}});
+    list.push_back({"devices", "List paired phones with online state and game phase", {}, {}, "M1", session.devices, {}});
     list.push_back(
         {"doctor",
          "Check firewall, network, app version, dev library and background-launch conditions",
@@ -151,70 +146,88 @@ std::vector<CommandSpec> buildCommands() {
     );
     list.push_back(
         {"daemon",
-         "Control the background daemon (normally started automatically)",
+         "Control the background daemon (started automatically by other commands)",
          {},
-         {positional("action", "What to do", true, {"start", "stop", "status"})},
+         {positional("action", "What to do (default status)", false, {"start", "stop", "status", "run"})},
          "M1",
-         {},
+         session.daemon,
          {}}
     );
 
     list.push_back(
         {"launch",
-         "Launch the game on the phone and enter a world",
-         {valued("world", "name", "World to enter (created if missing)"),
-          flag("fresh", "Start from a new copy of the world"),
+         "Launch the game on the phone and wait until it is in a world",
+         {valued("world", "id", "World to enter (created if missing; default: the NetherLink test world)"),
+          flag("reuse", "Return the running session when it is already in this world"),
           valued("wait", "state", "Return once this state is reached (default world)", {"process", "world", "none"}),
-          timeoutOption("120")},
+          timeoutOption("90")},
          {},
-         "M2",
-         {},
+         "M1",
+         session.launch,
          {}}
     );
+    list.push_back({"stop", "Stop the game and wait until it has exited", {timeoutOption("30")}, {}, "M1", session.stop, {}});
     list.push_back(
-        {"stop",
-         "Save and exit the game",
-         {flag("no-save", "Exit without waiting for the world to be saved"), timeoutOption("60")},
-         {},
-         "M2",
-         {},
+        {"wait",
+         "Wait until the phone is online, the game process is up, a world is entered, or the game exited",
+         {valued("session", "id", "Only accept this game session"),
+          valued("after", "epoch", "For world: only accept a world_epoch greater than this (after a reload)"),
+          timeoutOption("90")},
+         {positional("state", "State to wait for", true, {"device", "process", "world", "exited"})},
+         "M1",
+         session.wait,
          {}}
     );
-    list.push_back({"status", "Show the evidence timeline of the current session", {}, {}, "M2", {}, {}});
+    list.push_back({"status", "Show the phone, the game phase, world_epoch and the session timeline", {}, {}, "M1",
+                    session.status, session.humanStatus});
     list.push_back(
         {"exec",
-         "Run Python on the client or server side; source '-' reads stdin",
-         {valued("side", "side", "Where to run the code", {"client", "server"}),
-          valued("code", "python", "Code to run", {}, 'c'),
+         "Run Python in the game on the client or server side; value, stdout and exception come back separately",
+         {valued("side", "side", "Where to run the code (default client)", {"client", "server"}),
+          valued("code", "python", "Code to run (single line)", {}, 'c'),
           valued("file", "path", "File whose contents to run", {}, 'f'),
           timeoutOption("30")},
          {positional("source", "'-' to read the code from stdin")},
-         "M2",
-         {},
-         {}}
+         "M1",
+         session.exec,
+         session.humanExec}
     );
-    list.push_back(
-        {"reload",
-         "Reload Python modules, add-ons, or the whole world",
-         {},
-         {positional("kind", "What to reload", true, {"python", "addons", "world"})},
-         "M2",
-         {},
-         {}}
-    );
+    {
+        auto module       = valued("module", "name", "python only: reload just this module (repeatable); default: every loaded module whose file changed");
+        module.repeatable = true;
+        list.push_back(
+            {"reload",
+             "Hot-reload changed Python modules, or reload add-ons and the world and wait until it is entered again",
+             {module, timeoutOption("90")},
+             {positional("kind", "What to reload", true, {"python", "addons", "world"})},
+             "M2",
+             session.reload,
+             session.humanReload}
+        );
+    }
     list.push_back(
         {"logs",
-         "Query or follow logs; with --until, return as soon as a line matches",
-         {valued("source", "source", "Log source (default all)", {"game", "engine", "all"}),
+         "Read game logs by sequence cursor; with --wait-for, return as soon as a line matches",
+         {valued("since", "seq", "Only lines after this sequence number (use the previous result's next)"),
+          valued("limit", "n", "At most this many lines (default 200; without --since: the last n lines)"),
           valued("grep", "text", "Only lines containing this text"),
-          valued("since", "time", "Only lines after this time (Unix ms or relative such as 30s)"),
-          valued("tail", "n", "Only the last n lines"),
-          flag("follow", "Keep streaming new lines as NDJSON"),
-          valued("until", "regex", "Stop and succeed when a line matches; exit 5 on timeout"),
+          valued("regex", "pattern", "Only lines matching this regular expression"),
+          valued("wait-for", "regex", "Wait until a line matches (from --since, or from now); exit 5 on timeout"),
           timeoutOption("30")},
          {},
-         "M2",
-         {},
+         "M1",
+         session.logs,
+         session.humanLogs}
+    );
+    list.push_back(
+        {"call",
+         "Call an agent RPC method on the phone directly",
+         {valued("args", "json", "Parameters as a JSON object"),
+          valued("args-file", "path", "File containing the parameters as a JSON object"),
+          timeoutOption("30")},
+         {positional("method", "Method name, for example agent.status", true)},
+         "M1",
+         session.call,
          {}}
     );
     list.push_back(
@@ -305,7 +318,7 @@ const std::vector<OptionSpec>& globalOptions() {
     static const std::vector<OptionSpec> options{
         flag("json", "Print exactly one JSON object on stdout (or set NLK_JSON=1)"),
         valued("device", "id", "Target device name or id (optional when only one is online)", {}, 'd'),
-        valued("request-id", "id", "Idempotency key; retrying with the same id returns the original result"),
+        valued("request-id", "id", "Idempotency key (accepted but not yet honored: retries may run the command again)"),
         flag("help", "Show usage", 'h'),
         flag("version", "Show version information"),
     };

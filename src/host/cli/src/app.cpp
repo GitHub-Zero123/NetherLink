@@ -93,6 +93,14 @@ int run(
         writeFailure(out, err, command->name, outcome.error(), {context.json, elapsed()});
         return exitCodeFor(outcome.error().code);
     }
+    if (const auto& failure = outcome.value().failure) {
+        auto details = outcome.value().details;
+        if (details.data.is_null() && !outcome.value().data.empty()) {
+            details.data = outcome.value().data;
+        }
+        writeFailure(out, err, command->name, *failure, {context.json, elapsed()}, details);
+        return exitCodeFor(failure->code);
+    }
     writeSuccess(out, command->name, outcome.value().data, command->human, {context.json, elapsed()});
     return outcome.value().exitCode;
 }

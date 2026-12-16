@@ -84,17 +84,24 @@ void usageErrorsAreJsonWhenRequested() {
     const auto badPositional = runCli({"--json", "reload", "everything"});
     CHECK(badPositional.exitCode == 2);
 
-    const auto flagWithValue = runCli({"--json", "stop", "--no-save=yes"});
+    const auto flagWithValue = runCli({"--json", "launch", "--reuse=yes"});
     CHECK(flagWithValue.exitCode == 2);
+
+    // --module 只用于 python；在连接 daemon 之前就报用法错误
+    const auto moduleOnWorld = runCli({"--json", "reload", "world", "--module", "a.b"});
+    CHECK(moduleOnWorld.exitCode == 2);
+    CHECK(singleJson(moduleOnWorld)["error"]["code"] == "invalid_argument");
+    const auto badKind = runCli({"--json", "reload", "everything"});
+    CHECK(badKind.exitCode == 2);
 }
 
 void plannedCommandsReportNotImplemented() {
     // 参数合法时，计划中的命令返回 not_implemented（退出码 1），不是用法错误
-    const auto result = runCli({"--json", "exec", "--side", "server", "-c", "1+1"});
+    const auto result = runCli({"--json", "shot"});
     CHECK(result.exitCode == 1);
     const auto json = singleJson(result);
     CHECK(json["error"]["code"] == "not_implemented");
-    CHECK(json["command"] == "exec");
+    CHECK(json["command"] == "shot");
 }
 
 void schemaDescribesEverything() {
@@ -111,8 +118,10 @@ void schemaDescribesEverything() {
     CHECK(available.at("version"));
     CHECK(available.at("schema"));
     CHECK(available.at("guide"));
-    CHECK(!available.at("launch"));
-    CHECK(!available.at("exec"));
+    CHECK(available.at("launch"));
+    CHECK(available.at("exec"));
+    CHECK(available.at("reload"));
+    CHECK(!available.at("sync"));
     CHECK(available.count("logs") == 1);
 
     bool hasUserActionCode = false;

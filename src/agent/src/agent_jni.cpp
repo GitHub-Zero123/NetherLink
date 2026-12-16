@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,6 +36,33 @@ json errorJson(const nl::Error& error) {
         object["hint"] = error.hint;
     }
     return object;
+}
+
+nl::agent::SafaiaBridge& safaia();
+
+// Java 侧（AgentBridge.onPcRequest）的入口，JNI_OnLoad 时缓存。
+JavaVM*   gVm             = nullptr;
+jclass    gBridge         = nullptr;
+jmethodID gOnRequest      = nullptr;
+jmethodID gOnRuntimeEvent = nullptr;
+
+JNIEnv* attachedEnv() {
+    JNIEnv* env = nullptr;
+    if (gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+        // io 线程常驻，附加一次即可
+        if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            return nullptr;
+        }
+    }
+    return env;
+}
+
+std::uint64_t unsignedParam(const json& params, const char* name, const std::uint64_t fallback) {
+    const auto found = params.find(name);
+    if (found == params.end() || !found->is_number_integer() || found->get<std::int64_t>() < 0) {
+        return fallback;
+    }
+    return found->get<std::uint64_t>();
 }
 
 class Agent {
@@ -57,9 +85,40 @@ public:
             return 0;
         }
         port_     = started.value();
+        // 运行时的进出世界通知交给 Java（AgentController 更新游戏阶段与 world_epoch）
+        hub_->setNotificationHandler([this](const std::string& method, const json& params) {
+            forwardEventToJava(method, params);
+        });
         registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_));
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         nl::agent::addGameMethods(*methods, hub_, [this] { return statusOnIo(); });
+        // 游戏生命周期由 Java 的 AgentController 负责（启动 :game、会话记录、保活锁）
+        for (const char* method : {"game.launch", "game.stop"}) {
+            (*methods)[method] = [this, name = std::string(method)](const json& params, const nl::link::RpcReply& reply) {
+                forwardToJava(name, params, reply);
+            };
+        }
+        // 日志：agent 内 Safaia 的环形缓冲（AI 路线的游戏会话期间与悬浮控制台开启时运行）
+        (*methods)["logs"] = [](const json& params, const nl::link::RpcReply& reply) {
+            auto&       bridge = safaia();
+            const auto  status = bridge.status();
+            std::uint64_t after = unsignedParam(params, "after", 0);
+            const auto  limit = std::clamp<std::uint64_t>(unsignedParam(params, "limit", 500), 1, 2000);
+            if (params.contains("tail")) {
+                const auto last = status.value("last_seq", std::uint64_t{0});
+                const auto tail = unsignedParam(params, "tail", 100);
+                after           = last > tail ? last - tail : 0;
+            }
+            json result       = bridge.logs(after, static_cast<std::size_t>(limit));
+            result["running"]  = status.value("running", false);
+            result["last_seq"] = status.value("last_seq", std::uint64_t{0});
+            int ready          = 0;
+            for (const auto& session : status.value("sessions", json::array())) {
+                ready += session.value("ready", false) ? 1 : 0;
+            }
+            result["connected"] = ready > 0;
+            reply(std::move(result));
+        };
         methods_ = std::move(methods);
         thread_  = std::thread([this] {
             __android_log_print(ANDROID_LOG_INFO, kTag, "agent io thread started, runtime port %d", port_);
@@ -153,6 +212,46 @@ public:
         return thread_.joinable();
     }
 
+    // Java 完成了一个由 PC 发起的请求（见 forwardToJava）。text：{"ok":true,...} 或 {"ok":false,"error":{code,message}}
+    void completeJavaRequest(const std::uint64_t id, std::string text) {
+        asio::post(io_, [this, id, text = std::move(text)] {
+            const auto found = javaPending_.find(id);
+            if (found == javaPending_.end()) {
+                return;
+            }
+            auto reply = std::move(found->second);
+            javaPending_.erase(found);
+            json value = json::parse(text, nullptr, false);
+            if (!value.is_object()) {
+                reply(nl::makeError(nl::ErrorCode::internal_error, "The agent returned malformed JSON"));
+                return;
+            }
+            if (!value.value("ok", false)) {
+                const auto error   = value.value("error", json::object());
+                const auto code    = nl::errorCodeFromString(error.value("code", "internal_error"));
+                reply(nl::makeError(code.value_or(nl::ErrorCode::internal_error), error.value("message", "Request failed"),
+                                    error.value("hint", "")));
+                return;
+            }
+            value.erase("ok");
+            reply(std::move(value));
+        });
+    }
+
+    // Java 推送的应用状态（游戏会话、dev 运行时、就绪条件）：保存供 agent.status 使用，并通知 PC。
+    void publishState(std::string text) {
+        asio::post(io_, [this, text = std::move(text)] {
+            json value = json::parse(text, nullptr, false);
+            if (!value.is_object()) {
+                return;
+            }
+            appState_ = std::move(value);
+            if (link_) {
+                (void)link_->notify("agent.state", appState_); // 不在线时丢弃：PC 上线时会读 agent.status
+            }
+        });
+    }
+
 private:
     Agent() : work_(asio::make_work_guard(io_)) {}
 
@@ -160,7 +259,47 @@ private:
         json value      = hub_->status();
         value["version"] = NETHERLINK_VERSION;
         value["link"]    = link_ ? link_->status() : json{{"state", "idle"}};
+        value["state"]   = appState_;
         return value;
+    }
+
+    // io 线程：运行时的通知交给 Java（AgentBridge.onRuntimeEvent 立即返回）。
+    void forwardEventToJava(const std::string& method, const json& params) {
+        JNIEnv* env = gOnRuntimeEvent != nullptr ? attachedEnv() : nullptr;
+        if (env == nullptr) {
+            return;
+        }
+        jstring jMethod = env->NewStringUTF(method.c_str());
+        jstring jParams = env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str());
+        env->CallStaticVoidMethod(gBridge, gOnRuntimeEvent, jMethod, jParams);
+        env->DeleteLocalRef(jMethod);
+        env->DeleteLocalRef(jParams);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+    }
+
+    // io 线程：把请求交给 Java（AgentBridge.onPcRequest 立即返回，处理完后调用 completeJavaRequest）。
+    void forwardToJava(const std::string& method, const json& params, const nl::link::RpcReply& reply) {
+        JNIEnv* env = gOnRequest != nullptr ? attachedEnv() : nullptr;
+        if (env == nullptr) {
+            reply(nl::makeError(nl::ErrorCode::internal_error, "The agent's Java side is not available"));
+            return;
+        }
+        const auto id    = ++nextJavaRequest_;
+        javaPending_[id] = reply;
+        jstring jMethod  = env->NewStringUTF(method.c_str());
+        jstring jParams  = env->NewStringUTF(params.dump(-1, ' ', true, json::error_handler_t::replace).c_str());
+        env->CallStaticVoidMethod(gBridge, gOnRequest, static_cast<jlong>(id), jMethod, jParams);
+        env->DeleteLocalRef(jMethod);
+        env->DeleteLocalRef(jParams);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            javaPending_.erase(id);
+            reply(nl::makeError(nl::ErrorCode::internal_error, "The agent's Java side threw while handling " + method));
+        }
     }
 
     asio::io_context                                             io_;
@@ -172,6 +311,9 @@ private:
     std::thread                                                 thread_;
     std::mutex                                                  mutex_;
     int                                                         port_ = 0;
+    json                                                        appState_ = json::object();
+    std::map<std::uint64_t, nl::link::RpcReply>                 javaPending_;
+    std::uint64_t                                               nextJavaRequest_ = 0;
 };
 
 std::string toString(JNIEnv* env, jstring text) {
@@ -241,8 +383,24 @@ jstring notStarted(JNIEnv* env) {
 
 } // namespace
 
-extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM*, void*) {
+extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*) {
     __android_log_print(ANDROID_LOG_INFO, kTag, "libnetherlink_agent %s loaded", NETHERLINK_VERSION);
+    gVm = vm;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+        // 在加载库的线程上查找（使用应用的类加载器）；io 线程上的 FindClass 找不到应用类
+        if (jclass local = env->FindClass("dev/netherlink/agent/AgentBridge"); local != nullptr) {
+            gBridge    = static_cast<jclass>(env->NewGlobalRef(local));
+            gOnRequest = env->GetStaticMethodID(gBridge, "onPcRequest", "(JLjava/lang/String;Ljava/lang/String;)V");
+            gOnRuntimeEvent = env->GetStaticMethodID(gBridge, "onRuntimeEvent", "(Ljava/lang/String;Ljava/lang/String;)V");
+            env->DeleteLocalRef(local);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            gOnRequest      = nullptr;
+            gOnRuntimeEvent = nullptr;
+        }
+    }
     return JNI_VERSION_1_6;
 }
 
@@ -344,4 +502,20 @@ extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaCl
 
 extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_safaiaRun(JNIEnv* env, jclass, jstring side, jstring code) {
     return safaia().run(toString(env, side), toUtf8(env, code));
+}
+
+// ---- 由 PC 发起、交给 Java 处理的请求，以及 Java 推送的状态 ------------------
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_completeRequest(
+    JNIEnv* env, jclass, jlong id, jstring resultJson
+) {
+    if (Agent::instance().started()) {
+        Agent::instance().completeJavaRequest(static_cast<std::uint64_t>(id), toUtf8(env, resultJson));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_publishState(JNIEnv* env, jclass, jstring stateJson) {
+    if (Agent::instance().started()) {
+        Agent::instance().publishState(toUtf8(env, stateJson));
+    }
 }

@@ -14,7 +14,7 @@ nlohmann::json commandField(const std::string_view command) {
 
 } // namespace
 
-nlohmann::json errorToJson(const Error& error) {
+nlohmann::json errorToJson(const Error& error, const FailureDetails& details) {
     nlohmann::json object{
         {"code", std::string(toString(error.code))},
         {"message", error.message},
@@ -23,6 +23,12 @@ nlohmann::json errorToJson(const Error& error) {
     };
     if (!error.hint.empty()) {
         object["hint"] = error.hint;
+    }
+    if (!details.then.empty()) {
+        object["then"] = details.then;
+    }
+    if (!details.userSteps.empty()) {
+        object["user_steps"] = details.userSteps;
     }
     return object;
 }
@@ -54,15 +60,18 @@ void writeSuccess(
 
 void writeFailure(
     std::ostream& out, std::ostream& err, const std::string_view command, const Error& error,
-    const OutputOptions& options
+    const OutputOptions& options, const FailureDetails& details
 ) {
     if (options.json) {
-        const nlohmann::json envelope{
+        nlohmann::json envelope{
             {"ok", false},
             {"command", commandField(command)},
-            {"error", errorToJson(error)},
+            {"error", errorToJson(error, details)},
             {"elapsed_ms", options.elapsed.count()},
         };
+        if (!details.data.is_null()) {
+            envelope["data"] = details.data;
+        }
         out << dump(envelope, -1) << '\n';
         out.flush();
         return;
@@ -70,6 +79,12 @@ void writeFailure(
     err << "nlk: error[" << toString(error.code) << "]: " << error.message << '\n';
     if (!error.hint.empty()) {
         err << "  hint: " << error.hint << '\n';
+    }
+    for (std::size_t index = 0; index < details.userSteps.size(); ++index) {
+        err << "  " << (index + 1) << ". " << details.userSteps[index] << '\n';
+    }
+    if (!details.then.empty()) {
+        err << "  then: " << details.then << '\n';
     }
     if (error.needsUserAction) {
         err << "  this needs user action; automatic retries will not help\n";

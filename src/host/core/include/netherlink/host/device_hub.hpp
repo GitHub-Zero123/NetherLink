@@ -63,6 +63,12 @@ public:
 
     // 设备上线（握手完成）时回调，参数同 devices() 中的一项。
     virtual void setOnDeviceOnline(std::function<void(const nlohmann::json& device)> handler) = 0;
+    // 设备下线（它的当前连接关闭；被同一设备的新连接替换时不回调）。
+    virtual void setOnDeviceOffline(std::function<void(const std::string& deviceId)> handler) = 0;
+    // 已握手的设备发来的通知（例如 agent.state）。
+    virtual void setOnDeviceNotification(
+        std::function<void(const std::string& deviceId, const std::string& method, const nlohmann::json& params)> handler
+    ) = 0;
 
     // 配对窗口。同一时刻只有一个；再次打开会替换旧窗口。
     virtual Result<void> openPairing(PairingOffer offer) = 0;
