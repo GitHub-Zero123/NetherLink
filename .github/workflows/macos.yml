@@ -1,0 +1,53 @@
+name: macOS CLI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and test with Apple Clang
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          command -v ninja || brew install ninja
+          cmake --preset macos-release
+          cmake --build --preset macos-release --parallel 3
+          ctest --preset macos-release --timeout 60 --output-on-failure
+      - name: Package and test the extracted CLI
+        run: |
+          cli=build/macos-release/src/host/cli/nlk
+          lipo -verify_arch "${{ matrix.arch }}" "$cli"
+          codesign --force --sign - "$cli"
+          python3 tools/release/package.py --skip-build --output-dir dist
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          ditto -x -k dist/NetherLink-*-macos-${{ matrix.arch }}.zip "$RUNNER_TEMP/package"
+          extracted=$(find "$RUNNER_TEMP/package" -type f -name nlk)
+          test -x "$extracted"
+          codesign --verify --strict "$extracted"
+          "$extracted" version --json
+          python3 tests/posix_cli_tests.py "$extracted"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NetherLink-macos-${{ matrix.arch }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

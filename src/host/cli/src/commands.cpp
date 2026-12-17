@@ -177,7 +177,7 @@ std::vector<CommandSpec> buildCommands() {
                      flag("cancel", "Cancel the running sequence and release held input"),
                      shot, observe, timeoutOption("10")},
                     {}, "M4", session.automation, {}});
-    list.push_back({"pair", "Open the pairing window on the PC screen; exits 10 with the steps for the user",
+    list.push_back({"pair", "Start pairing; shows a QR code on the desktop or terminal and a 6-digit code (exit 10)",
                     {flag("usb", "Also send the pairing request to the phone over USB (adb); the user confirms it on the phone. Turns the USB route on"),
                      valued("serial", "serial", "With --usb: only this adb device (see `adb devices`); default: every connected phone")},
                     {}, "M1", session.pair, {}});

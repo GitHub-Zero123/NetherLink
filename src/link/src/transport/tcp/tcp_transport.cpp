@@ -202,6 +202,12 @@ public:
         state->handler = std::move(handler);
         const tcp::endpoint local(address, endpoint.port);
         state->acceptor.open(local.protocol(), error);
+#if !defined(_WIN32) && !defined(__ANDROID__)
+        // POSIX: a restarted daemon must bind the same port while old connections are in TIME_WAIT.
+        if (!error) {
+            state->acceptor.set_option(tcp::acceptor::reuse_address(true), error);
+        }
+#endif
         if (!error) {
             state->acceptor.bind(local, error);
         }

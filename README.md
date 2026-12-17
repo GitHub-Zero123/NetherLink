@@ -16,7 +16,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod。游戏跑在安卓手机或模拟器上。你在电脑上改完脚本，运行一次 `nlk sync`，就能在游戏里验证改动。
+NetherLink 让你从 Windows 或 [macOS（测试版）](docs/macos.md) 终端调试网易《我的世界》安卓版 Mod。游戏跑在安卓手机或模拟器上。你在电脑上改完脚本，运行一次 `nlk sync`，就能在游戏里验证改动。
 
 - **同步 Mod**：只上传有变化的文件。只改行为包里的 Python 时，热重载已加载的模块；资源变化时自动重进存档。
 - **排查问题**：分别在客户端和服务端执行 Python，查看返回值、日志和异常堆栈，把游戏截图保存到电脑。
@@ -43,10 +43,11 @@ NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod�
 | 环境 | 需要准备 |
 | --- | --- |
 | Windows x64 | `nlk.exe`，将它所在的目录加入 `PATH` |
-| 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装同一发布包中的 `NetherLink-<版本>.apk` |
+| macOS 14+（测试版） | Apple Silicon 或 Intel 版 `nlk`，详见 [Mac 使用说明](docs/macos.md) |
+| 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装同版本的 `NetherLink-<版本>.apk`（Mac CLI 包不含 APK） |
 | 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》（`com.netease.mctest`）；已验证 **3.9.x、3.10.x**，其他版本由用户在 App 里确认后使用 |
 
-[从源码构建 Windows 工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
+[从源码构建电脑端工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
 
 ### 2. 首次配对
 
@@ -59,9 +60,9 @@ NetherLink 让你从 Windows 终端调试网易《我的世界》安卓版 Mod�
 nlk pair
 ```
 
-在安卓端「连接电脑」页面扫描电脑弹窗中的二维码，或输入下方的 **6 位配对码**。配对码 5 分钟内有效。看到「已连接」后，点击「完成」。
+在安卓端「连接电脑」页面扫描电脑上的二维码（Windows 弹窗、macOS 终端），或输入 **6 位配对码**。配对码 5 分钟内有效。看到「已连接」后，点击「完成」。
 
-`nlk pair` 打开窗口后会立即返回退出码 `10`，表示等待你在安卓端操作。配对成功后设备会记住这台电脑，打开 App 后自动连接，断线会重试。手机重启后默认需要打开一次 App；需要无人值守时，可在「设置 → 连接」开启「开机自动连接电脑」。
+`nlk pair` 发起配对后会立即返回退出码 `10`，表示等待你在安卓端操作。配对成功后设备会记住这台电脑，打开 App 后自动连接，断线会重试。手机重启后默认需要打开一次 App；需要无人值守时，可在「设置 → 连接」开启「开机自动连接电脑」。
 
 ### 3. 启动测试世界
 
@@ -171,7 +172,7 @@ nlk test .\check_players.py --repeat 3 --json
 
 **手机找不到电脑怎么办？**
 
-确认两端在同一局域网，Windows 防火墙允许 `nlk.exe` 在专用网络中通信。也可以在「输入配对码」下手填配对窗口显示的电脑地址。配对码过期后重新运行 `nlk pair`。
+确认两端在同一局域网，电脑防火墙允许 `nlk` 接收入站连接。也可以在「输入配对码」下手填配对窗口或终端显示的电脑地址。配对码过期后重新运行 `nlk pair`。
 
 **手机主页的「开发者调试」和 `nlk launch` 有什么区别？**
 
@@ -180,6 +181,6 @@ nlk test .\check_players.py --repeat 3 --json
 ## 更多文档
 
 - [AI Agent 使用说明](docs/agents.md) · 也可运行 `nlk guide`；用 `nlk schema --json` 查看当前版本可用的命令
-- [构建与测试](docs/build.md) · 编译 Windows 工具和 Android APK
+- [构建与测试](docs/build.md) · 编译 Windows / macOS 工具和 Android APK
 - [验证记录](docs/spike-results.md) · 早期原型的测试环境与结果
 - [设计文档](docs/design.md) · 架构、实现细节与开发计划

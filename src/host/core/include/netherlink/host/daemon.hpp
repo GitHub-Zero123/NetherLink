@@ -59,7 +59,8 @@ public:
     [[nodiscard]] virtual DaemonInfo info() const = 0;
 };
 
-// 状态目录：环境变量 NLK_HOME，否则 %LOCALAPPDATA%\NetherLink（其他平台 ~/.local/share/netherlink）。
+// 状态目录：优先 NLK_HOME；Windows 用 %LOCALAPPDATA%\NetherLink，
+// macOS 用 ~/Library/Application Support/NetherLink，其余平台用 ~/.local/share/netherlink。
 [[nodiscard]] std::filesystem::path defaultHome(const std::function<std::optional<std::string>(std::string_view)>& env);
 
 [[nodiscard]] std::optional<DaemonInfo> readDaemonInfo(const std::filesystem::path& home);

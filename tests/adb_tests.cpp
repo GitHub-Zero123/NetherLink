@@ -56,6 +56,12 @@ void findsAdb() {
     fs::create_directories(root / "bin");
     std::ofstream(root / "sdk" / "platform-tools" / name) << "x";
     std::ofstream(root / "bin" / name) << "x";
+#ifndef _WIN32
+    CHECK(!isExecutable(root / "bin" / name));
+    for (const auto& path : {root / "sdk" / "platform-tools" / name, root / "bin" / name}) {
+        fs::permissions(path, fs::perms::owner_exec, fs::perm_options::add);
+    }
+#endif
 
     std::map<std::string, std::string> vars;
     const auto env = [&](std::string_view key) -> std::optional<std::string> {
@@ -63,6 +69,13 @@ void findsAdb() {
         return found == vars.end() ? std::nullopt : std::optional<std::string>(found->second);
     };
     CHECK(!findAdb(env));
+#ifdef __APPLE__
+    const auto macAdb = root / "Library/Android/sdk/platform-tools/adb";
+    fs::create_directories(macAdb.parent_path());
+    fs::copy_file(root / "bin" / name, macAdb);
+    vars["HOME"] = utf8(root);
+    CHECK(findAdb(env) == macAdb);
+#endif
     vars["ANDROID_HOME"] = utf8(root / "sdk");
     CHECK(findAdb(env) == root / "sdk" / "platform-tools" / name);
     vars["PATH"] = utf8(root / "nothing") + (name == "adb" ? ":" : ";") + utf8(root / "bin");
@@ -76,8 +89,8 @@ void findsAdb() {
     fs::remove_all(root, ignored);
 }
 
-#ifdef _WIN32
 void runsProcesses() {
+#ifdef _WIN32
     const fs::path cmd = "C:\\Windows\\System32\\cmd.exe";
     auto echoed = run(cmd, {"/c", "echo hello && exit 3"}, std::chrono::seconds(10));
     CHECK(echoed.ok());
@@ -88,8 +101,21 @@ void runsProcesses() {
     auto slow = run(cmd, {"/c", "ping -n 6 127.0.0.1 >nul"}, std::chrono::milliseconds(300));
     CHECK(!slow.ok() && slow.error().code == nl::ErrorCode::timeout);
     CHECK(!run("C:\\nope\\adb.exe", {"devices"}, std::chrono::seconds(2)).ok());
-}
+#else
+    using namespace std::chrono_literals;
+    const std::string arg = "a b'c&$HOME";
+    auto echoed = run("/bin/sh", {"-c", "printf %s \"$1\"; printf err >&2; exit 3", "test", arg}, 3s);
+    CHECK(echoed && echoed.value().exitCode == 3 && echoed.value().output == arg + "err");
+    auto slow = run("/bin/sleep", {"6"}, 200ms);
+    CHECK(!slow && slow.error().code == nl::ErrorCode::timeout);
+    CHECK(!run("/no-such-nlk-path/adb", {"devices"}, 2s));
+    // Do not wait for an inherited pipe when the original adb client has exited.
+    const auto started = std::chrono::steady_clock::now();
+    auto background = run("/bin/sh", {"-c", "sleep 3 & printf ready"}, 1s);
+    CHECK(background && background.value().output == "ready");
+    CHECK(std::chrono::steady_clock::now() - started < 2s);
 #endif
+}
 
 } // namespace
 
@@ -98,8 +124,6 @@ int main() {
     detectsReverse();
     quotesForTheDeviceShell();
     findsAdb();
-#ifdef _WIN32
     runsProcesses();
-#endif
     return nl::test::finish("adb_tests");
 }

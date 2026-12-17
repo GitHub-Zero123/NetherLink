@@ -10,7 +10,7 @@
 #endif
 #include <windows.h>
 #else
-#include <cstdio>
+#include <unistd.h>
 #endif
 
 namespace nl::host::adb {
@@ -138,6 +138,16 @@ bool hasReverse(const std::string_view listOutput, const std::uint16_t port) {
     return false;
 }
 
+bool isExecutable(const fs::path& path) {
+    std::error_code error;
+    if (path.empty() || !fs::is_regular_file(path, error)) return false;
+#ifdef _WIN32
+    return true;
+#else
+    return access(path.c_str(), X_OK) == 0;
+#endif
+}
+
 std::optional<fs::path> findAdb(const std::function<std::optional<std::string>(std::string_view)>& env) {
 #ifdef _WIN32
     constexpr const char* kName = "adb.exe";
@@ -146,10 +156,8 @@ std::optional<fs::path> findAdb(const std::function<std::optional<std::string>(s
     constexpr const char* kName = "adb";
     constexpr char        kSeparator = ':';
 #endif
-    std::error_code ignored;
-    const auto      usable = [&](const fs::path& path) { return !path.empty() && fs::is_regular_file(path, ignored); };
     if (const auto explicitPath = env("NLK_ADB"); explicitPath && !explicitPath->empty()) {
-        return usable(fromUtf8(*explicitPath)) ? std::optional<fs::path>(fromUtf8(*explicitPath)) : std::nullopt;
+        return isExecutable(fromUtf8(*explicitPath)) ? std::optional<fs::path>(fromUtf8(*explicitPath)) : std::nullopt;
     }
     if (const auto path = env("PATH")) {
         std::size_t begin = 0;
@@ -159,23 +167,30 @@ std::optional<fs::path> findAdb(const std::function<std::optional<std::string>(s
             if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') {
                 dir = dir.substr(1, dir.size() - 2);
             }
-            if (!dir.empty() && usable(fromUtf8(dir) / kName)) {
+            if (!dir.empty() && isExecutable(fromUtf8(dir) / kName)) {
                 return fromUtf8(dir) / kName;
             }
             begin = end + 1;
         }
     }
     for (const char* variable : {"ANDROID_HOME", "ANDROID_SDK_ROOT"}) {
-        if (const auto sdk = env(variable); sdk && !sdk->empty() && usable(fromUtf8(*sdk) / "platform-tools" / kName)) {
+        if (const auto sdk = env(variable); sdk && !sdk->empty() && isExecutable(fromUtf8(*sdk) / "platform-tools" / kName)) {
             return fromUtf8(*sdk) / "platform-tools" / kName;
         }
     }
+#ifdef _WIN32
     if (const auto local = env("LOCALAPPDATA"); local && !local->empty()) {
         const auto candidate = fromUtf8(*local) / "Android" / "Sdk" / "platform-tools" / kName;
-        if (usable(candidate)) {
+        if (isExecutable(candidate)) {
             return candidate;
         }
     }
+#elif defined(__APPLE__)
+    if (const auto home = env("HOME"); home && !home->empty()) {
+        const auto candidate = fromUtf8(*home) / "Library/Android/sdk/platform-tools/adb";
+        if (isExecutable(candidate)) return candidate;
+    }
+#endif
     return std::nullopt;
 }
 
@@ -192,8 +207,8 @@ std::string shellQuote(const std::string_view text) {
     return quoted;
 }
 
-Result<RunResult> run(const fs::path& adb, const std::vector<std::string>& args, const std::chrono::milliseconds timeout) {
 #ifdef _WIN32
+Result<RunResult> run(const fs::path& adb, const std::vector<std::string>& args, const std::chrono::milliseconds timeout) {
     SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE              readPipe  = nullptr;
     HANDLE              writePipe = nullptr;
@@ -277,27 +292,8 @@ Result<RunResult> run(const fs::path& adb, const std::vector<std::string>& args,
     CloseHandle(process.hProcess);
     CloseHandle(readPipe);
     return result;
-#else
-    (void)timeout;
-    std::string command = shellQuote(adb.string());
-    for (const auto& argument : args) {
-        command += ' ' + shellQuote(argument);
-    }
-    command += " 2>&1";
-    FILE* pipe = popen(command.c_str(), "r");
-    if (!pipe) {
-        return makeError(ErrorCode::transport_not_available, "Cannot run " + adb.string());
-    }
-    RunResult result;
-    char      buffer[4096];
-    while (const auto read = fread(buffer, 1, sizeof(buffer), pipe)) {
-        result.output.append(buffer, read);
-    }
-    const int status = pclose(pipe);
-    result.exitCode  = status;
-    return result;
-#endif
 }
+#endif
 
 // ---- ReverseKeeper ------------------------------------------------------------
 

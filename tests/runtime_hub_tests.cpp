@@ -41,7 +41,7 @@ public:
     }
 
     template <class F>
-    auto call(F function) {
+    auto call(F function) -> decltype(function()) {
         using R = decltype(function());
         std::promise<R> promise;
         auto            future = promise.get_future();

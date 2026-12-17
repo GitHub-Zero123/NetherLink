@@ -34,6 +34,11 @@ if(TARGET nl_cli)
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/automation_tests.py")
         add_test(NAME netherlink.release_package
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/package_tests.py")
+        if(UNIX AND NOT ANDROID)
+            add_test(NAME netherlink.posix_cli
+                     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/posix_cli_tests.py" "$<TARGET_FILE:nlk>")
+            set_tests_properties(netherlink.posix_cli PROPERTIES TIMEOUT 45)
+        endif()
     endif()
     netherlink_add_test(cli_tests cli_tests.cpp)
     target_include_directories(cli_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/host/cli/src")

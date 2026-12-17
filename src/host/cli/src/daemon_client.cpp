@@ -14,10 +14,12 @@
 
 #include <windows.h>
 #else
-#include <climits>
-#include <cstdlib>
-#include <fcntl.h>
+#include "netherlink/host/posix_process.hpp"
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 namespace nl::cli {
@@ -68,37 +70,48 @@ bool alive(const std::filesystem::path& home, host::DaemonInfo& info) {
     return true;
 }
 
-// 只有 nlk 本身才自动拉起 daemon：拉起方式是"本程序 + daemon run"，换成别的程序（例如链接了 CLI 的测试）
-// 会把那个程序再跑一遍。
-bool runningAsNlk() {
-#ifdef _WIN32
-    std::wstring exe(MAX_PATH, L'\0');
-    const DWORD  length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    exe.resize(length);
-    const auto stem = std::filesystem::path(exe).stem().wstring();
-    return _wcsicmp(stem.c_str(), L"nlk") == 0;
-#else
-    char exe[PATH_MAX] = {};
-    const auto length  = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    return length > 0 && std::filesystem::path(std::string(exe, static_cast<std::size_t>(length))).stem() == "nlk";
-#endif
-}
-
-// 在后台拉起 `nlk daemon run`：不继承任何句柄（否则 agent 的 shell 会一直等管道关闭），脱离当前控制台与作业。
-Result<void> spawnDaemon() {
+// Resolve the real executable, including a symlink on PATH. Never spawn argv[0] via the shell.
+std::filesystem::path executablePath() {
 #ifdef _WIN32
     std::wstring exe(MAX_PATH, L'\0');
     for (;;) {
         const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-        if (length == 0) {
-            return makeError(ErrorCode::daemon_unavailable, "Cannot find the nlk executable");
-        }
+        if (length == 0) return {};
         if (length < exe.size()) {
             exe.resize(length);
-            break;
+            return exe;
         }
         exe.resize(exe.size() * 2);
     }
+#elif defined(__APPLE__)
+    std::uint32_t size = 1024;
+    std::string exe(size, '\0');
+    if (_NSGetExecutablePath(exe.data(), &size) != 0) {
+        exe.resize(size);
+        if (_NSGetExecutablePath(exe.data(), &size) != 0) return {};
+    }
+    std::error_code error;
+    return std::filesystem::canonical(exe.c_str(), error);
+#else
+    std::error_code error;
+    return std::filesystem::read_symlink("/proc/self/exe", error);
+#endif
+}
+
+// 只有 nlk 本身才自动拉起 daemon：拉起方式是"本程序 + daemon run"，换成别的程序（例如链接了 CLI 的测试）
+// 会把那个程序再跑一遍。
+bool runningAsNlk(const std::filesystem::path& executable) {
+#ifdef _WIN32
+    return _wcsicmp(executable.stem().c_str(), L"nlk") == 0;
+#else
+    return executable.filename() == "nlk";
+#endif
+}
+
+// 在后台拉起 `nlk daemon run`：不继承任何句柄（否则 agent 的 shell 会一直等管道关闭），脱离当前控制台与作业。
+Result<void> spawnDaemon(const std::filesystem::path& executable) {
+#ifdef _WIN32
+    const auto& exe = executable.native();
     std::wstring command = L"\"" + exe + L"\" daemon run";
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
@@ -117,28 +130,7 @@ Result<void> spawnDaemon() {
     CloseHandle(process.hProcess);
     return {};
 #else
-    char exe[PATH_MAX] = {};
-    const auto length  = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (length <= 0) {
-        return makeError(ErrorCode::daemon_unavailable, "Cannot find the nlk executable");
-    }
-    const pid_t child = fork();
-    if (child < 0) {
-        return makeError(ErrorCode::daemon_unavailable, "Cannot start the nlk daemon");
-    }
-    if (child == 0) {
-        setsid();
-        if (fork() != 0) {
-            _exit(0);
-        }
-        const int null = open("/dev/null", O_RDWR);
-        dup2(null, 0);
-        dup2(null, 1);
-        dup2(null, 2);
-        execl(exe, exe, "daemon", "run", static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    return {};
+    return host::spawnDaemonProcess(executable);
 #endif
 }
 
@@ -161,10 +153,11 @@ Result<DaemonConnection> ensureDaemon(const Context& context, const bool autosta
             std::this_thread::sleep_for(100ms);
         }
     }
-    if (!autostart || !runningAsNlk()) {
+    const auto exe = executablePath();
+    if (!autostart || !runningAsNlk(exe)) {
         return makeError(ErrorCode::daemon_unavailable, "The nlk daemon is not running", "Run `nlk daemon start`");
     }
-    if (auto spawned = spawnDaemon(); !spawned) {
+    if (auto spawned = spawnDaemon(exe); !spawned) {
         return std::move(spawned).error();
     }
     const auto deadline = std::chrono::steady_clock::now() + kStartTimeout;
@@ -186,6 +179,10 @@ host::ControlResponse callDaemon(
 }
 
 int runDaemonForeground(const Context& context, std::ostream& out, std::ostream& err) {
+#ifndef _WIN32
+    // daemon.json and trusted.json contain credentials. Set before creating files or starting workers.
+    umask(0077);
+#endif
     host::DaemonOptions options;
     options.home    = homeFor(context);
     options.version = NETHERLINK_VERSION;
@@ -203,16 +200,14 @@ int runDaemonForeground(const Context& context, std::ostream& out, std::ostream&
         return 0;
     }
 
+#ifdef _WIN32
     struct Shared {
         std::mutex                 mutex;
         std::atomic<host::Daemon*> daemon{nullptr}; // 取消回调在窗口的 UI 线程上读它，不能拿 mutex（关窗会等 UI 线程）
-#ifdef _WIN32
         std::unique_ptr<ui::PairingWindow> window;
         ui::PairingView                    view;
-#endif
     };
     auto shared = std::make_shared<Shared>();
-#ifdef _WIN32
     // 配对窗口：nlk 的输出只给 AI 看，要让人看到的配对码和二维码由 daemon 在桌面上弹窗展示
     options.onPairingOpened = [shared](const json& pairing) {
         std::lock_guard lock(shared->mutex);
@@ -252,7 +247,9 @@ int runDaemonForeground(const Context& context, std::ostream& out, std::ostream&
 #endif
 
     auto daemon = host::Daemon::create(std::move(options));
+#ifdef _WIN32
     shared->daemon = daemon.get();
+#endif
     if (auto started = daemon->start(); !started) {
         const auto& error = started.error();
         err << "nlk daemon: " << error.message << (error.hint.empty() ? "" : " (" + error.hint + ")") << '\n';
@@ -263,8 +260,8 @@ int runDaemonForeground(const Context& context, std::ostream& out, std::ostream&
         out.flush();
     }
     daemon->run();
-    shared->daemon = nullptr;
 #ifdef _WIN32
+    shared->daemon = nullptr;
     std::unique_ptr<ui::PairingWindow> window;
     {
         std::lock_guard lock(shared->mutex);

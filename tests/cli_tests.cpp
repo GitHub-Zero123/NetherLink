@@ -208,6 +208,10 @@ void automationCommands() {
     };
     auto look = params({"input", "look", "-15.5", "-90", "--observe"});
     CHECK(look["actions"][0]["pitch"] == -15.5 && look["actions"][0]["yaw"] == -90 && look["observe"] == true);
+    CHECK(params({"input", "tap", "5e-1", "0.25"})["actions"][0]["x"] == 0.5);
+    CHECK(runCli({"observe", "--timeout", "nan", "--json"}).exitCode == 2);
+    CHECK(runCli({"shot", "--region", "nan,0,1,1", "--json"}).exitCode == 2);
+    CHECK(runCli({"shot", "--scale", "0.5junk", "--json"}).exitCode == 2);
     auto tap = params({"input", "tap", "65", "37", "--unit", "ui"});
     CHECK(tap["actions"][0]["unit"] == "ui");
     CHECK(params({"input", "walk_to", "-3.5", "8"})["actions"][0]["x"] == -3.5);

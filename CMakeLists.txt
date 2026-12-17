@@ -59,6 +59,8 @@ add_subdirectory(src/link)
 add_subdirectory(src/agent/core EXCLUDE_FROM_ALL)
 
 if(NETHERLINK_SIDE STREQUAL "host")
+    find_package(Threads REQUIRED)
+    target_link_libraries(netherlink_asio INTERFACE Threads::Threads)
     add_subdirectory(src/host/core)
     add_subdirectory(src/host/ui)
     add_subdirectory(src/host/cli)

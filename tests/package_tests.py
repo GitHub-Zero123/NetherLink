@@ -1,4 +1,5 @@
 """The release ZIP is an allowlist, even when reusing an existing output directory."""
+import struct
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,23 @@ from tools.release import package
 
 
 class ReleasePackageTests(unittest.TestCase):
+    def test_mac_arch_and_executable_zip_without_android(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'input'
+            for cpu, arch in ((0x0100000c, 'arm64'), (0x01000007, 'x86_64')):
+                binary.write_bytes(struct.pack('<8I', 0xfeedfacf, cpu, 0, 2, 0, 0, 0, 0))
+                self.assertEqual(package.macos_arch(binary), arch)
+                name = 'NetherLink-0.0.0-macos-' + arch
+                archive = package.package_files(tmp, name, package.release_files('0.0.0', binary))
+                with zipfile.ZipFile(archive) as z:
+                    info = z.getinfo(name + '/nlk')
+                    self.assertEqual(info.create_system, 3)
+                    self.assertEqual((info.external_attr >> 16) & 0o777, 0o755)
+                    self.assertEqual(z.read(info), binary.read_bytes())
+                    self.assertFalse(any(p.endswith(('.exe', '.apk')) for p in z.namelist()))
+                    self.assertEqual(z.read(name + '/使用教程.md'),
+                                     (Path(package.ROOT) / 'docs/macos.md').read_bytes())
+
     def test_only_declared_files_ship(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

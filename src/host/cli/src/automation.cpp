@@ -1,7 +1,6 @@
 #include "automation.hpp"
+#include "number.hpp"
 
-#include <charconv>
-#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -18,8 +17,7 @@ Error invalid(std::string message) {
 template <typename T>
 Result<T> number(const std::string& text, T low, T high, const char* field) {
     T value{};
-    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (ec != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < low || value > high) {
+    if (!parseNumber(text, value) || value < low || value > high) {
         return invalid(std::string("Invalid ") + field + "; expected " + std::to_string(low) + ".." + std::to_string(high));
     }
     return value;

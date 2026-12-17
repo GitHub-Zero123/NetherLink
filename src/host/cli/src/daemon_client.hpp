@@ -15,7 +15,7 @@ struct DaemonConnection {
     host::DaemonInfo      info;
 };
 
-// nlk 的数据目录（NLK_HOME，默认 %LOCALAPPDATA%\NetherLink）：daemon 信息、凭据、同步缓存。
+// nlk 的数据目录（NLK_HOME 或平台默认目录）：daemon 信息、凭据、同步缓存。
 [[nodiscard]] std::filesystem::path homeFor(const Context& context);
 
 // 找到正在运行的 daemon；不在、或版本与本 nlk 不一致时（autostart）在后台拉起新的。

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""构建并打包 NetherLink 发布包：dist/NetherLink-<版本>-win64.zip。
+"""构建并打包 NetherLink：Windows 发布包或 macOS 独立 CLI。
 
     python tools/release/package.py [--vcvars "<vcvars64.bat>"] [--java-home <JDK 17>] [--output-dir dist] [--skip-build] [--allow-debug-signing]
+    python3 tools/release/package.py [--macos-binary <nlk>] [--output-dir dist]
 
-包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
+macOS 上默认使用 macos-release 预设；只打包 nlk、文档、示例与许可证，无需 Android SDK。
+Windows 包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
 使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档及示例、licenses/（第三方许可证）。
 旁边生成 SHA256SUMS.txt。
 
@@ -17,6 +19,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -96,22 +99,39 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def release_files(ver, nlk, apk):
+def macos_arch(binary):
+    # 读取产物本身，不把交叉编译的程序误标为打包机的架构。
+    with open(binary, 'rb') as f:
+        header = f.read(32)
+    if len(header) == 32:
+        magic, cpu, _, kind = struct.unpack_from('<4I', header)
+        if magic == 0xfeedfacf and kind == 2:
+            arch = {0x0100000c: 'arm64', 0x01000007: 'x86_64'}.get(cpu)
+            if arch:
+                return arch
+    fail('expected a single-architecture arm64 or x86_64 Mach-O executable: ' + str(binary))
+
+
+def release_files(ver, nlk, apk=None):
     # 包内路径是白名单，不遍历构建目录、文档目录或上次解压留下的文件。
-    return {
-        'nlk.exe': nlk,
-        'NetherLink-%s.apk' % ver: apk,
-        '使用教程.md': os.path.join(ROOT, 'docs', '使用教程.md'),
+    files = {
+        '使用教程.md': os.path.join(ROOT, 'docs', '使用教程.md' if apk else 'macos.md'),
         'AI使用说明.md': os.path.join(ROOT, 'docs', 'agents.md'),
         '更新日志.md': os.path.join(ROOT, 'CHANGELOG.md'),
         'docs/automation.md': os.path.join(ROOT, 'docs', 'automation.md'),
         'tools/dev/scenarios/qupvz-levels.json': os.path.join(ROOT, 'tools', 'dev', 'scenarios', 'qupvz-levels.json'),
         'licenses/THIRD_PARTY_NOTICES.md': os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
         'licenses/zstd-LICENSE.txt': os.path.join(ROOT, 'third_party', 'zstd', 'LICENSE'),
-        'licenses/zxing-Apache-2.0.txt': os.path.join(ROOT, 'third_party', 'licenses', 'Apache-2.0.txt'),
         'licenses/asio-LICENSE_1_0.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'asio', 'LICENSE_1_0.txt'),
         'licenses/nlohmann-json-LICENSE.MIT.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'nlohmann', 'LICENSE.MIT'),
     }
+    if apk:
+        files['nlk.exe'] = nlk
+        files['NetherLink-%s.apk' % ver] = apk
+        files['licenses/zxing-Apache-2.0.txt'] = os.path.join(ROOT, 'third_party', 'licenses', 'Apache-2.0.txt')
+    else:
+        files['nlk'] = nlk
+    return files
 
 
 def package_files(dist, name, files):
@@ -124,7 +144,16 @@ def package_files(dist, name, files):
     archive = os.path.join(dist, name + '.zip')
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for relative in sorted(files):
-            z.write(os.path.join(stage, relative), name + '/' + relative)
+            path = os.path.join(stage, relative)
+            if relative == 'nlk':
+                # Windows 交叉打包也要保留可执行位；不能依赖宿主的文件模式。
+                info = zipfile.ZipInfo.from_file(path, name + '/' + relative)
+                info.create_system = 3
+                info.external_attr = 0o100755 << 16
+                with open(path, 'rb') as binary:
+                    z.writestr(info, binary.read(), zipfile.ZIP_DEFLATED, compresslevel=9)
+            else:
+                z.write(path, name + '/' + relative)
     return archive
 
 
@@ -132,41 +161,57 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--vcvars', help='vcvars64.bat, when not running from an x64 Native Tools prompt')
     parser.add_argument('--java-home', help='JDK 17 for Gradle (default: JAVA_HOME)')
-    parser.add_argument('--output-dir', default=os.path.join(ROOT, 'dist'), help='Package directory (default: dist)')
+    parser.add_argument('--output-dir', help='Package directory (default: dist, or dist/macos-<arch>)')
+    parser.add_argument('--macos-binary', help='Package an existing single-architecture macOS nlk without building')
     parser.add_argument('--skip-build', action='store_true', help='package the existing build outputs')
     parser.add_argument('--allow-debug-signing', action='store_true', help='package a debug-signed APK as a test build')
     args = parser.parse_args()
 
     ver = version()
-    if not args.skip_build:
-        build_nlk(args.vcvars)
-        build_apk(args.java_home)
+    dist = os.path.join(ROOT, 'dist')
+    apk = None
+    debug_signed = False
+    if sys.platform == 'darwin' or args.macos_binary:
+        if not args.macos_binary and not args.skip_build:
+            run(['cmake', '--preset', 'macos-release'])
+            run(['cmake', '--build', '--preset', 'macos-release', '--target', 'nlk'])
+        nlk = args.macos_binary or os.path.join(ROOT, 'build', 'macos-release', 'src', 'host', 'cli', 'nlk')
+        if not os.path.isfile(nlk):
+            fail('missing macOS binary: ' + nlk)
+        target = 'macos-' + macos_arch(nlk)
+        dist = os.path.join(dist, target)
+        products = ['nlk']
+    else:
+        if not args.skip_build:
+            build_nlk(args.vcvars)
+            build_apk(args.java_home)
+        nlk = os.path.join(ROOT, 'build', 'x64-msvc-release', 'src', 'host', 'cli', 'nlk.exe')
+        apk = os.path.join(ROOT, 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
+        for path in (nlk, apk):
+            if not os.path.isfile(path):
+                fail('missing build output: ' + path)
+        dn, cert = signer_of(apk)
+        debug_signed = 'CN=Android Debug' in dn
+        if debug_signed and not args.allow_debug_signing:
+            fail('the release APK is signed with the debug key (%s). Configure android/keystore.properties '
+                 '(see android/app/build.gradle.kts), or pass --allow-debug-signing for a test build' % dn)
+        target = 'win64-debugsigned' if debug_signed else 'win64'
+        products = ['nlk.exe', 'NetherLink-%s.apk' % ver]
 
-    nlk = os.path.join(ROOT, 'build', 'x64-msvc-release', 'src', 'host', 'cli', 'nlk.exe')
-    apk = os.path.join(ROOT, 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
-    for path in (nlk, apk):
-        if not os.path.isfile(path):
-            fail('missing build output: ' + path)
-
-    dn, cert = signer_of(apk)
-    debug_signed = 'CN=Android Debug' in dn
-    if debug_signed and not args.allow_debug_signing:
-        fail('the release APK is signed with the debug key (%s). Configure android/keystore.properties '
-             '(see android/app/build.gradle.kts), or pass --allow-debug-signing for a test build' % dn)
-
-    name = 'NetherLink-%s-win64%s' % (ver, '-debugsigned' if debug_signed else '')
-    dist = os.path.abspath(args.output_dir)
+    name = 'NetherLink-%s-%s' % (ver, target)
+    dist = os.path.abspath(args.output_dir or dist)
     stage = os.path.join(dist, name)
     archive = package_files(dist, name, release_files(ver, nlk, apk))
 
     sums = os.path.join(dist, 'SHA256SUMS.txt')
     with open(sums, 'w', encoding='utf-8') as f:
-        for path in (archive, os.path.join(stage, 'nlk.exe'), os.path.join(stage, 'NetherLink-%s.apk' % ver)):
+        for path in [archive] + [os.path.join(stage, p) for p in products]:
             f.write('%s  %s\n' % (sha256(path), os.path.relpath(path, dist).replace('\\', '/')))
 
     print('\npackage:  %s (%.1f MB)' % (archive, os.path.getsize(archive) / 1e6))
-    print('apk:      %.1f MB, signed by %s' % (os.path.getsize(apk) / 1e6, dn))
-    print('cert:     SHA-256 %s' % cert)
+    if apk:
+        print('apk:      %.1f MB, signed by %s' % (os.path.getsize(apk) / 1e6, dn))
+        print('cert:     SHA-256 %s' % cert)
     print('sums:     %s' % sums)
     if debug_signed:
         print('WARNING: debug-signed test build: testers who later install a release-signed APK must uninstall this one first')

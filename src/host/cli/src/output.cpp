@@ -1,8 +1,44 @@
 #include "output.hpp"
 
+#ifndef _WIN32
+#include "netherlink/ui/qr_code.hpp"
+
+#include <cstdlib>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
 namespace nl::cli {
 
 namespace {
+
+#ifndef _WIN32
+// Two vertical modules per character, including a four-module white quiet zone.
+// Never mix terminal graphics into redirected logs or the JSON response.
+void printTerminalQr(const nlohmann::json& data, std::ostream& err) {
+    const auto uri = data.find("uri");
+    if (uri == data.end() || !uri->is_string() || !data.contains("code") || !isatty(STDERR_FILENO)) return;
+    const auto* term = std::getenv("TERM");
+    if ((term && std::string_view(term) == "dumb") || std::getenv("NO_COLOR")) return;
+    const auto qr = ui::QrCode::encodeText(uri->get_ref<const std::string&>());
+    if (!qr) return;
+    constexpr int margin = 4;
+    const int size = qr.value().size();
+    winsize window{};
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &window) == 0 && window.ws_col && window.ws_col <= size + 2 * margin) return;
+    std::string block;
+    for (int y = -margin; y < size + margin; y += 2) {
+        block += "\033[30;107m";
+        for (int x = -margin; x < size + margin; ++x) {
+            const bool upper = qr.value().module(x, y);
+            const bool lower = qr.value().module(x, y + 1);
+            block += upper ? (lower ? "█" : "▀") : (lower ? "▄" : " ");
+        }
+        block += "\033[0m\n";
+    }
+    err << block;
+}
+#endif
 
 std::string dump(const nlohmann::json& value, const int indent) {
     return value.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -76,6 +112,9 @@ void writeFailure(
         out.flush();
         return;
     }
+#ifndef _WIN32
+    if (error.needsUserAction) printTerminalQr(details.data, err);
+#endif
     err << "nlk: error[" << toString(error.code) << "]: " << error.message << '\n';
     if (!error.hint.empty()) {
         err << "  hint: " << error.hint << '\n';

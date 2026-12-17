@@ -6,6 +6,7 @@
 
 #include "daemon_client.hpp"
 #include "log_output.hpp"
+#include "number.hpp"
 
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/file_tree.hpp"
@@ -19,7 +20,6 @@
 
 #include <algorithm>
 #include <ctime>
-#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -43,9 +43,7 @@ Result<milliseconds> timeoutArg(const ParsedArgs& args, const int defaultSeconds
         return milliseconds(defaultSeconds * 1000LL);
     }
     double seconds = 0;
-    const auto* begin = text->data();
-    const auto [end, error] = std::from_chars(begin, begin + text->size(), seconds);
-    if (error != std::errc{} || end != begin + text->size() || seconds <= 0 || seconds > 86400) {
+    if (!parseNumber(*text, seconds) || seconds <= 0 || seconds > 86400) {
         return makeError(ErrorCode::invalid_argument, "--timeout must be a number of seconds between 0 and 86400");
     }
     return milliseconds(static_cast<std::int64_t>(seconds * 1000));
@@ -57,8 +55,7 @@ Result<std::int64_t> integerArg(const ParsedArgs& args, const std::string_view n
         return fallback;
     }
     std::int64_t value = 0;
-    const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), value);
-    if (error != std::errc{} || end != text->data() + text->size() || value < 0) {
+    if (!parseNumber(*text, value) || value < 0) {
         return makeError(ErrorCode::invalid_argument, "--" + std::string(name) + " must be a non-negative integer");
     }
     return value;
@@ -69,6 +66,9 @@ std::string deviceArg(const ParsedArgs& args) {
 }
 
 std::string shellQuote(const std::string& text) {
+#ifndef _WIN32
+    return host::adb::shellQuote(text);
+#else
     std::string quoted = "\"";
     for (const char c : text) {
         if (c == '"') {
@@ -78,6 +78,7 @@ std::string shellQuote(const std::string& text) {
         }
     }
     return quoted + "\"";
+#endif
 }
 
 // daemon 的失败 → 命令的失败（保留 then / user_steps / data）。
@@ -108,7 +109,17 @@ json summarize(const json& state) {
     return summary;
 }
 
-// 没有配对过手机时，需要设备的命令直接打开配对窗口，并把配对步骤交给用户（design.md §6.2）。
+std::string pairingNotice(const std::string& code, const json& data) {
+#ifdef _WIN32
+    (void)data;
+    return "A pairing window is open on the PC screen (code " + code + ")";
+#else
+    return "Pairing code " + code + " at " + data.value("address", "") +
+           " (valid for " + std::to_string(data.value("expires_in_s", 300)) + " seconds)";
+#endif
+}
+
+// 由 daemon 维护配对状态；没有桌面窗口的平台由前台 CLI 展示二维码。
 CommandOutcome needsPairing(const DaemonConnection& daemon, const std::string& rerun, json params = json::object()) {
     // USB 配对时 daemon 要先跑几次 adb（第一次还会拉起 adb server），多给些时间
     const auto opened = callDaemon(daemon, "pair.open", std::move(params), 60s);
@@ -117,11 +128,15 @@ CommandOutcome needsPairing(const DaemonConnection& daemon, const std::string& r
         return failed(opened);
     }
     const auto code = opened.result.value("code", "");
-    outcome.failure = makeError(ErrorCode::needs_user_action,
-                                "No phone is paired with this PC; a pairing window is open on the PC screen (code " + code + ")");
+    outcome.failure = makeError(ErrorCode::needs_user_action, "No phone is paired with this PC. " + pairingNotice(code, opened.result));
     outcome.details.userSteps = {
+#ifdef _WIN32
         "在手机上打开 NetherLink，点“扫码连接”，扫描电脑屏幕上弹出窗口里的二维码",
         "无法扫码时（例如在模拟器里）点“输入配对码”，输入 " + code,
+#else
+        "在手机上打开 NetherLink，扫描终端二维码，或点“输入配对码”输入 " + code,
+        "若未自动找到电脑，请手动填写地址 " + opened.result.value("address", ""),
+#endif
     };
     outcome.details.then = "nlk wait device --timeout 300 && " + rerun;
     outcome.details.data = opened.result;
@@ -235,7 +250,7 @@ Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
         return outcome;
     }
     const auto code = outcome.details.data.value("code", std::string());
-    outcome.failure->message = "A pairing window is open on the PC screen (code " + code + ")";
+    outcome.failure->message = pairingNotice(code, outcome.details.data);
     outcome.details.then     = "nlk wait device --timeout 300";
     if (!args.has("usb")) {
         return outcome;
@@ -259,8 +274,8 @@ Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
     }
     if (usb.value("adb_missing", false)) {
         // 没有 adb：先按步骤装好，再重新运行；配对窗口照样开着，也可以先扫码
-        outcome.failure->message = "adb was not found, so the pairing request was not sent over USB; a pairing window is open on the PC screen (code "
-                                 + code + ")";
+        outcome.failure->message = "adb was not found, so the pairing request was not sent over USB. "
+                                 + pairingNotice(code, outcome.details.data);
         std::vector<std::string> steps;
         for (const auto& step : usb.value("user_steps", json::array())) {
             steps.push_back(step.get<std::string>());
@@ -283,7 +298,7 @@ Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
     } else {
         outcome.failure->message = "Could not send the pairing request over USB"
                                  + (problems.empty() ? std::string() : " (" + problems.front() + ")")
-                                 + "; a pairing window is open on the PC screen (code " + code + ")";
+                                 + ". " + pairingNotice(code, outcome.details.data);
         outcome.details.userSteps.insert(outcome.details.userSteps.begin(),
                                          "用数据线连接手机，打开开发者选项里的“USB 调试”并允许这台电脑，然后重新运行 nlk pair --usb");
     }
@@ -738,8 +753,7 @@ Result<CommandOutcome> runShot(const ParsedArgs& args, Context& context) {
     }
     if (const auto text = args.value("scale")) {
         double     scale       = 0;
-        const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), scale);
-        if (error != std::errc{} || end != text->data() + text->size() || !(scale > 0 && scale <= 1)) {
+        if (!parseNumber(*text, scale) || !(scale > 0 && scale <= 1)) {
             return makeError(ErrorCode::invalid_argument, "--scale must be a number in (0, 1]");
         }
         size["scale"] = scale;
@@ -758,8 +772,7 @@ Result<CommandOutcome> runShot(const ParsedArgs& args, Context& context) {
         while (start <= text->size()) {
             const auto end   = std::min(text->find(',', start), text->size());
             double     value = 0;
-            const auto [stop, error] = std::from_chars(text->data() + start, text->data() + end, value);
-            if (error != std::errc{} || stop != text->data() + end) {
+            if (!parseNumber(std::string_view(*text).substr(start, end - start), value)) {
                 values.clear();
                 break;
             }

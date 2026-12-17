@@ -74,7 +74,8 @@ std::vector<std::string> lanAddresses() {
         return {};
     }
     for (auto* item = list; item != nullptr; item = item->ifa_next) {
-        if (item->ifa_addr == nullptr || item->ifa_addr->sa_family != AF_INET || (item->ifa_flags & IFF_UP) == 0) {
+        if (item->ifa_addr == nullptr || item->ifa_addr->sa_family != AF_INET || (item->ifa_flags & IFF_UP) == 0 ||
+            (item->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) != 0) {
             continue;
         }
         const auto* address = reinterpret_cast<const sockaddr_in*>(item->ifa_addr);
@@ -83,15 +84,20 @@ std::vector<std::string> lanAddresses() {
             continue;
         }
         char text[INET_ADDRSTRLEN] = {};
-        inet_ntop(AF_INET, &address->sin_addr, text, sizeof text);
-        ranked.emplace_back(privateRange(value) ? 1 : 0, text);
+        if (!inet_ntop(AF_INET, &address->sin_addr, text, sizeof text)) continue;
+        const std::string_view name = item->ifa_name ? item->ifa_name : "";
+        // Prefer Wi-Fi/Ethernet (en* on macOS) over VM and container bridges.
+        const bool physical = name.starts_with("en") || name.starts_with("eth") || name.starts_with("wl");
+        ranked.emplace_back((physical ? 2 : 0) + (privateRange(value) ? 1 : 0), text);
     }
     freeifaddrs(list);
 #endif
     std::stable_sort(ranked.begin(), ranked.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
     std::vector<std::string> result;
     for (auto& entry : ranked) {
-        result.push_back(std::move(entry.second));
+        if (std::find(result.begin(), result.end(), entry.second) == result.end()) {
+            result.push_back(std::move(entry.second));
+        }
     }
     return result;
 }

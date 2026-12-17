@@ -13,10 +13,8 @@ add_library(NetherLink::cli ALIAS nl_cli)
 netherlink_target_defaults(nl_cli)
 target_include_directories(nl_cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nl_cli PUBLIC NetherLink::common NetherLink::proto NetherLink::link NetherLink::json NetherLink::host_core)
-if(WIN32)
-    # daemon 在桌面上弹配对窗口
-    target_link_libraries(nl_cli PRIVATE NetherLink::host_ui)
-endif()
+# Windows 用配对窗口，其他平台由前台 CLI 绘制终端二维码。
+target_link_libraries(nl_cli PRIVATE NetherLink::host_ui)
 target_compile_definitions(
     nl_cli
     PRIVATE
@@ -31,4 +29,6 @@ netherlink_target_defaults(nlk)
 target_link_libraries(nlk PRIVATE NetherLink::cli)
 if(MSVC)
     target_link_options(nlk PRIVATE "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")
+elseif(APPLE)
+    target_link_options(nlk PRIVATE "$<$<CONFIG:Release>:-Wl,-dead_strip>")
 endif()

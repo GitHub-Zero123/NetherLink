@@ -678,7 +678,7 @@ private:
     ControlResponse unavailable(const Error& error) {
         if (error.code == ErrorCode::device_offline && !anyPaired()) {
             return controlFail(makeError(ErrorCode::needs_user_action, "No phone is paired with this PC"), nullptr,
-                               "nlk pair", {"在手机上安装并打开 NetherLink", "让我在电脑上发起配对（nlk pair），然后按电脑上弹出的窗口扫码或输入配对码"});
+                               "nlk pair", {"在手机上安装并打开 NetherLink", "在电脑上运行 nlk pair，然后扫码或输入配对码"});
         }
         if (error.code == ErrorCode::device_offline) {
             auto offline      = error;
@@ -1088,7 +1088,7 @@ private:
         }
         json pairing{{"code", offer.code}, {"uri", uri}, {"address", hosts.front() + ":" + port}, {"addresses", hosts},
                      {"pc_name", computerName()}, {"expires_in_s", offer.duration.count()}};
-        log("pairing window opened");
+        log("pairing started");
         if (options_.onPairingOpened) {
             options_.onPairingOpened(pairing);
         }
@@ -1164,9 +1164,14 @@ private:
     // 没有 adb 时给用户的步骤：指向官方下载页，由用户自己下载安装
     static std::vector<std::string> adbInstallSteps() {
         return {
+#ifdef _WIN32
             "打开 https://developer.android.com/tools/releases/platform-tools ，下载 Windows 版 SDK Platform-Tools 并解压"
             "（由你自己下载并同意 Google 的条款；装过 Android Studio 的电脑已经有了）",
             "把解压出的 platform-tools 目录加入 PATH，或设置环境变量 NLK_ADB 指向其中的 adb.exe，然后在新打开的终端里重新运行 nlk usb on",
+#else
+            "从 https://developer.android.com/tools/releases/platform-tools 下载对应系统的 Android SDK Platform-Tools 并解压",
+            "把 platform-tools 加入 PATH，或设置 NLK_ADB 指向有执行权限的 adb 文件，再运行 nlk usb on",
+#endif
             "手机打开开发者选项里的“USB 调试”，用数据线连接电脑并允许这台电脑调试",
         };
     }
@@ -1179,12 +1184,11 @@ private:
     // adb 的位置：nlk 按自己的环境找到后传来（daemon 的环境是它启动时的快照，用户刚改的 PATH 看不到），
     // 没传时用上次记住的。都没有时返回 needs_user_action，由用户自己安装（不替用户下载）。
     Result<void> startUsb(const std::string& given) {
-        std::error_code ignored;
         std::optional<fs::path> adbPath;
-        if (!given.empty() && fs::is_regular_file(pathFromUtf8(given), ignored)) {
+        if (!given.empty() && adb::isExecutable(pathFromUtf8(given))) {
             adbPath = pathFromUtf8(given);
         } else if (const auto saved = readJsonFile(usbPath()); saved.is_object() && saved.value("adb", json()).is_string()
-                   && fs::is_regular_file(pathFromUtf8(saved.at("adb").get<std::string>()), ignored)) {
+                   && adb::isExecutable(pathFromUtf8(saved.at("adb").get<std::string>()))) {
             adbPath = pathFromUtf8(saved.at("adb").get<std::string>());
         }
         if (usb_ && (!adbPath || usb_->options().adb == *adbPath)) {
@@ -1337,6 +1341,10 @@ fs::path defaultHome(const std::function<std::optional<std::string>(std::string_
 #ifdef _WIN32
         if (const auto local = env("LOCALAPPDATA"); local && !local->empty()) {
             return pathFromUtf8(*local) / "NetherLink";
+        }
+#elif defined(__APPLE__)
+        if (const auto home = env("HOME"); home && !home->empty()) {
+            return pathFromUtf8(*home) / "Library" / "Application Support" / "NetherLink";
         }
 #else
         if (const auto home = env("HOME"); home && !home->empty()) {

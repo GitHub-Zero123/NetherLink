@@ -37,8 +37,8 @@ struct Device {
 // `adb reverse --list` 的输出里是否已有 tcp:<port> → tcp:<port>
 [[nodiscard]] bool hasReverse(std::string_view listOutput, std::uint16_t port);
 
-// 找 adb：环境变量 NLK_ADB，PATH，ANDROID_HOME / ANDROID_SDK_ROOT 的 platform-tools，
-// 最后是 Android Studio 的默认位置（%LOCALAPPDATA%\Android\Sdk\platform-tools）。
+[[nodiscard]] bool isExecutable(const std::filesystem::path& path);
+// NLK_ADB → PATH → SDK 环境变量 → Android Studio 的平台默认位置。
 [[nodiscard]] std::optional<std::filesystem::path> findAdb(
     const std::function<std::optional<std::string>(std::string_view)>& env
 );

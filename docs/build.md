@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [验证记录](spike-results.md)
 
-要跟着首页完成第一次调试，需要 **Windows 命令行工具 `nlk.exe`** 和 **Android APK**。构建过程不需要游戏 APK；在安卓设备上启动游戏时才需要已适配的《我的世界测试版》。
+要完成第一次调试，需要 **Windows 的 `nlk.exe` 或 macOS 的 `nlk`** 和 **Android APK**。构建过程不需要游戏 APK；在安卓设备上启动游戏时才需要已适配的《我的世界测试版》。
 
 ## 准备源码
 
@@ -29,6 +29,22 @@ nlk version
 ```
 
 如果希望在其他终端或 AI 工具中使用 `nlk`，将 `nlk.exe` 所在目录加入用户的 `PATH`，再重新打开终端或工具。
+
+## macOS 命令行工具（测试版）
+
+需要 Xcode 命令行工具、CMake 3.24+、Ninja 和 Python 3。目标系统 macOS 14+，按原生架构编译，无需 Android SDK 或 JDK。
+
+```sh
+cmake --preset macos-release
+cmake --build --preset macos-release --parallel 3
+ctest --preset macos-release --output-on-failure
+./build/macos-release/src/host/cli/nlk version --json
+python3 tools/release/package.py --skip-build
+```
+
+在 Mac 上也可直接运行 `python3 tools/release/package.py` 构建并组装本机架构的 CLI 包。已有单架构 Mach-O 时可在打包机上用 `--macos-binary <路径>`，架构按文件头识别。输出为 `dist/macos-<架构>/` 下的 ZIP 和 SHA256SUMS.txt，不含 Windows 程序或 APK。使用方法见 [Mac 使用说明](macos.md)。
+
+没有 Mac 时，工作流文件进入仓库默认分支后，从 GitHub Actions → **macOS CLI** → **Run workflow** 手动启动。两个任务分别在 Apple Silicon 和 Intel 上构建、跑 CTest，并校验解压后的 CLI 和后台服务。测试只访问回环地址，USB 测试使用模拟 adb，不会连接个人设备。工作流只上传测试产物，不会创建 Release。测试用临时签名不是 Developer ID 签名或 Apple 公证，正式外部分发前需要单独处理。
 
 ## Android APK
 

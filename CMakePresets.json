@@ -68,6 +68,26 @@
             }
         },
         {
+            "name": "macos-release",
+            "displayName": "macOS native Release (Apple Silicon or Intel)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0",
+                "CMAKE_CXX_FLAGS_RELEASE": "-Os -DNDEBUG",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "NETHERLINK_BUILD_SPIKES": "OFF",
+                "NETHERLINK_BUILD_DEV_TOOLS": "OFF",
+                "NETHERLINK_BUILD_TESTS": "ON"
+            }
+        },
+        {
             "name": "android-arm64-base",
             "hidden": true,
             "generator": "Ninja",
@@ -99,6 +119,7 @@
         }
     ],
     "buildPresets": [
+        { "name": "macos-release", "configurePreset": "macos-release" },
         { "name": "x64-msvc-debug", "configurePreset": "x64-msvc-debug" },
         { "name": "x64-msvc-release", "configurePreset": "x64-msvc-release" },
         { "name": "x64-clang-debug", "configurePreset": "x64-clang-debug" },
@@ -107,6 +128,11 @@
         { "name": "android-arm64-release", "configurePreset": "android-arm64-release" }
     ],
     "testPresets": [
+        {
+            "name": "macos-release",
+            "configurePreset": "macos-release",
+            "output": { "outputOnFailure": true }
+        },
         {
             "name": "x64-msvc-debug",
             "configurePreset": "x64-msvc-debug",

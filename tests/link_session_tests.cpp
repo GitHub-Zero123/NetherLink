@@ -19,6 +19,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -212,7 +213,9 @@ struct PcSide {
         options.pcName       = "Test PC";
         options.helloTimeout = 500ms;
         hub      = nl::host::DeviceHub::create(io.io(), registry, options);
-        endpoint = io.call([&] { return hub->start(); }).value();
+        auto started = io.call([&] { return hub->start(); });
+        if (!started) throw std::runtime_error(started.error().message);
+        endpoint = std::move(started).value();
     }
 
     ~PcSide() {

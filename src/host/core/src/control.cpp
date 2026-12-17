@@ -263,7 +263,7 @@ ControlResponse controlCall(
             asio::async_read(socket, asio::buffer(replyHeader), [&](const asio::error_code& readError, std::size_t) {
                 if (readError) {
                     fail(ErrorCode::daemon_unavailable, "The daemon closed the connection without replying",
-                         "Check %LOCALAPPDATA%\\NetherLink\\daemon.log");
+                         "Check daemon.log in the NetherLink state directory");
                     return;
                 }
                 const auto length = readLength(replyHeader);

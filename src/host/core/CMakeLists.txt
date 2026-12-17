@@ -15,4 +15,6 @@ target_link_libraries(nl_host_core PUBLIC NetherLink::common NetherLink::proto N
 target_link_libraries(nl_host_core PRIVATE NetherLink::zstd_encoder)
 if(WIN32)
     target_link_libraries(nl_host_core PRIVATE iphlpapi)
+else()
+    target_sources(nl_host_core PRIVATE src/posix_process.cpp)
 endif()

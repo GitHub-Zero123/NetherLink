@@ -34,7 +34,7 @@
 ## 推荐工作流
 
 ```text
-nlk sync .\mods\MyMod --json                                # 同步 Mod 到当前存档，并按改动自动重载（见下）
+nlk sync ./mods/MyMod --json                                # 同步 Mod 到当前存档，并按改动自动重载（见下）
 nlk launch --reuse --json                                   # 唤起游戏并等到进入世界；已在世界里时直接返回
 nlk exec --side server -f tests/spawn_case.py --json        # 在服务端执行测试入口（-c 只用于单行代码）
 nlk logs --limit 1 --json                                   # 记下游标 data.next
@@ -46,7 +46,7 @@ nlk status --json                                           # 游戏阶段、wor
 nlk stop --json                                             # 结束游戏
 ```
 
-- **第一次连接手机**：`nlk launch` 等需要设备的命令在还没有配对过手机时，会在电脑上弹出配对窗口，并以退出码 10 返回。
+- **第一次连接手机**：`nlk launch` 等需要设备的命令在未配对时发起配对，以退出码 10 返回。Windows 弹窗，macOS 交互终端显示二维码；JSON 模式下直接提示 6 位码和 `data.address`，不要转发含一次性令牌的 `data.uri`。
   把 `error.user_steps` 原样转告用户（扫码，或在手机上输入 6 位配对码），用户做完后执行 `error.then`。之后手机重启、电脑重启都不需要再配对。
   手机重启后默认请用户打开一次 NetherLink，已配对设备会自动重连。开机自动连接是可选设置，不是调试前提。
 - **`exec` 的结果**：`data.value`（表达式的值，或语句里赋给 `_result` 的值）、`data.stdout`、`data.exception`（含 traceback）分开给出。
@@ -79,7 +79,7 @@ nlk stop --json                                             # 结束游戏
   - 游戏不在目标存档里时只同步、不重载（`data.reload.skipped`），下一次 `nlk launch --world <id>` 进入时自动带上这些包。
   - 想自己决定时用 `--reload none|python|addons|world`；`--dry-run` 只看会改什么。
   - 不要自己改手机上的文件、也不需要打包成 `.mcs`：普通 `.py` 可以直接加载和热更。
-  - 可以一次给多个目录：`nlk sync .\mods\A .\mods\B --world x`，它们的包合起来是存档启用的全部包；不同目录里有相同 uuid 的包时报错（退出码 2）。
+  - 可以一次给多个目录：`nlk sync ./mods/A ./mods/B --world x`，它们的包合起来是存档启用的全部包；不同目录里有相同 uuid 的包时报错（退出码 2）。
 - **MCDevTool 工程**：工程目录里有 `.mcdev.json` 时，不带 `--world` 的 `nlk launch` 和不带目录的 `nlk sync` 都按它工作，等同 `mcdk run`：
   ```text
   nlk launch --json                     # 同步 included_mod_dirs 的全部 Mod，按配置设置并进入存档 world_folder_name
@@ -98,7 +98,7 @@ nlk stop --json                                             # 结束游戏
 - **存档**：不同 Mod 的测试用不同存档，互不影响。
   ```text
   nlk world create titan --type flat --mode creative --json   # 只写设置，第一次进入时生成
-  nlk sync .\mods\Titan --world titan --json                   # titan 启用这个 Mod 的包
+  nlk sync ./mods/Titan --world titan --json                   # titan 启用这个 Mod 的包
   nlk launch --world titan --json
   nlk launch --world titan --fresh --json                      # 删掉存档数据重新生成（游戏在这个存档里时先结束）
   nlk world list --json                                        # 各存档的设置、启用的包、in_use
@@ -120,8 +120,8 @@ nlk stop --json                                             # 结束游戏
   nl.test_done()                              # 必须：nlk test 收到这一行才返回（异步测试在最后一个回调里调用）
   ```
   ```text
-  nlk test tests\spawn_case.py --json         # 默认在服务端执行；--side client 在客户端
-  nlk test tests\spawn_case.py --repeat 5     # 查不稳定的用例：summary.flaky
+  nlk test tests/spawn_case.py --json         # 默认在服务端执行；--side client 在客户端
+  nlk test tests/spawn_case.py --repeat 5     # 查不稳定的用例：summary.flaky
   ```
   `data.runs[].cases` 是每个用例，`data.summary` 是汇总。全部通过退出码 0；有用例失败或测试代码抛异常退出码 6（看 `cases` 里 `ok:false` 的项或 `exception`）；
   没等到 `done` 退出码 5（检查测试是否漏调 `test_done()`，或用 `--until <正则>` 指定别的结束行）。
