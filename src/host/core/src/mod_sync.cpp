@@ -166,12 +166,55 @@ Result<std::vector<ModPack>> scanModDirs(const std::vector<fs::path>& dirs, Hash
     return packs;
 }
 
-json manifestRequest(const std::vector<ModPack>& packs, const std::string& world) {
+json manifestRequest(const std::vector<ModPack>& packs, const std::string& world, const std::size_t pageBytes) {
     json list = json::array();
     for (const auto& pack : packs) {
         list.push_back({{"type", pack.type}, {"name", pack.name}});
     }
-    return json{{"world", world}, {"packs", std::move(list)}};
+    json request{{"world", world}, {"packs", std::move(list)}};
+    if (pageBytes > 0) {
+        request["page_bytes"] = pageBytes;
+    }
+    return request;
+}
+
+Result<bool> mergeManifestPage(json& merged, json page, json& request) {
+    if (!page.is_object()) {
+        return makeError(ErrorCode::protocol_error, "sync.manifest returned no object");
+    }
+    auto next = page.contains("next") ? std::move(page["next"]) : json();
+    page.erase("next");
+    if (!merged.is_object()) {
+        merged = std::move(page);
+    } else {
+        auto& packs = merged["packs"];
+        for (auto& pack : page.value("packs", json::array())) {
+            const auto id    = key(pack.value("type", ""), pack.value("name", ""));
+            const auto found = std::find_if(packs.begin(), packs.end(), [&](const json& item) {
+                return key(item.value("type", ""), item.value("name", "")) == id;
+            });
+            if (found == packs.end()) {
+                packs.push_back(std::move(pack));
+                continue;
+            }
+            (*found)["exists"] = found->value("exists", false) || pack.value("exists", false);
+            auto& files        = (*found)["files"];
+            for (auto& file : pack.value("files", json::array())) {
+                files.push_back(std::move(file));
+            }
+        }
+        merged["active"] = page.value("active", json::object()); // 以最后一页为准
+        merged["cache"]  = page.value("cache", json::object());  // agent 的计数是累计值
+    }
+    if (next.is_null()) {
+        request.erase("cursor");
+        return false;
+    }
+    if (request.contains("cursor") && request["cursor"] == next) {
+        return makeError(ErrorCode::protocol_error, "sync.manifest returned the same page twice");
+    }
+    request["cursor"] = std::move(next);
+    return true;
 }
 
 json activePacks(const std::vector<ModPack>& packs, const std::string& world) {

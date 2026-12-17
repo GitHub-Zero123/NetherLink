@@ -93,6 +93,7 @@ struct Fixture {
     fs::path                    external;
     nl::test::DaemonFixture     daemon;
     std::unique_ptr<StorePhone> phone;
+    std::size_t                 pageBytes = nl::host::kManifestPageBytes; // sync.manifest 每页的预算
 
     Fixture() {
         root     = fs::temp_directory_path() / ("nl-sync-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -133,16 +134,24 @@ struct Fixture {
         nl::host::SyncPlan plan;
         json               upload;
         json               committed;
+        std::size_t        pages = 0; // sync.manifest 的页数
     };
 
-    // 按 nlk sync 的顺序：清单 → 差异 → 一次上传 → 删除 → 提交
+    // 按 nlk sync 的顺序：清单（按页）→ 差异 → 一次上传 → 删除 → 提交
     Outcome sync(const std::string& world = "netherlink_test", nl::HashCache* cache = nullptr, const fs::path& dir = {}) {
         Outcome outcome;
         auto    packs = nl::host::scanModDir(dir.empty() ? mod : dir, cache);
         CHECK(packs.ok());
-        auto remote = call("sync.manifest", nl::host::manifestRequest(packs.value(), world));
-        CHECK(remote.ok());
-        outcome.plan = nl::host::planSync(packs.value(), remote.value());
+        auto request = nl::host::manifestRequest(packs.value(), world, pageBytes);
+        json remote;
+        for (bool more = true; more && outcome.pages < 1000; ++outcome.pages) {
+            auto page = call("sync.manifest", request);
+            CHECK(page.ok());
+            auto merged = page.ok() ? nl::host::mergeManifestPage(remote, page.value(), request) : nl::Result<bool>(false);
+            CHECK(merged.ok());
+            more = merged.ok() && merged.value();
+        }
+        outcome.plan = nl::host::planSync(packs.value(), remote);
         json files   = json::array();
         for (std::size_t index = 0; index < outcome.plan.packs.size(); ++index) {
             const auto& pack = packs.value()[index];
@@ -256,6 +265,79 @@ void fullSyncThenIncremental() {
     CHECK(dropped.committed["removed"].size() == 1);
     CHECK(!fs::exists(fixture.resource(kRp)));
     CHECK(fs::exists(fixture.behavior(kBp)));
+}
+
+// 清单分页：文件多时 sync.manifest 的一次回复超过单个 mux 帧（1 MiB）发不出去，nlk 按页取再合并
+void manifestPages() {
+    Fixture fixture;
+    for (int index = 0; index < 60; ++index) {
+        writeFile(fixture.mod / "BP" / "scripts" / ("m" + std::to_string(index) + ".py"), "x = " + std::to_string(index) + "\n");
+    }
+    fixture.pageBytes = 600; // 每页只放几条：两个包都跨页
+    const auto first  = fixture.sync();
+    CHECK(first.plan.uploadFiles == 106 && first.pages == 1); // 手机上还没有文件：清单是空的
+    const auto again = fixture.sync(); // 分页取回的清单完整：没有多传，也没有误删
+    CHECK(again.plan.uploadFiles == 0 && again.plan.removeFiles == 0 && again.plan.reload == "none");
+    CHECK(again.pages > 10);
+
+    // 不带 page_bytes（旧版 nlk 的请求）：一次返回全部，没有 next
+    auto packs = nl::host::scanModDir(fixture.mod);
+    CHECK(packs.ok());
+    auto whole = fixture.call("sync.manifest", nl::host::manifestRequest(packs.value(), "netherlink_test", 0));
+    CHECK(whole.ok() && !whole.value().contains("next") && whole.value()["packs"].size() == 2);
+
+    // 分页：每页的文件条目不超过预算（每页至少一条），合并后与一次返回的相同
+    auto        request = nl::host::manifestRequest(packs.value(), "netherlink_test", 600);
+    json        merged;
+    std::size_t pages = 0;
+    for (bool more = true; more && pages < 1000; ++pages) {
+        auto page = fixture.call("sync.manifest", request);
+        CHECK(page.ok());
+        if (!page.ok()) {
+            break;
+        }
+        std::size_t bytes = 0;
+        std::size_t files = 0;
+        for (const auto& pack : page.value()["packs"]) {
+            for (const auto& file : pack["files"]) {
+                bytes += file.dump().size() + 1;
+                ++files;
+            }
+        }
+        CHECK(files == 1 || (files > 1 && bytes <= 600));
+        auto next = nl::host::mergeManifestPage(merged, page.value(), request);
+        CHECK(next.ok());
+        more = next.ok() && next.value();
+    }
+    CHECK(pages == again.pages);
+    CHECK(merged["packs"] == whole.value()["packs"]);
+    CHECK(merged["active"] == whole.value()["active"]);
+    CHECK(!request.contains("cursor"));
+
+    // 后面的页从第一页的扫描结果里取；结果已经丢掉时（例如 agent 重启）按 cursor 重新扫描，内容相同
+    auto pageOne = nl::host::manifestRequest(packs.value(), "netherlink_test", 600);
+    auto one     = fixture.call("sync.manifest", pageOne);
+    CHECK(one.ok() && one.value().contains("next"));
+    auto pageTwo      = pageOne;
+    pageTwo["cursor"] = one.ok() ? one.value()["next"] : json();
+    auto cached       = fixture.call("sync.manifest", pageTwo);
+    CHECK(fixture.call("sync.manifest", nl::host::manifestRequest(packs.value(), "netherlink_test", 0)).ok()); // 换了请求
+    auto rescanned = fixture.call("sync.manifest", pageTwo);
+    CHECK(cached.ok() && rescanned.ok() && cached.value()["packs"] == rescanned.value()["packs"]);
+    CHECK(cached.ok() && rescanned.ok() && cached.value()["next"] == rescanned.value()["next"]);
+
+    // 旧版 agent 不认识分页参数：第一页就是全部，合并后直接结束
+    auto oldAgent = nl::host::manifestRequest(packs.value(), "netherlink_test");
+    json single;
+    auto done = nl::host::mergeManifestPage(single, whole.value(), oldAgent);
+    CHECK(done.ok() && !done.value() && single == whole.value() && !oldAgent.contains("cursor"));
+
+    // next 没有前进：报错，不会一直请求下去
+    json stuck = whole.value();
+    stuck["next"] = {{"pack", 0}, {"after", "a"}};
+    json repeat{{"cursor", stuck["next"]}};
+    json ignored;
+    CHECK(!nl::host::mergeManifestPage(ignored, stuck, repeat).ok());
 }
 
 void packsBelongToWorlds() {
@@ -494,6 +576,7 @@ int main() {
     scanFindsPacks();
     moduleNames();
     fullSyncThenIncremental();
+    manifestPages();
     packsBelongToWorlds();
     cacheForgetsDeletedFiles();
     phoneRejectsBadUploads();

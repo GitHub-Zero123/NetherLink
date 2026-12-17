@@ -1263,15 +1263,27 @@ Result<CommandOutcome> syncToDevice(Context& context, const std::string& device,
         data["world_created"] = configured.result.value("created", false);
     }
 
-    const auto started = std::chrono::steady_clock::now();
-    const auto remote  = deviceCall(daemon.value(), device, "sync.manifest", host::manifestRequest(packs.value(), world), 60s);
-    if (wantsPairing(remote)) {
-        return needsPairing(daemon.value(), request.rerun);
+    // 清单按页取：文件多时一次回复放不下（单帧 1 MiB）。旧版 agent 不认识分页参数，第一页就是全部
+    const auto  started  = std::chrono::steady_clock::now();
+    auto        manifest = host::manifestRequest(packs.value(), world);
+    json        remote   = nullptr;
+    std::size_t requests = 0;
+    for (bool more = true; more;) {
+        const auto page = deviceCall(daemon.value(), device, "sync.manifest", manifest, 60s);
+        ++requests;
+        if (wantsPairing(page)) {
+            return needsPairing(daemon.value(), request.rerun);
+        }
+        if (!page.ok) {
+            return failed(page);
+        }
+        auto merged = host::mergeManifestPage(remote, page.result, manifest);
+        if (!merged) {
+            return std::move(merged).error();
+        }
+        more = merged.value();
     }
-    if (!remote.ok) {
-        return failed(remote);
-    }
-    const auto plan = host::planSync(packs.value(), remote.result);
+    const auto plan = host::planSync(packs.value(), remote);
     data.update(host::toJson(plan));
     json dirs = json::array();
     for (const auto& dir : request.dirs) {
@@ -1280,7 +1292,7 @@ Result<CommandOutcome> syncToDevice(Context& context, const std::string& device,
     }
     data["dirs"]  = std::move(dirs);
     data["world"] = world;
-    data["cache"] = {{"local_hits", cache.hits()}, {"local_misses", cache.misses()}, {"device", remote.result.value("cache", json::object())}};
+    data["cache"] = {{"local_hits", cache.hits()}, {"local_misses", cache.misses()}, {"device", remote.value("cache", json::object())}};
     if (request.project != nullptr) {
         data["project"] = request.project->toJson();
     }
@@ -1292,8 +1304,7 @@ Result<CommandOutcome> syncToDevice(Context& context, const std::string& device,
     }
 
     // 上传：daemon 读本地文件，经数据通道一次发完全部变更文件（不走 base64、不逐个等回复）
-    std::size_t requests = 1; // sync.manifest
-    json        files    = json::array();
+    json files = json::array();
     for (std::size_t index = 0; index < plan.packs.size(); ++index) {
         const auto& pack = packs.value()[index];
         for (const auto& file : plan.packs[index].upload) {

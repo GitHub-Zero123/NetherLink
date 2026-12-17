@@ -30,9 +30,21 @@ struct ModPack {
 // 同一个目录给了两次只算一次；不同目录里出现同一个 uuid 的包时报错（否则一个会覆盖另一个）。
 [[nodiscard]] Result<std::vector<ModPack>> scanModDirs(const std::vector<std::filesystem::path>& dirs, HashCache* cache = nullptr);
 
+// sync.manifest 每页文件条目的字节预算。回复只能作为一个 mux 帧发出（最多 1 MiB），文件多时一次放不下。
+inline constexpr std::size_t kManifestPageBytes = 256U * 1024U;
+
 // 发给手机 sync.manifest 的参数，以及同步完成后 sync.commit 的参数（这个存档启用的包 = 这次同步的全部包）。
-[[nodiscard]] nlohmann::json manifestRequest(const std::vector<ModPack>& packs, const std::string& world);
+// pageBytes 非 0 时按页请求清单；不认识分页参数的旧版 agent 一次返回全部，结果里没有 next。
+[[nodiscard]] nlohmann::json manifestRequest(
+    const std::vector<ModPack>& packs,
+    const std::string&          world,
+    std::size_t                 pageBytes = kManifestPageBytes
+);
 [[nodiscard]] nlohmann::json activePacks(const std::vector<ModPack>& packs, const std::string& world);
+
+// 把 sync.manifest 的一页结果并入 merged（第一页时 merged 为 null），同一个包的文件按页拼接。
+// 还有下一页时返回 true，并把结果里的 next 作为 cursor 写进 request；next 没有前进时报错，避免死循环。
+[[nodiscard]] Result<bool> mergeManifestPage(nlohmann::json& merged, nlohmann::json page, nlohmann::json& request);
 
 // 行为包内 .py 的相对路径 → 模块名（a/b.py → a.b，a/__init__.py → a）；不是 .py 时返回空。
 [[nodiscard]] std::string pythonModuleName(std::string_view path);
