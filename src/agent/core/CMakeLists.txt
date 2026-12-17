@@ -13,4 +13,4 @@ netherlink_target_defaults(nl_agent_core)
 target_include_directories(nl_agent_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nl_agent_core PUBLIC NetherLink::common NetherLink::proto NetherLink::link NetherLink::json NetherLink::asio)
 # Safaia（MCDevLink）只在 safaia_bridge.cpp 内部使用，不暴露给链接方
-target_link_libraries(nl_agent_core PRIVATE MCDevLink::MCDevLink NetherLink::zstd)
+target_link_libraries(nl_agent_core PRIVATE MCDevLink::MCDevLink NetherLink::zstd_decoder)

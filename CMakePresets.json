@@ -39,7 +39,8 @@
             "displayName": "x64 MSVC Release",
             "inherits": "windows-msvc-base",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_CXX_FLAGS_RELEASE": "/O1 /Ob1 /Gw /DNDEBUG"
             }
         },
         {

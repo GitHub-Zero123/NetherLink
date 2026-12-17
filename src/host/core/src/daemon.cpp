@@ -162,6 +162,7 @@ private:
     static constexpr std::size_t kFrameBytes = 64U * 1024U;  // 每个 DATA 帧
     static constexpr std::size_t kReadBytes  = 256U * 1024U; // 每次从文件读多少交给压缩
     static constexpr int         kZstdLevel  = 3;            // 默认级别：速度与压缩率的平衡点，已压缩的 ogg/png 会被原样存入
+    static_assert(kZstdLevel <= 3, "Review the trimmed zstd strategies in third_party/zstd before raising the level");
 
     void pump() {
         while (!done_ && !sentAll_) {

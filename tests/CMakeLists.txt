@@ -32,6 +32,8 @@ if(TARGET nl_cli)
     if(Python3_Interpreter_FOUND)
         add_test(NAME netherlink.automation_runtime
                  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/automation_tests.py")
+        add_test(NAME netherlink.release_package
+                 COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/package_tests.py")
     endif()
     netherlink_add_test(cli_tests cli_tests.cpp)
     target_include_directories(cli_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/host/cli/src")

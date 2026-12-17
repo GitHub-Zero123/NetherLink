@@ -103,21 +103,25 @@ dependencies {
 
 // ---- 扫码解码器：单独编译成 assets/scanner/classes.dex（说明见 scanner/build.gradle.kts） ----
 val scannerAssets = layout.buildDirectory.dir("generated/scanner/assets")
-val scannerDex = tasks.register<Exec>("scannerDex") {
+val scannerDex = tasks.register<JavaExec>("scannerDex") {
     val scanner = project(":scanner")
     val jar = scanner.tasks.named<Jar>("jar")
     val runtime = scanner.configurations.named("runtimeClasspath")
+    val rules = scanner.file("proguard-rules.pro")
+    val platform = android.sdkDirectory.resolve("platforms/android-${android.compileSdk}/android.jar")
     dependsOn(jar)
-    inputs.files(jar.map { it.archiveFile }, runtime)
+    inputs.files(jar.flatMap { it.archiveFile }, runtime, rules, platform)
     outputs.dir(scannerAssets)
     val output = scannerAssets.get().dir("scanner").asFile
-    val d8 = android.sdkDirectory.resolve("build-tools/${android.buildToolsVersion}/" +
-            if (System.getProperty("os.name").lowercase().contains("windows")) "d8.bat" else "d8")
+    // 主 APK 的 R8 看不到 assets 内的独立 dex，因此在打包前单独裁剪它。
+    classpath(android.sdkDirectory.resolve("build-tools/${android.buildToolsVersion}/lib/d8.jar"))
+    mainClass.set("com.android.tools.r8.R8")
     doFirst {
         output.deleteRecursively()
         output.mkdirs()
-        commandLine(listOf(d8.absolutePath, "--release", "--min-api", "28", "--output", output.absolutePath,
-                jar.get().archiveFile.get().asFile.absolutePath) + runtime.get().files.map { it.absolutePath })
+        args("--release", "--min-api", "28", "--no-data-resources", "--lib", platform,
+                "--pg-conf", rules, "--output", output, jar.get().archiveFile.get().asFile)
+        args(runtime.get().files)
     }
 }
 android.sourceSets.getByName("main").assets.srcDir(scannerAssets)

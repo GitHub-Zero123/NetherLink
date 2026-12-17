@@ -4,18 +4,55 @@
 # 用途：Mod 上传流的压缩（PC 的 daemon 压缩，手机的 agent 解压），见 docs/design.md §10。
 enable_language(C)
 
-file(GLOB NETHERLINK_ZSTD_SOURCES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/lib/common/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/lib/compress/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/lib/decompress/*.c"
+# 只编译调用方需要的方向；主机端同步测试同时链接两端，共用熵编码和校验实现。
+add_library(netherlink_zstd_common STATIC EXCLUDE_FROM_ALL
+    lib/common/entropy_common.c
+    lib/common/error_private.c
+    lib/common/fse_decompress.c
+    lib/common/xxhash.c
+    lib/common/zstd_common.c
 )
-add_library(netherlink_zstd STATIC ${NETHERLINK_ZSTD_SOURCES})
-add_library(NetherLink::zstd ALIAS netherlink_zstd)
-target_include_directories(netherlink_zstd SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lib")
-# 不用汇编版 Huffman 解码（只有 x86_64 的 .S，且 MSVC 不支持）；单线程
-target_compile_definitions(netherlink_zstd PRIVATE ZSTD_DISABLE_ASM)
-# Debug 构建也优化 zstd 本身：-O0 下压缩与解压慢一个数量级（MSVC 的 /O2 与 Debug 的 /RTC1 冲突，保持默认）
-if(NOT MSVC)
-    target_compile_options(netherlink_zstd PRIVATE -O2)
-endif()
-set_target_properties(netherlink_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(netherlink_zstd_common SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lib")
+
+add_library(netherlink_zstd_encoder STATIC EXCLUDE_FROM_ALL
+    lib/compress/fse_compress.c
+    lib/compress/hist.c
+    lib/compress/huf_compress.c
+    lib/compress/zstd_compress.c
+    lib/compress/zstd_compress_literals.c
+    lib/compress/zstd_compress_sequences.c
+    lib/compress/zstd_compress_superblock.c
+    lib/compress/zstd_double_fast.c
+    lib/compress/zstd_fast.c
+    lib/compress/zstd_ldm.c
+    lib/compress/zstd_preSplit.c
+)
+add_library(NetherLink::zstd_encoder ALIAS netherlink_zstd_encoder)
+target_link_libraries(netherlink_zstd_encoder PUBLIC netherlink_zstd_common)
+# daemon.cpp 的 kZstdLevel 固定为 3。1.5.7 的 clevels.h 在所有输入长度下均选 dfast。
+target_compile_definitions(netherlink_zstd_encoder PRIVATE
+    ZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR
+    ZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR
+    ZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR
+    ZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR
+    ZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR
+    ZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR
+)
+
+add_library(netherlink_zstd_decoder STATIC EXCLUDE_FROM_ALL
+    lib/decompress/huf_decompress.c
+    lib/decompress/zstd_ddict.c
+    lib/decompress/zstd_decompress.c
+    lib/decompress/zstd_decompress_block.c
+)
+add_library(NetherLink::zstd_decoder ALIAS netherlink_zstd_decoder)
+target_link_libraries(netherlink_zstd_decoder PUBLIC netherlink_zstd_common)
+
+foreach(target IN ITEMS netherlink_zstd_common netherlink_zstd_encoder netherlink_zstd_decoder)
+    target_compile_definitions(${target} PRIVATE ZSTD_DISABLE_ASM)
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Windows Release 保持 C 编译器的 /O2，只有 C++ 按体积优化。
+    if(NOT MSVC)
+        target_compile_options(${target} PRIVATE -O2)
+    endif()
+endforeach()

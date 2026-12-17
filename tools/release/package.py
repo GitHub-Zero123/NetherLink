@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """构建并打包 NetherLink 发布包：dist/NetherLink-<版本>-win64.zip。
 
-    python tools/release/package.py [--vcvars "<vcvars64.bat>"] [--java-home <JDK 17>] [--skip-build] [--allow-debug-signing]
+    python tools/release/package.py [--vcvars "<vcvars64.bat>"] [--java-home <JDK 17>] [--output-dir dist] [--skip-build] [--allow-debug-signing]
 
 包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
 使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档及示例、licenses/（第三方许可证）。
@@ -73,7 +73,7 @@ def build_apk(java_home):
     env = dict(os.environ)
     if java_home:
         env['JAVA_HOME'] = java_home
-    run(['cmd', '/c', 'gradlew.bat', 'assembleRelease'], cwd=os.path.join(ROOT, 'android'), env=env)
+    run(['cmd', '/c', 'gradlew.bat', ':app:assembleRelease'], cwd=os.path.join(ROOT, 'android'), env=env)
 
 
 def signer_of(apk):
@@ -96,10 +96,43 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def release_files(ver, nlk, apk):
+    # 包内路径是白名单，不遍历构建目录、文档目录或上次解压留下的文件。
+    return {
+        'nlk.exe': nlk,
+        'NetherLink-%s.apk' % ver: apk,
+        '使用教程.md': os.path.join(ROOT, 'docs', '使用教程.md'),
+        'AI使用说明.md': os.path.join(ROOT, 'docs', 'agents.md'),
+        '更新日志.md': os.path.join(ROOT, 'CHANGELOG.md'),
+        'docs/automation.md': os.path.join(ROOT, 'docs', 'automation.md'),
+        'tools/dev/scenarios/qupvz-levels.json': os.path.join(ROOT, 'tools', 'dev', 'scenarios', 'qupvz-levels.json'),
+        'licenses/THIRD_PARTY_NOTICES.md': os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
+        'licenses/zstd-LICENSE.txt': os.path.join(ROOT, 'third_party', 'zstd', 'LICENSE'),
+        'licenses/zxing-Apache-2.0.txt': os.path.join(ROOT, 'third_party', 'licenses', 'Apache-2.0.txt'),
+        'licenses/asio-LICENSE_1_0.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'asio', 'LICENSE_1_0.txt'),
+        'licenses/nlohmann-json-LICENSE.MIT.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'nlohmann', 'LICENSE.MIT'),
+    }
+
+
+def package_files(dist, name, files):
+    stage = os.path.join(dist, name)
+    for relative, source in files.items():
+        target = os.path.join(stage, relative)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy2(source, target)
+
+    archive = os.path.join(dist, name + '.zip')
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for relative in sorted(files):
+            z.write(os.path.join(stage, relative), name + '/' + relative)
+    return archive
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--vcvars', help='vcvars64.bat, when not running from an x64 Native Tools prompt')
     parser.add_argument('--java-home', help='JDK 17 for Gradle (default: JAVA_HOME)')
+    parser.add_argument('--output-dir', default=os.path.join(ROOT, 'dist'), help='Package directory (default: dist)')
     parser.add_argument('--skip-build', action='store_true', help='package the existing build outputs')
     parser.add_argument('--allow-debug-signing', action='store_true', help='package a debug-signed APK as a test build')
     args = parser.parse_args()
@@ -122,39 +155,9 @@ def main():
              '(see android/app/build.gradle.kts), or pass --allow-debug-signing for a test build' % dn)
 
     name = 'NetherLink-%s-win64%s' % (ver, '-debugsigned' if debug_signed else '')
-    dist = os.path.join(ROOT, 'dist')
+    dist = os.path.abspath(args.output_dir)
     stage = os.path.join(dist, name)
-    shutil.rmtree(stage, ignore_errors=True)
-    os.makedirs(os.path.join(stage, 'licenses'))
-
-    shutil.copy2(nlk, os.path.join(stage, 'nlk.exe'))
-    shutil.copy2(apk, os.path.join(stage, 'NetherLink-%s.apk' % ver))
-    shutil.copy2(os.path.join(ROOT, 'docs', '使用教程.md'), os.path.join(stage, '使用教程.md'))
-    shutil.copy2(os.path.join(ROOT, 'docs', 'agents.md'), os.path.join(stage, 'AI使用说明.md'))
-    shutil.copy2(os.path.join(ROOT, 'CHANGELOG.md'), os.path.join(stage, '更新日志.md'))
-    # 保持文档与示例的相对路径，离线解压后链接和命令仍然可用。
-    for relative in ('docs/automation.md', 'tools/dev/scenarios/qupvz-levels.json'):
-        target = os.path.join(stage, relative)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        shutil.copy2(os.path.join(ROOT, relative), target)
-    licenses = {
-        'THIRD_PARTY_NOTICES.md': os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
-        'zstd-LICENSE.txt': os.path.join(ROOT, 'third_party', 'zstd', 'LICENSE'),
-        'zxing-Apache-2.0.txt': os.path.join(ROOT, 'third_party', 'licenses', 'Apache-2.0.txt'),
-        'asio-LICENSE_1_0.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'asio', 'LICENSE_1_0.txt'),
-        'nlohmann-json-LICENSE.MIT.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'nlohmann', 'LICENSE.MIT'),
-    }
-    for target, source in licenses.items():
-        shutil.copy2(source, os.path.join(stage, 'licenses', target))
-
-    archive = os.path.join(dist, name + '.zip')
-    if os.path.exists(archive):
-        os.remove(archive)
-    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for folder, _, files in os.walk(stage):
-            for file in sorted(files):
-                path = os.path.join(folder, file)
-                z.write(path, os.path.relpath(path, dist))
+    archive = package_files(dist, name, release_files(ver, nlk, apk))
 
     sums = os.path.join(dist, 'SHA256SUMS.txt')
     with open(sums, 'w', encoding='utf-8') as f:

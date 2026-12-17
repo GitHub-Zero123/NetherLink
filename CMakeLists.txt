@@ -55,7 +55,8 @@ add_subdirectory(third_party/zstd)
 add_subdirectory(src/common)
 add_subdirectory(src/proto)
 add_subdirectory(src/link)
-add_subdirectory(src/agent/core)
+# 只在 Android 目标或主机端测试依赖它时才构建，不让纯 CLI 构建带上游戏运行时。
+add_subdirectory(src/agent/core EXCLUDE_FROM_ALL)
 
 if(NETHERLINK_SIDE STREQUAL "host")
     add_subdirectory(src/host/core)
