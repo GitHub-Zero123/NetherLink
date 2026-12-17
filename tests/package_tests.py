@@ -20,12 +20,12 @@ class ReleasePackageTests(unittest.TestCase):
                 name = 'NetherLink-0.0.0-macos-' + arch
                 archive = package.package_files(tmp, name, package.release_files('0.0.0', binary))
                 with zipfile.ZipFile(archive) as z:
-                    info = z.getinfo(name + '/nlk')
+                    info = z.getinfo('nlk')
                     self.assertEqual(info.create_system, 3)
                     self.assertEqual((info.external_attr >> 16) & 0o777, 0o755)
                     self.assertEqual(z.read(info), binary.read_bytes())
                     self.assertFalse(any(p.endswith(('.exe', '.apk')) for p in z.namelist()))
-                    self.assertEqual(z.read(name + '/使用教程.md'),
+                    self.assertEqual(z.read('使用教程.md'),
                                      (Path(package.ROOT) / 'docs/macos.md').read_bytes())
 
     def test_only_declared_files_ship(self):
@@ -43,12 +43,14 @@ class ReleasePackageTests(unittest.TestCase):
             archive = package.package_files(tmp, name, files)
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
-                self.assertCountEqual(z.namelist(), [name + '/' + path for path in files])
-                self.assertEqual(z.read(name + '/nlk.exe'), b'cli')
-                self.assertEqual(z.read(name + '/NetherLink-0.0.0.apk'), b'apk')
-                self.assertIn(name + '/licenses/zstd-LICENSE.txt', z.namelist())
-                self.assertIn(name + '/licenses/zxing-Apache-2.0.txt', z.namelist())
-                self.assertIn(name + '/更新日志.md', z.namelist())
+                # 文件在 zip 根目录，不再套一层包名文件夹（解压时不会出现 <包名>\<包名>\）
+                self.assertCountEqual(z.namelist(), list(files))
+                self.assertFalse(any(p.startswith(name + '/') for p in z.namelist()))
+                self.assertEqual(z.read('nlk.exe'), b'cli')
+                self.assertEqual(z.read('NetherLink-0.0.0.apk'), b'apk')
+                self.assertIn('licenses/zstd-LICENSE.txt', z.namelist())
+                self.assertIn('licenses/zxing-Apache-2.0.txt', z.namelist())
+                self.assertIn('更新日志.md', z.namelist())
             self.assertTrue((stage / 'debug.log').exists())
 
 

@@ -141,19 +141,21 @@ def package_files(dist, name, files):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copy2(source, target)
 
+    # 文件直接放在 zip 根目录：Windows 的"全部解压缩"、WinRAR 等"解压到 <zip 名>\"会先按包名建文件夹，
+    # 包里再套一层同名文件夹就成了 <包名>\<包名>\nlk.exe。dist/<包名>/ 只是本地的展开副本。
     archive = os.path.join(dist, name + '.zip')
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for relative in sorted(files):
             path = os.path.join(stage, relative)
             if relative == 'nlk':
                 # Windows 交叉打包也要保留可执行位；不能依赖宿主的文件模式。
-                info = zipfile.ZipInfo.from_file(path, name + '/' + relative)
+                info = zipfile.ZipInfo.from_file(path, relative)
                 info.create_system = 3
                 info.external_attr = 0o100755 << 16
                 with open(path, 'rb') as binary:
                     z.writestr(info, binary.read(), zipfile.ZIP_DEFLATED, compresslevel=9)
             else:
-                z.write(path, name + '/' + relative)
+                z.write(path, relative)
     return archive
 
 

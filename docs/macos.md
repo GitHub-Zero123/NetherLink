@@ -6,7 +6,7 @@ Mac 运行命令行工具和本地后台服务，游戏与 NetherLink APK 仍在
 
 - 目标系统 macOS 14 或更高。Apple Silicon 选择 `macos-arm64`，Intel 选择 `macos-x86_64`。可用 `uname -m` 查看当前终端的架构。
 - 目前提供开发测试构建，未经 Apple Developer ID 签名及公证。优先使用从可信源码构建的程序。若系统拦截下载的二进制，请改用源码构建，不要全局关闭系统安全检查。
-- 解压后进入含 `nlk` 的目录，使用 `./nlk`。若要供其他项目或 AI 助手使用，可将它安装到自己的 PATH 中（保留文件名 `nlk`）。脚本和工作目录有空格时使用双引号。
+- zip 里的文件直接在根目录。访达双击解压会自动建一个同名文件夹；在终端里请指定目录，例如 `unzip NetherLink-<版本>-macos-arm64.zip -d NetherLink`，再进入该目录使用 `./nlk`。若要供其他项目或 AI 助手使用，可将它安装到自己的 PATH 中（保留文件名 `nlk`）。脚本和工作目录有空格时使用双引号。
 
 ```sh
 ./nlk version
