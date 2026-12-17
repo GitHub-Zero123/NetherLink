@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -24,6 +25,8 @@ import dev.netherlink.runtime.DevRuntime;
  */
 public final class GameLauncher {
     private static final String GAME_PROCESS_SUFFIX = ":game";
+    private static final long GAME_EXIT_TIMEOUT_MS = 5_000;
+    private static final long GAME_EXIT_POLL_MS = 50;
 
     /** 启动请求。字段都可为空，空值使用默认。 */
     public static final class Request {
@@ -87,7 +90,11 @@ public final class GameLauncher {
                 return failure("internal_error", "agent 运行时接入点未能启动");
             }
 
-            killGameProcess(context);
+            // 先等旧的游戏进程真正退出再启动：killProcess 是异步的，旧进程还在时它的 MainActivity（singleTop）仍在栈顶，
+            // 新的启动会交给它（START_DELIVERED_TO_TOP），随后旧进程退出，新的 :game 进程不会启动
+            if (!killGameProcessAndWait(context, GAME_EXIT_TIMEOUT_MS)) {
+                return failure("timeout", "旧的游戏进程在 " + GAME_EXIT_TIMEOUT_MS / 1000 + " 秒内没有退出，没有启动新的游戏；请稍后重试");
+            }
 
             String sessionId = "s-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
             File sessionDir = new File(context.getExternalFilesDir("sessions"), sessionId);
@@ -168,6 +175,22 @@ public final class GameLauncher {
                 Process.killProcess(process.pid);
             }
         }
+    }
+
+    /**
+     * 结束游戏进程并等它退出（findGamePid 返回 0），每 50 ms 查一次，最多等 timeoutMs。
+     * 没有游戏进程时立即返回 true；超时返回 false。在调用线程上同步等待，通常只需约 100 ms。
+     */
+    static boolean killGameProcessAndWait(Context context, long timeoutMs) {
+        killGameProcess(context);
+        long deadline = SystemClock.uptimeMillis() + timeoutMs;
+        while (findGamePid(context) != 0) {
+            if (SystemClock.uptimeMillis() >= deadline) {
+                return false;
+            }
+            SystemClock.sleep(GAME_EXIT_POLL_MS);
+        }
+        return true;
     }
 
     private static JSONObject failure(String code, String message) {
