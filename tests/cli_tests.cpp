@@ -129,6 +129,8 @@ void usageErrorsAreJsonWhenRequested() {
     CHECK(runCli({"--json", "sync", "--config", "no_such_config.json"}).exitCode == 2);
     CHECK(runCli({"--json", "launch", "--set", "reset_world=true"}).exitCode == 2); // 当前目录没有 .mcdev.json
     CHECK(runCli({"--json", "launch", "--project", "no_such_project_dir"}).exitCode == 2);
+    CHECK(runCli({"--json", "pair", "--timeout", "10"}).exitCode == 2);
+    CHECK(runCli({"--json", "pair", "--wait", "--timeout", "0"}).exitCode == 2);
 }
 
 void plannedCommandsReportNotImplemented() {
@@ -155,6 +157,7 @@ void schemaDescribesEverything() {
     CHECK(available.at("schema"));
     CHECK(available.at("guide"));
     CHECK(available.at("launch"));
+    CHECK(available.at("pair"));
     CHECK(available.at("exec"));
     CHECK(available.at("reload"));
     CHECK(available.at("sync"));

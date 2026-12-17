@@ -13,6 +13,7 @@ namespace nl::cli {
 struct DaemonConnection {
     std::filesystem::path home;
     host::DaemonInfo      info;
+    bool                  ephemeral = false; // 宿主作业禁止脱离且会在命令结束时杀死子进程
 };
 
 // nlk 的数据目录（NLK_HOME 或平台默认目录）：daemon 信息、凭据、同步缓存。
@@ -26,6 +27,9 @@ struct DaemonConnection {
     const DaemonConnection& daemon, const std::string& method, const nlohmann::json& params,
     std::chrono::milliseconds timeout
 );
+
+// 若当前连接指向无法脱离宿主作业的临时 daemon，发送 daemon.stop 并等待其优雅退出。
+void stopEphemeralDaemon(const DaemonConnection& daemon);
 
 // `nlk daemon run`：在当前进程中运行 daemon，直到被停止。返回进程退出码。
 int runDaemonForeground(const Context& context, std::ostream& out, std::ostream& err);
