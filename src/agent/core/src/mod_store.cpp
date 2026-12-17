@@ -2,10 +2,12 @@
 
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/common/file_tree.hpp"
+#include "netherlink/proto/mux_frame.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -21,6 +23,8 @@ namespace fs = std::filesystem;
 using json   = nlohmann::json;
 
 constexpr std::string_view kPartSuffix = ".nlpart"; // 正在接收的文件，校验通过后改名为正式文件名
+// sync.manifest 一页里文件条目的上限：回复只能作为一个 mux 帧发出（最多 1 MiB），留出包信息与启用列表的余量
+constexpr std::size_t kMaxManifestPageBytes = proto::kMaxMuxPayload / 2;
 
 bool isWorldId(const std::string_view id) {
     if (id.empty() || id.size() > 64 || id.front() == '.') {
@@ -98,39 +102,81 @@ public:
 
     // ---- sync ----------------------------------------------------------------
 
+    // 分页（可选）：请求带 page_bytes 时，一页只放约这么多字节的文件条目（至少一条），还有剩余时结果带 next，
+    // 下一页把它原样作为 cursor 发回。不带 page_bytes 时一次返回全部（旧版 nlk 的用法）。
+    // 第一页扫描全部包并记下结果，后面的页从记下的结果里取，不再重新扫描；
+    // 记录丢失时（例如 agent 重启）按 cursor 重新扫描。
     Result<json> manifest(const json& params) {
         auto world = worldParam(params);
         if (!world) {
             return std::move(world).error();
         }
-        loadCache();
-        json packs = json::array();
-        for (const auto& pack : params.value("packs", json::array())) {
-            auto dir = packDir(pack);
-            if (!dir) {
-                return std::move(dir).error();
+        const auto requested = params.value("page_bytes", std::uint64_t{0});
+        const auto pageBytes = static_cast<std::size_t>(std::min<std::uint64_t>(requested, kMaxManifestPageBytes));
+        const auto cursor    = params.value("cursor", json::object());
+        const auto first     = cursor.value("pack", std::size_t{0});
+        const auto after     = cursor.value("after", std::string());
+        const auto requests  = params.value("packs", json::array());
+        const auto key       = world.value() + '\n' + requests.dump();
+        if (!params.contains("cursor") || !manifestScan_ || manifestScan_->key != key) {
+            loadCache();
+            ManifestScan scan{key, {}};
+            for (const auto& pack : requests) {
+                auto dir = packDir(pack);
+                if (!dir) {
+                    return std::move(dir).error();
+                }
+                std::error_code error;
+                const bool      exists = fs::is_directory(dir.value(), error);
+                auto files = scanFileTree(dir.value(), [](std::string_view, const std::string_view name, const bool directory) {
+                    return !directory && name.ends_with(kPartSuffix);
+                }, &cache_);
+                if (!files) {
+                    return std::move(files).error();
+                }
+                scan.packs.push_back({exists, std::move(files).value()});
             }
-            std::error_code error;
-            const bool      exists = fs::is_directory(dir.value(), error);
-            auto files = scanFileTree(dir.value(), [](std::string_view, const std::string_view name, const bool directory) {
-                return !directory && name.ends_with(kPartSuffix);
-            }, &cache_);
-            if (!files) {
-                return std::move(files).error();
-            }
-            json list = json::array();
-            for (const auto& file : files.value()) {
-                list.push_back({{"path", file.path}, {"size", file.size}, {"hash", file.hash}});
-            }
-            packs.push_back({{"type", pack.value("type", "")}, {"name", pack.value("name", "")}, {"exists", exists}, {"files", std::move(list)}});
+            (void)cache_.save(cacheFile());
+            manifestScan_ = std::move(scan);
         }
-        (void)cache_.save(cacheFile());
+
+        json        packs = json::array();
+        json        next;
+        std::size_t used = 0;
+        for (std::size_t index = first; index < requests.size() && next.is_null(); ++index) {
+            const auto& [exists, files] = manifestScan_->packs[index];
+            json list = json::array();
+            for (const auto& file : files) {
+                if (index == first && !after.empty() && file.path <= after) {
+                    continue; // 上一页已经给过（文件按路径排序）
+                }
+                json       entry{{"path", file.path}, {"size", file.size}, {"hash", file.hash}};
+                const auto size = entry.dump().size() + 1;
+                if (pageBytes > 0 && used > 0 && used + size > pageBytes) {
+                    next = {{"pack", index}, {"after", list.empty() ? std::string() : list.back().value("path", "")}};
+                    break;
+                }
+                used += size;
+                list.push_back(std::move(entry));
+            }
+            if (next.is_null() || !list.empty()) {
+                const auto& pack = requests[index];
+                packs.push_back({{"type", pack.value("type", "")}, {"name", pack.value("name", "")}, {"exists", exists}, {"files", std::move(list)}});
+            }
+        }
+        if (next.is_null()) {
+            manifestScan_.reset(); // 最后一页
+        }
         const auto config = readWorld(world.value());
-        return json{
+        json result{
             {"packs", std::move(packs)},
             {"active", {{"behavior_packs", config.value("behavior_packs", json::array())}, {"resource_packs", config.value("resource_packs", json::array())}}},
             {"cache", {{"hits", cache_.hits()}, {"misses", cache_.misses()}}},
         };
+        if (!next.is_null()) {
+            result["next"] = std::move(next);
+        }
+        return result;
     }
 
     Result<json> remove(const json& params) {
@@ -563,6 +609,12 @@ private:
     std::set<std::pair<std::string, std::string>> registered_; // 本进程里确认已登记过的包
     HashCache    cache_;
     bool         cacheLoaded_ = false;
+    // sync.manifest 分页时第一页扫描的结果，取完最后一页时丢弃
+    struct ManifestScan {
+        std::string                                          key;   // 存档 + 请求的包
+        std::vector<std::pair<bool, std::vector<FileEntry>>> packs; // 每个请求的包：目录是否存在、文件（按路径排序）
+    };
+    std::optional<ManifestScan> manifestScan_;
 };
 
 // 上传流（PC 经数据通道发来，kind "sync.upload"）：一串记录 [u32 BE 头长度][头 JSON][内容]，

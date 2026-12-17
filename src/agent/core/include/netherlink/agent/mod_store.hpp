@@ -35,7 +35,9 @@ inline constexpr const char* kDefaultWorldId   = "netherlink_test";
 inline constexpr const char* kDefaultWorldName = "NetherLink Test";
 
 // 方法（type 为 "behavior" 或 "resource"）：
-//   sync.manifest {world, packs:[{type,name}]}  → {packs:[{type,name,exists,files:[{path,size,hash}]}], active}
+//   sync.manifest {world, packs:[{type,name}], page_bytes?, cursor?}
+//                 → {packs:[{type,name,exists,files:[{path,size,hash}]}], active, next?}
+//   （带 page_bytes 时按页返回，还有剩余时给出 next，下一页原样作为 cursor 发回；同一个包可能跨页）
 //   （文件内容不走 RPC：PC 打开 kind 为 kUploadChannelKind 的数据通道，一次发完全部变更文件，格式见 mod_store.cpp）
 //   sync.delete   {type,name,paths:[...]}       → {deleted}
 //   sync.commit   {world, behavior_packs, resource_packs} → {world, active, removed:[{type,name}]}

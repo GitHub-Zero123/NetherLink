@@ -309,6 +309,29 @@ void handshakeAndRequest() {
     CHECK(devices.size() == 1 && devices[0]["agent_version"] == "test");
 }
 
+// 回复超过单个 mux 帧的上限（1 MiB）：对方立即收到 frame_too_large，而不是等到超时；链路照常可用
+void oversizedReplyFailsFast() {
+    PcSide pc("secret-token");
+    auto   methods = std::make_shared<nl::link::RpcMethodTable>();
+    (*methods)["echo"] = [](const json& params, const nl::link::RpcReply& reply) { reply(params); };
+    (*methods)["huge"] = [](const json&, const nl::link::RpcReply& reply) {
+        reply(json{{"data", std::string(1536 * 1024, 'x')}});
+    };
+    DeviceSide device(pc.endpoint, "secret-token", "device-1", methods);
+    CHECK(waitUntil([&] { return device.state() == "online"; }));
+    CHECK(waitUntil([&] { return pc.deviceCount() == 1; }));
+
+    const auto started = std::chrono::steady_clock::now();
+    auto       huge    = pc.request("huge", json::object(), {}, 10s);
+    CHECK(!huge.ok() && huge.error().code == ErrorCode::frame_too_large);
+    CHECK(std::chrono::steady_clock::now() - started < 5s);
+    CHECK(!huge.ok() && huge.error().message.find("'huge'") != std::string::npos);
+
+    auto echoed = pc.request("echo", {{"n", 1}});
+    CHECK(echoed.ok() && echoed.value() == json({{"n", 1}}));
+    CHECK(device.state() == "online");
+}
+
 // 多个端点（USB 回环在前、局域网在后）：第一个连不上就换下一个；回环端点上的拒绝只跳过它
 void triesEndpointsInOrder() {
     PcSide pc("secret-token");
@@ -599,6 +622,7 @@ int main() {
     rpcPeerSemantics();
     muxIdleTimeout();
     handshakeAndRequest();
+    oversizedReplyFailsFast();
     wrongTokenIsRejected();
     silentClientIsDropped();
     reconnectsAfterPcRestart();
