@@ -75,16 +75,21 @@ class PosixCli(unittest.TestCase):
         self.assertEqual(blocks[2][:11], "    █▀▀▀▀▀█")
         self.assertEqual(blocks[3][:11], "    █ ███ █")
         self.assertNotIn(b"\x1b", self.pair_terminal(20))
+        wait_json = self.invoke("pair", "--wait", status=2)
+        self.assertEqual(wait_json["error"]["code"], "invalid_argument")
+        wait_tty = self.pair_terminal(120, extra_args=["--wait", "--timeout", "0.5"], status=5).decode()
+        self.assertIn("\x1b[30;107m", wait_tty)
         self.stop()
         self.assertTrue(self.invoke("daemon", "start")["data"]["running"])
         self.assertTrue(self.invoke("daemon", "status")["data"]["running"])
 
-    def pair_terminal(self, columns):
+    def pair_terminal(self, columns, extra_args=None, status=10):
         master, slave = pty.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 60, columns, 0, 0))
-            proc = subprocess.run([self.link, "pair"], env=self.env, stdout=subprocess.PIPE, stderr=slave, timeout=5)
-            self.assertEqual(proc.returncode, 10)
+            proc = subprocess.run([self.link, "pair", *(extra_args or [])], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=slave, timeout=5)
+            self.assertEqual(proc.returncode, status)
             os.close(slave)
             slave = -1
             result = bytearray()

@@ -763,8 +763,12 @@ private:
                 return 0;
             }
             case WM_SIZE:
-                if (target_) {
-                    target_->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
+                if (target_ && wParam != SIZE_MINIMIZED) {
+                    const UINT32 width  = LOWORD(lParam);
+                    const UINT32 height = HIWORD(lParam);
+                    if (width > 0 && height > 0) {
+                        target_->Resize(D2D1::SizeU(width, height));
+                    }
                 }
                 return 0;
             case WM_ERASEBKGND:
@@ -807,16 +811,15 @@ private:
 
     void paint() {
         const HWND hwnd = hwnd_.load();
-        if (hwnd == nullptr) {
+        if (hwnd == nullptr || IsIconic(hwnd)) {
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0) {
             return;
         }
         const UINT dpi = GetDpiForWindow(hwnd);
         if (!target_) {
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            if (client.right <= 0 || client.bottom <= 0) {
-                return;
-            }
             const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
                                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
                                                             static_cast<float>(dpi), static_cast<float>(dpi));
@@ -827,6 +830,9 @@ private:
                 return;
             }
             target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        if ((target_->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED) != 0) {
+            return;
         }
         PaintState state;
         state.view         = view_;

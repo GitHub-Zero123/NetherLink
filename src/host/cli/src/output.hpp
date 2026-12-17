@@ -31,4 +31,7 @@ void writeFailure(
 
 [[nodiscard]] nlohmann::json errorToJson(const Error& error, const FailureDetails& details = {});
 
+// 非 Windows 交互终端上渲染配对二维码；Windows（桌面窗口）或非终端/无色模式下为空操作。
+void printTerminalQr(const nlohmann::json& data, std::ostream& err);
+
 } // namespace nl::cli

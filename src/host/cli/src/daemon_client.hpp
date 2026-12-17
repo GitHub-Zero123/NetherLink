@@ -28,6 +28,9 @@ struct DaemonConnection {
     std::chrono::milliseconds timeout
 );
 
+// 若当前连接指向无法脱离宿主作业的临时 daemon，发送 daemon.stop 并等待其优雅退出。
+void stopEphemeralDaemon(const DaemonConnection& daemon);
+
 // `nlk daemon run`：在当前进程中运行 daemon，直到被停止。返回进程退出码。
 int runDaemonForeground(const Context& context, std::ostream& out, std::ostream& err);
 

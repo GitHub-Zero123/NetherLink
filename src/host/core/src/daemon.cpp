@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <list>
@@ -30,10 +31,12 @@ using json  = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 namespace fs = std::filesystem;
 
-constexpr auto kStatusTimeout   = std::chrono::seconds(10);
-constexpr auto kLogPollInterval = std::chrono::milliseconds(300);
-constexpr auto kLogPollTimeout  = std::chrono::seconds(10);
-constexpr std::int64_t kMaxWaitMs = 24LL * 3600 * 1000;
+constexpr auto           kStatusTimeout         = std::chrono::seconds(10);
+constexpr auto           kLogPollInterval       = std::chrono::milliseconds(300);
+constexpr auto           kLogPollTimeout        = std::chrono::seconds(10);
+constexpr auto           kPairedConfirmFallback = std::chrono::milliseconds(1500);
+constexpr std::size_t    kMaxPairingHistory     = 8;
+constexpr std::int64_t   kMaxWaitMs             = 24LL * 3600 * 1000;
 
 std::string pathText(const fs::path& path) {
     const auto text = path.u8string();
@@ -453,6 +456,13 @@ struct PairingOutcome {
     json          device;
 };
 
+struct PendingPairedConfirm {
+    std::uint64_t                       generation = 0;
+    std::string                         deviceId;
+    json                                device;
+    std::shared_ptr<asio::steady_timer> timer;
+};
+
 class DaemonImpl final : public Daemon {
 public:
     explicit DaemonImpl(DaemonOptions options)
@@ -491,11 +501,13 @@ public:
         hub_->setOnPairingClosed([this](const std::string& reason) {
             log("pairing closed: " + reason);
             if (reason != "paired") {
-                if (options_.onPairingUpdated) {
+                if (!reopeningPairing_ && options_.onPairingUpdated) {
                     options_.onPairingUpdated(reason, {});
                 }
                 resolvePairingWaiters(pairingGeneration_, reason, json(nullptr));
-                evaluateWaiters();
+                if (!reopeningPairing_) {
+                    evaluateWaiters();
+                }
             }
         });
         auto listened = hub_->start();
@@ -618,6 +630,10 @@ private:
             if (result && result.value().contains("state") && result.value().at("state").is_object()) {
                 updateState(id, result.value().at("state"));
             }
+            // agent.status 收到设备侧任何回复（包括方法错误）均证明 link.hello 响应及其长期 token 已经送达并被处理。
+            if (result || (result.error().code != ErrorCode::device_offline && result.error().code != ErrorCode::timeout)) {
+                confirmPairedDevice(id);
+            }
         });
     }
 
@@ -647,7 +663,7 @@ private:
         if (options_.onPairingUpdated) {
             options_.onPairingUpdated("paired", device.value("name", ""));
         }
-        resolvePairingWaiters(pairingGeneration_, "paired", device);
+        beginPairedConfirm(pairingGeneration_, id, device);
     }
 
     bool isTrustedDevice(const std::string& id) const {
@@ -876,8 +892,7 @@ private:
             return;
         }
         // 没有配对过任何手机：等下去也不会有设备上线，除非配对窗口正开着（例如 nlk pair 之后的 wait device）
-        const bool pairingOpen = hub_->status().value("pairing", json::object()).value("open", false);
-        if (!anyPaired() && !pairingOpen && !resolveOnline(device)) {
+        if (!anyPaired() && !pairingOpen() && !resolveOnline(device)) {
             respond(unavailable(makeError(ErrorCode::device_offline, "The phone is not connected")));
             return;
         }
@@ -1099,11 +1114,52 @@ private:
         return controlFail(makeError(ErrorCode::needs_user_action, message), nullptr, "nlk pair");
     }
 
-    void resolvePairingWaiters(const std::uint64_t generation, const std::string& reason, const json& device) {
-        if (generation == 0 || lastPairing_.generation == generation) {
+    const PairingOutcome* findPairingOutcome(const std::uint64_t generation) const {
+        for (const auto& item : pairingHistory_) {
+            if (item.generation == generation) {
+                return &item;
+            }
+        }
+        return nullptr;
+    }
+
+    void beginPairedConfirm(const std::uint64_t generation, const std::string& id, const json& device) {
+        flushPendingPairedConfirm();
+        auto timer            = std::make_shared<asio::steady_timer>(io_, kPairedConfirmFallback);
+        pendingPairedConfirm_ = PendingPairedConfirm{generation, id, device, timer};
+        timer->async_wait([this, generation](const asio::error_code& error) {
+            if (!error && pendingPairedConfirm_ && pendingPairedConfirm_->generation == generation) {
+                flushPendingPairedConfirm();
+            }
+        });
+    }
+
+    void confirmPairedDevice(const std::string& id) {
+        if (pendingPairedConfirm_ && pendingPairedConfirm_->deviceId == id) {
+            flushPendingPairedConfirm();
+        }
+    }
+
+    void flushPendingPairedConfirm() {
+        if (!pendingPairedConfirm_) {
             return;
         }
-        lastPairing_ = {generation, reason, device};
+        auto confirm = std::move(*pendingPairedConfirm_);
+        pendingPairedConfirm_.reset();
+        if (confirm.timer) {
+            confirm.timer->cancel();
+        }
+        resolvePairingWaiters(confirm.generation, "paired", confirm.device);
+    }
+
+    void resolvePairingWaiters(const std::uint64_t generation, const std::string& reason, const json& device) {
+        if (generation == 0 || findPairingOutcome(generation) != nullptr) {
+            return;
+        }
+        pairingHistory_.push_back({generation, reason, device});
+        if (pairingHistory_.size() > kMaxPairingHistory) {
+            pairingHistory_.pop_front();
+        }
         const auto response = pairingOutcomeResponse(reason, device);
         auto snapshot       = pairingWaiters_;
         for (const auto& waiter : snapshot) {
@@ -1131,11 +1187,12 @@ private:
             respond(controlFail(makeError(ErrorCode::needs_user_action, "No pairing window is open"), nullptr, "nlk pair"));
             return;
         }
-        if (lastPairing_.generation == targetId) {
-            respond(pairingOutcomeResponse(lastPairing_.reason, lastPairing_.device));
+        if (const auto* outcome = findPairingOutcome(targetId)) {
+            respond(pairingOutcomeResponse(outcome->reason, outcome->device));
             return;
         }
-        if (!pairingOpen() || targetId != pairingGeneration_) {
+        const bool confirming = pendingPairedConfirm_ && pendingPairedConfirm_->generation == targetId;
+        if ((!pairingOpen() && !confirming) || targetId != pairingGeneration_) {
             respond(controlFail(makeError(ErrorCode::needs_user_action, "The pairing window is no longer open"), nullptr, "nlk pair"));
             return;
         }
@@ -1157,15 +1214,28 @@ private:
     }
 
     void openPairing(const json& params, ControlRespond respond) {
+        const bool usb        = params.value("usb", false);
+        const bool requireUsb = params.value("require_usb", false);
+        if (usb && requireUsb) {
+            if (auto started = enableUsb(params.value("adb", "")); !started) {
+                json pairing{{"usb", {{"error", started.error().message}, {"devices", json::array()}, {"adb_missing", true},
+                                      {"user_steps", adbInstallSteps()}}}};
+                respond(controlOk(std::move(pairing)));
+                return;
+            }
+        }
+        flushPendingPairedConfirm();
         PairingOffer offer;
         offer.code         = randomPairingCode();
         offer.oneTimeToken = randomHex(8);
-        if (auto opened = hub_->openPairing(offer); !opened) {
+        reopeningPairing_  = true;
+        auto opened        = hub_->openPairing(offer);
+        reopeningPairing_  = false;
+        if (!opened) {
             respond(controlFail(std::move(opened).error()));
             return;
         }
         ++pairingGeneration_;
-        lastPairing_ = {};
         const auto port = std::to_string(endpoint_.port);
         std::vector<std::string> hosts;
         if (endpoint_.host == "0.0.0.0") {
@@ -1174,7 +1244,6 @@ private:
             hosts.push_back(endpoint_.host);
         }
         hosts.push_back("10.0.2.2"); // Android Studio 模拟器访问宿主机的地址
-        const bool usb = params.value("usb", false);
         std::string uri = "netherlink://pair?v=1";
         if (usb) {
             uri += "&ep=nl%2Btcp://127.0.0.1:" + port; // USB 路线（adb reverse）在前
@@ -1197,11 +1266,13 @@ private:
             return;
         }
         // USB 配对：确保 USB 路线开着，再经 adb 把配对请求发给手机上的 NetherLink（由用户在手机上确认）
-        if (auto started = enableUsb(params.value("adb", "")); !started) {
-            pairing["usb"] = {{"error", started.error().message}, {"devices", json::array()}, {"adb_missing", true},
-                              {"user_steps", adbInstallSteps()}};
-            respond(controlOk(std::move(pairing)));
-            return;
+        if (!requireUsb) {
+            if (auto started = enableUsb(params.value("adb", "")); !started) {
+                pairing["usb"] = {{"error", started.error().message}, {"devices", json::array()}, {"adb_missing", true},
+                                  {"user_steps", adbInstallSteps()}};
+                respond(controlOk(std::move(pairing)));
+                return;
+            }
         }
         const auto serial = params.value("serial", "");
         usb_->post([this, uri, serial, pairing = std::move(pairing), respond = std::move(respond)](adb::ReverseKeeper& keeper) mutable {
@@ -1389,6 +1460,12 @@ private:
             return;
         }
         stopped_ = true;
+        if (pendingPairedConfirm_) {
+            if (pendingPairedConfirm_->timer) {
+                pendingPairedConfirm_->timer->cancel();
+            }
+            pendingPairedConfirm_.reset();
+        }
         for (auto& waiter : std::list<std::shared_ptr<Waiter>>(waiters_.begin(), waiters_.end())) {
             finishWaiter(waiter, controlFail(makeError(ErrorCode::daemon_unavailable, "The daemon is stopping")));
         }
@@ -1424,7 +1501,9 @@ private:
     std::vector<std::shared_ptr<Waiter>>                     waiters_;
     std::vector<std::shared_ptr<PairingWaiter>>              pairingWaiters_;
     std::uint64_t                                            pairingGeneration_ = 0;
-    PairingOutcome                                           lastPairing_;
+    std::deque<PairingOutcome>                               pairingHistory_;
+    std::optional<PendingPairedConfirm>                      pendingPairedConfirm_;
+    bool                                                     reopeningPairing_ = false;
     Clock::time_point                                        lastCall_{};
     std::int64_t                                             startedAt_ = 0;
     bool                                                     stopped_   = false;

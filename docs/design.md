@@ -211,7 +211,7 @@ nlk shot -o .netherlink\tmp\after.png --scale 0.5
   - `device.wait` 由手机推送的 `agent.state` 驱动，不轮询；等进程或世界时游戏退出，立即以 `game_not_running` 失败并带上退出原因。超时与失败都带回当前状态。
   - `logs.wait` 在 daemon 内每 300 ms 增量读一次手机的日志缓冲，按 ECMAScript 正则匹配。日志尚未落盘镜像（M2）。
   - **自动拉起**：只有 `nlk` 本身会拉起 daemon（`nlk daemon run`，不继承任何句柄，并尝试脱离调用方的作业）。
-    调用方的作业不允许脱离并设置了结束时终止子进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）时，daemon 会随作业一起结束，下一条命令再重新拉起；手机的重连退避保证它很快重新拨入。但首次配对与 `nlk daemon start` 需要窗口/进程在命令退出后继续存活：此时避免弹出即关的配对窗口，改为返回 `daemon_unavailable`，引导先常驻运行 `nlk daemon run` 或改用 `nlk pair --wait` 在前台保持配对窗口直到配对完成。
+    调用方的作业（含嵌套作业）不允许完全脱离时，daemon 可能随作业一起结束，下一条命令再重新拉起；手机的重连退避保证它很快重新拨入。但首次配对与 `nlk daemon start` 需要窗口/进程在命令退出后继续存活：此时避免弹出即关的配对窗口，改为返回 `daemon_unavailable`，引导先常驻运行 `nlk daemon run` 或改用 `nlk pair --wait` 在前台保持配对窗口直到配对并确认凭据送达完成。
   - 状态目录：`NLK_HOME`，否则 `%LOCALAPPDATA%\NetherLink`；已配对设备的长期凭据在 `trusted.json`。设备监听端点可用 `NLK_LISTEN` 改。
 - **并发**：支持多个 agent 同时调用。同一设备的会话类操作（`launch`、`stop`、`sync`、`reload`）串行执行，`exec`、`call`、`logs`、`shot` 可以并发。
 - daemon 的启动、退出和错误写入 `%LOCALAPPDATA%\NetherLink\daemon.log`，`nlk doctor` 会读取它。

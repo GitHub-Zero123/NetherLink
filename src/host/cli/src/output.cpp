@@ -12,10 +12,23 @@ namespace nl::cli {
 
 namespace {
 
-#ifndef _WIN32
-// Two vertical modules per character, including a four-module white quiet zone.
-// Never mix terminal graphics into redirected logs or the JSON response.
+std::string dump(const nlohmann::json& value, const int indent) {
+    return value.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+nlohmann::json commandField(const std::string_view command) {
+    return command.empty() ? nlohmann::json(nullptr) : nlohmann::json(command);
+}
+
+} // namespace
+
 void printTerminalQr(const nlohmann::json& data, std::ostream& err) {
+#ifdef _WIN32
+    (void)data;
+    (void)err;
+#else
+    // Two vertical modules per character, including a four-module white quiet zone.
+    // Never mix terminal graphics into redirected logs or the JSON response.
     const auto uri = data.find("uri");
     if (uri == data.end() || !uri->is_string() || !data.contains("code") || !isatty(STDERR_FILENO)) return;
     const auto* term = std::getenv("TERM");
@@ -37,18 +50,8 @@ void printTerminalQr(const nlohmann::json& data, std::ostream& err) {
         block += "\033[0m\n";
     }
     err << block;
-}
 #endif
-
-std::string dump(const nlohmann::json& value, const int indent) {
-    return value.dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
 }
-
-nlohmann::json commandField(const std::string_view command) {
-    return command.empty() ? nlohmann::json(nullptr) : nlohmann::json(command);
-}
-
-} // namespace
 
 nlohmann::json errorToJson(const Error& error, const FailureDetails& details) {
     nlohmann::json object{
