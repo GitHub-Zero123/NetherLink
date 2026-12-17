@@ -110,20 +110,25 @@ private:
     void dispatch(proto::RpcRequest request) {
         const auto found = methods_ ? methods_->find(request.method) : RpcMethodTable::const_iterator{};
         if (!methods_ || found == methods_->end()) {
-            respond(request.id, makeError(ErrorCode::not_implemented, "Unknown method '" + request.method + "'"));
+            respond(
+                request.id,
+                request.method,
+                makeError(ErrorCode::not_implemented, "Unknown method '" + request.method + "'")
+            );
             return;
         }
         // reply 只生效一次，peer 关闭后调用无效果
         auto answered = std::make_shared<bool>(false);
-        RpcReply reply = [weak = weak_from_this(), id = request.id, answered](Result<json> outcome) {
-            if (*answered) {
-                return;
-            }
-            *answered = true;
-            if (auto self = weak.lock(); self && !self->shutdown_) {
-                self->respond(id, std::move(outcome));
-            }
-        };
+        RpcReply reply =
+            [weak = weak_from_this(), id = request.id, method = request.method, answered](Result<json> outcome) {
+                if (*answered) {
+                    return;
+                }
+                *answered = true;
+                if (auto self = weak.lock(); self && !self->shutdown_) {
+                    self->respond(id, method, std::move(outcome));
+                }
+            };
         try {
             found->second(request.params, reply);
         } catch (const std::exception& error) {
@@ -131,14 +136,25 @@ private:
         }
     }
 
-    void respond(const proto::RpcId& id, Result<json> outcome) {
+    void respond(const proto::RpcId& id, const std::string& method, Result<json> outcome) {
         proto::RpcResponse response{id, std::nullopt, std::nullopt};
         if (outcome) {
             response.result = std::move(outcome).value();
         } else {
             response.error = proto::toRpcError(outcome.error());
         }
-        (void)sender_(proto::serialize(response));
+        const auto text = proto::serialize(response);
+        if (auto sent = sender_(text); !sent && sent.error().code == ErrorCode::frame_too_large) {
+            // 回复超过单帧上限、发不出去：改回一个小的错误，让对方立即失败，而不是一直等到超时
+            response.result.reset();
+            response.error = proto::toRpcError(makeError(
+                ErrorCode::frame_too_large,
+                "The reply to '" + method + "' is " + std::to_string(text.size())
+                    + " bytes, more than one link frame can carry",
+                "Request less data at a time"
+            ));
+            (void)sender_(proto::serialize(response));
+        }
     }
 
     void finish(const std::int64_t id, Result<json> outcome) {

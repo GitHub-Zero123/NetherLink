@@ -238,6 +238,7 @@ L1 传输      ITransport：TcpTransport（v1） │ RelayTransport（预留，�
   - 流控：每个方向初始 2 MiB 信用，接收方把数据交给处理函数后立即用 `WINDOW` 归还，所以接收方写盘慢时发送方自然停下；大文件同步不会阻塞执行和日志。
     （256 KiB 时实测在模拟器上只有约 2.4 MB/s，2 MiB 时约 5.3 MB/s。）
   - 关闭是半关闭：双方各发一次 `CLOSE`，上传时发送方发完即关，接收方处理完再关并带上结果；会话断开时未关闭的通道以断开原因结束。
+- control 通道的一条 RPC 消息就是一个 mux 帧，最多 1 MiB。回复超过上限发不出去时，回复方改回 `frame_too_large` 错误，请求方立即失败，不会一直等到超时；可能很大的结果要分页（如 `sync.manifest`）或走数据通道。
 - 链路心跳间隔 5 秒，15 秒无响应才判定断开（容忍 Wi‑Fi 省电造成的延迟尖峰）。断开后指数退避重连，并按会话 ID 续接。
 - **握手**：设备拨入后，第一条消息是设备发出的请求 `link.hello{protocol, token, device{id,name}, agent_version}`，PC 回复 `{protocol, pc{id,name}}`。令牌不符时返回 `device_not_paired`，设备停止重试；协议版本不符时返回 `protocol_error`。Noise 落地后，握手改在加密会话内进行，消息格式不变。
 - **已实现（M1 第 2 步，见 spike-results #11）**：
