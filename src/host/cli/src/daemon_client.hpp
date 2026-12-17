@@ -13,6 +13,7 @@ namespace nl::cli {
 struct DaemonConnection {
     std::filesystem::path home;
     host::DaemonInfo      info;
+    bool                  ephemeral = false; // 宿主作业禁止脱离且会在命令结束时杀死子进程
 };
 
 // nlk 的数据目录（NLK_HOME 或平台默认目录）：daemon 信息、凭据、同步缓存。

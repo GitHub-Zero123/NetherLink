@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 namespace nl::ui {
 
@@ -41,6 +42,9 @@ std::wstring widen(const std::string& text) {
         return {};
     }
     const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
     std::wstring out(static_cast<std::size_t>(length), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length);
     return out;
@@ -531,14 +535,14 @@ public:
             std::lock_guard lock(mutex_);
             pending_ = std::move(view);
         }
-        if (hwnd_ != nullptr) {
-            PostMessageW(hwnd_, kMsgUpdate, 0, 0);
+        if (const HWND hwnd = hwnd_.load(); hwnd != nullptr) {
+            PostMessageW(hwnd, kMsgUpdate, 0, 0);
         }
     }
 
     void close() override {
-        if (hwnd_ != nullptr) {
-            PostMessageW(hwnd_, kMsgClose, 0, 0);
+        if (const HWND hwnd = hwnd_.load(); hwnd != nullptr) {
+            PostMessageW(hwnd, kMsgClose, 0, 0);
         }
     }
 
@@ -550,8 +554,18 @@ public:
 private:
     void run(std::promise<Result<void>>& ready) {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool comOwned = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+        auto cleanupCom = [&] {
+            styles_ = {};
+            target_.Reset();
+            dwrite_.Reset();
+            d2d_.Reset();
+            if (comOwned) {
+                CoUninitialize();
+            }
+        };
         auto failed = [&](const char* what) {
+            cleanupCom();
             ready.set_value(makeError(ErrorCode::internal_error, std::string("Cannot open the pairing window: ") + what));
             markClosed();
         };
@@ -590,6 +604,7 @@ private:
             if (const auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"))) {
                 fn(monitor, 0, &dpiX, &dpiY);
             }
+            FreeLibrary(shcore);
         }
         const float scale  = static_cast<float>(dpiX) / 96.0F;
         const int   width  = static_cast<int>(std::lround(kWidth * scale));
@@ -616,9 +631,8 @@ private:
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        target_.Reset();
         hwnd_ = nullptr;
-        CoUninitialize();
+        cleanupCom();
         markClosed();
     }
 
@@ -755,11 +769,15 @@ private:
                 return 0;
             case WM_ERASEBKGND:
                 return 1;
+            case WM_CLOSE:
+                userClose();
+                return 0;
             case WM_PAINT:
                 paint();
                 ValidateRect(hwnd, nullptr);
                 return 0;
             case WM_DESTROY:
+                hwnd_ = nullptr;
                 PostQuitMessage(0);
                 return 0;
             default:
@@ -777,22 +795,33 @@ private:
     }
 
     void userClose() {
-        if (view_.state == PairingState::waiting && onCancel_) {
-            onCancel_();
+        if (view_.state == PairingState::waiting) {
+            if (auto cancel = std::exchange(onCancel_, {})) {
+                cancel();
+            }
         }
-        DestroyWindow(hwnd_);
+        if (const HWND hwnd = hwnd_.load(); hwnd != nullptr) {
+            DestroyWindow(hwnd);
+        }
     }
 
     void paint() {
-        const UINT dpi = GetDpiForWindow(hwnd_);
+        const HWND hwnd = hwnd_.load();
+        if (hwnd == nullptr) {
+            return;
+        }
+        const UINT dpi = GetDpiForWindow(hwnd);
         if (!target_) {
             RECT client{};
-            GetClientRect(hwnd_, &client);
+            GetClientRect(hwnd, &client);
+            if (client.right <= 0 || client.bottom <= 0) {
+                return;
+            }
             const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
                                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
                                                             static_cast<float>(dpi), static_cast<float>(dpi));
             if (FAILED(d2d_->CreateHwndRenderTarget(props,
-                                                    D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(
+                                                    D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(
                                                         static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom))),
                                                     &target_))) {
                 return;

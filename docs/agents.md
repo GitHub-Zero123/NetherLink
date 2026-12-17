@@ -48,6 +48,7 @@ nlk stop --json                                             # 结束游戏
 
 - **第一次连接手机**：`nlk launch` 等需要设备的命令在未配对时发起配对，以退出码 10 返回。Windows 弹窗，macOS 交互终端显示二维码；JSON 模式下直接提示 6 位码和 `data.address`，不要转发含一次性令牌的 `data.uri`。
   把 `error.user_steps` 原样转告用户（扫码，或在手机上输入 6 位配对码），用户做完后执行 `error.then`。之后手机重启、电脑重启都不需要再配对。
+  如果当前运行环境会在命令结束时终止后台子进程（例如禁止脱离的 Windows Job Object），`nlk` 会返回退出码 3 而不是打开即关的配对窗口：先以后台常驻方式拉起 `nlk daemon run` 再 `nlk pair`，或运行 `nlk pair --wait`（USB 用 `nlk pair --usb --wait`）保持配对窗口直到连接完成。
   手机重启后默认请用户打开一次 NetherLink，已配对设备会自动重连。开机自动连接是可选设置，不是调试前提。
 - **`exec` 的结果**：`data.value`（表达式的值，或语句里赋给 `_result` 的值）、`data.stdout`、`data.exception`（含 traceback）分开给出。
   代码抛异常时外层仍是 `ok:true`，退出码 6；游戏没运行时退出码 4，按 `error.then` 先 `nlk launch --reuse`。

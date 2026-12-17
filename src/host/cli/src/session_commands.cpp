@@ -119,8 +119,46 @@ std::string pairingNotice(const std::string& code, const json& data) {
 #endif
 }
 
+std::string waitPairCommand(const ParsedArgs* args = nullptr) {
+    std::string command = "nlk pair";
+    if (args != nullptr && args->has("usb")) {
+        command += " --usb";
+        if (const auto serial = args->value("serial")) {
+            command += " --serial " + shellQuote(*serial);
+        }
+    }
+    command += " --wait";
+    return command;
+}
+
+void stopIfEphemeral(const DaemonConnection& daemon) {
+    if (daemon.ephemeral) {
+        (void)callDaemon(daemon, "daemon.stop", json::object(), 5s);
+    }
+}
+
+CommandOutcome ephemeralPairingBlocked(const DaemonConnection& daemon, const std::string& waitCommand) {
+    stopIfEphemeral(daemon);
+    CommandOutcome outcome;
+    outcome.failure = makeError(
+        ErrorCode::daemon_unavailable,
+        "No phone is paired with this PC, and the nlk daemon cannot outlive this command because the caller's "
+        "Windows Job Object terminates child processes on exit (so the pairing window would close immediately)",
+        "Start `nlk daemon run` as a persistent background/daemon process (or run `nlk daemon start` in a standalone "
+        "terminal) and retry, or run `" + waitCommand + "` so the pairing window stays open until pairing finishes"
+    );
+    outcome.details.then = waitCommand;
+    return outcome;
+}
+
 // 由 daemon 维护配对状态；没有桌面窗口的平台由前台 CLI 展示二维码。
-CommandOutcome needsPairing(const DaemonConnection& daemon, const std::string& rerun, json params = json::object()) {
+CommandOutcome needsPairing(
+    const DaemonConnection& daemon, const std::string& rerun, json params = json::object(),
+    const std::string& waitCommand = "nlk pair --wait"
+) {
+    if (daemon.ephemeral) {
+        return ephemeralPairingBlocked(daemon, waitCommand);
+    }
     // USB 配对时 daemon 要先跑几次 adb（第一次还会拉起 adb server），多给些时间
     const auto opened = callDaemon(daemon, "pair.open", std::move(params), 60s);
     CommandOutcome outcome;
@@ -192,6 +230,16 @@ Result<CommandOutcome> runDaemon(const ParsedArgs& args, Context& context) {
         if (!daemon) {
             return std::move(daemon).error();
         }
+        if (daemon.value().ephemeral) {
+            stopIfEphemeral(daemon.value());
+            return makeError(
+                ErrorCode::daemon_unavailable,
+                "Cannot keep the nlk daemon running after this command exits because the caller's Windows Job Object "
+                "terminates child processes on close",
+                "Run `nlk daemon run` as a persistent background/daemon process, or run `nlk daemon start` from a "
+                "standalone terminal"
+            );
+        }
         outcome.data = {{"running", true}, {"pid", daemon.value().info.pid}, {"port", daemon.value().info.port},
                         {"version", daemon.value().info.version}};
         return outcome;
@@ -231,6 +279,13 @@ Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
     if (args.has("serial") && !args.has("usb")) {
         return makeError(ErrorCode::invalid_argument, "--serial only applies with --usb");
     }
+    if (args.has("timeout") && !args.has("wait")) {
+        return makeError(ErrorCode::invalid_argument, "--timeout only applies with --wait");
+    }
+    auto timeout = timeoutArg(args, 300);
+    if (!timeout) {
+        return std::move(timeout).error();
+    }
     auto daemon = ensureDaemon(context);
     if (!daemon) {
         return std::move(daemon).error();
@@ -245,64 +300,135 @@ Result<CommandOutcome> runPair(const ParsedArgs& args, Context& context) {
             params["serial"] = *serial;
         }
     }
-    auto outcome = needsPairing(daemon.value(), "nlk devices", params);
-    if (!outcome.failure || outcome.failure->code != ErrorCode::needs_user_action) {
-        return outcome;
+
+    const bool waitMode = args.has("wait");
+    const auto waitCmd  = waitPairCommand(&args);
+    CommandOutcome outcome;
+    if (waitMode) {
+        const auto opened = callDaemon(daemon.value(), "pair.open", std::move(params), 60s);
+        if (!opened.ok) {
+            stopIfEphemeral(daemon.value());
+            return failed(opened);
+        }
+        outcome.details.data = opened.result;
+    } else {
+        outcome = needsPairing(daemon.value(), "nlk devices", std::move(params), waitCmd);
+        if (!outcome.failure || outcome.failure->code != ErrorCode::needs_user_action) {
+            return outcome;
+        }
     }
     const auto code = outcome.details.data.value("code", std::string());
-    outcome.failure->message = pairingNotice(code, outcome.details.data);
-    outcome.details.then     = "nlk wait device --timeout 300";
-    if (!args.has("usb")) {
-        return outcome;
+    if (!waitMode) {
+        outcome.failure->message = pairingNotice(code, outcome.details.data);
+        outcome.details.then     = "nlk wait device --timeout 300";
     }
-    // USB：经 adb 发到手机的配对请求，由用户在手机上确认
-    const auto usb     = outcome.details.data.value("usb", json::object());
     std::vector<std::string> sent;
     std::vector<std::string> problems;
-    for (const auto& device : usb.value("devices", json::array())) {
-        if (device.value("sent", false)) {
-            sent.push_back(device.value("serial", ""));
-        } else {
-            problems.push_back(device.value("serial", "") + ": " + device.value("error", json("")).get<std::string>());
-            if (device.value("state", "") == "unauthorized") {
-                problems.back() += "（在手机上允许这台电脑的 USB 调试）";
+    if (args.has("usb")) {
+        // USB：经 adb 发到手机的配对请求，由用户在手机上确认
+        const auto usb = outcome.details.data.value("usb", json::object());
+        for (const auto& device : usb.value("devices", json::array())) {
+            if (device.value("sent", false)) {
+                sent.push_back(device.value("serial", ""));
+            } else {
+                problems.push_back(device.value("serial", "") + ": " + device.value("error", json("")).get<std::string>());
+                if (device.value("state", "") == "unauthorized") {
+                    problems.back() += "（在手机上允许这台电脑的 USB 调试）";
+                }
+            }
+        }
+        if (!usb.value("error", json()).is_null()) {
+            problems.push_back(usb.at("error").get<std::string>());
+        }
+        if (usb.value("adb_missing", false)) {
+            if (waitMode) {
+                (void)callDaemon(daemon.value(), "pair.cancel", json::object(), 5s);
+                stopIfEphemeral(daemon.value());
+            }
+            // 没有 adb：先按步骤装好，再重新运行；非 --wait 模式下配对窗口照样开着，也可以先扫码
+            outcome.failure = makeError(
+                ErrorCode::needs_user_action,
+                "adb was not found, so the pairing request was not sent over USB. "
+                    + (waitMode ? std::string("Install adb and try again.") : pairingNotice(code, outcome.details.data))
+            );
+            std::vector<std::string> steps;
+            for (const auto& step : usb.value("user_steps", json::array())) {
+                steps.push_back(step.get<std::string>());
+            }
+            if (!waitMode) {
+                steps.push_back("或者先不用数据线：在手机上扫码，或点“输入配对码”输入 " + code);
+            }
+            outcome.details.userSteps = std::move(steps);
+            outcome.details.then      = waitMode ? waitCmd : "nlk pair --usb";
+            return outcome;
+        }
+        if (!waitMode) {
+            if (!sent.empty()) {
+                std::string serials;
+                for (const auto& serial : sent) {
+                    serials += (serials.empty() ? "" : ", ") + serial;
+                }
+                outcome.failure->message = "Sent the pairing request over USB to " + serials + "; confirm it on the phone (code " + code + ")";
+                outcome.details.userSteps = {
+                    "在手机上 NetherLink 弹出的对话框里点“确认连接”（还没完成首次设置时，会在“连接电脑”这一步弹出）",
+                    "没有弹出时：打开 NetherLink 点“输入配对码”，输入 " + code,
+                };
+            } else {
+                outcome.failure->message = "Could not send the pairing request over USB"
+                                         + (problems.empty() ? std::string() : " (" + problems.front() + ")")
+                                         + ". " + pairingNotice(code, outcome.details.data);
+                outcome.details.userSteps.insert(outcome.details.userSteps.begin(),
+                                                 "用数据线连接手机，打开开发者选项里的“USB 调试”并允许这台电脑，然后重新运行 nlk pair --usb");
             }
         }
     }
-    if (!usb.value("error", json()).is_null()) {
-        problems.push_back(usb.at("error").get<std::string>());
-    }
-    if (usb.value("adb_missing", false)) {
-        // 没有 adb：先按步骤装好，再重新运行；配对窗口照样开着，也可以先扫码
-        outcome.failure->message = "adb was not found, so the pairing request was not sent over USB. "
-                                 + pairingNotice(code, outcome.details.data);
-        std::vector<std::string> steps;
-        for (const auto& step : usb.value("user_steps", json::array())) {
-            steps.push_back(step.get<std::string>());
-        }
-        steps.push_back("或者先不用数据线：在手机上扫码，或点“输入配对码”输入 " + code);
-        outcome.details.userSteps = std::move(steps);
-        outcome.details.then      = "nlk pair --usb";
+
+    if (!waitMode) {
         return outcome;
     }
-    if (!sent.empty()) {
-        std::string serials;
-        for (const auto& serial : sent) {
-            serials += (serials.empty() ? "" : ", ") + serial;
+
+    if (!context.json) {
+        if (!sent.empty()) {
+            std::cerr << "Sent pairing request over USB (code " << code << "); waiting for phone confirmation...\n";
+        } else {
+            if (!problems.empty()) {
+                std::cerr << "nlk: warning: " << problems.front() << '\n';
+            }
+            std::cerr << pairingNotice(code, outcome.details.data) << "; waiting for phone...\n";
         }
-        outcome.failure->message = "Sent the pairing request over USB to " + serials + "; confirm it on the phone (code " + code + ")";
-        outcome.details.userSteps = {
-            "在手机上 NetherLink 弹出的对话框里点“确认连接”（还没完成首次设置时，会在“连接电脑”这一步弹出）",
-            "没有弹出时：打开 NetherLink 点“输入配对码”，输入 " + code,
-        };
-    } else {
-        outcome.failure->message = "Could not send the pairing request over USB"
-                                 + (problems.empty() ? std::string() : " (" + problems.front() + ")")
-                                 + ". " + pairingNotice(code, outcome.details.data);
-        outcome.details.userSteps.insert(outcome.details.userSteps.begin(),
-                                         "用数据线连接手机，打开开发者选项里的“USB 调试”并允许这台电脑，然后重新运行 nlk pair --usb");
+        std::cerr.flush();
     }
-    return outcome;
+
+    json waitParams{{"timeout_ms", timeout.value().count()}};
+    if (outcome.details.data.contains("pairing_id")) {
+        waitParams["pairing_id"] = outcome.details.data.at("pairing_id");
+    }
+    const auto paired = callDaemon(daemon.value(), "pair.wait", waitParams, timeout.value() + kSlack);
+    if (daemon.value().ephemeral) {
+        if (!paired.ok) {
+            (void)callDaemon(daemon.value(), "pair.cancel", json::object(), 5s);
+        }
+        stopIfEphemeral(daemon.value());
+    }
+    if (!paired.ok) {
+        auto failure = failed(paired, waitCmd);
+        if (daemon.value().ephemeral) {
+            failure.details.then = waitCmd;
+        }
+        if (failure.details.data.is_null()) {
+            failure.details.data = outcome.details.data;
+        }
+        return failure;
+    }
+    CommandOutcome success;
+    success.data         = paired.result;
+    success.data["code"] = code;
+    return success;
+}
+
+void humanPair(const json& data, std::ostream& out) {
+    const auto device = data.value("device", json::object());
+    out << "paired " << device.value("name", "phone") << " (" << device.value("id", "") << ")\n";
 }
 
 std::optional<std::filesystem::path> findAdbFor(const Context& context) {
@@ -1696,6 +1822,7 @@ SessionHandlers sessionHandlers() {
     handlers.humanWorld  = humanWorld;
     handlers.humanShot   = humanShot;
     handlers.humanTest   = humanTest;
+    handlers.humanPair   = humanPair;
     return handlers;
 }
 

@@ -207,11 +207,11 @@ nlk shot -o .netherlink\tmp\after.png --scale 0.5
   - daemon 被重新拉起后，需要设备的命令最多等 15 秒让设备重新拨入（手机端重连退避上限为 10 秒），超时返回退出码 3。
 - **与 `nlk` 之间（已实现）**：`127.0.0.1` 上的 TCP 短连接，每次 `nlk` 调用一问一答；帧格式与设备链路的 control 层相同（`u32 BE 长度 + JSON`）。
   端口和一个随机令牌写在 `<状态目录>\daemon.json`（用户私有目录），每个请求都要带令牌，只接受回环地址。原计划的命名管道（ACL 限当前用户）与此等价，留待需要时替换。
-  - 方法：`daemon.status`、`daemon.stop`、`devices`、`device.state`、`device.call`（转发给手机上的 agent）、`device.wait`、`logs.wait`、`pair.open`、`pair.cancel`。
+  - 方法：`daemon.status`、`daemon.stop`、`devices`、`device.state`、`device.call`（转发给手机上的 agent）、`device.wait`、`logs.wait`、`pair.open`、`pair.wait`、`pair.cancel`。
   - `device.wait` 由手机推送的 `agent.state` 驱动，不轮询；等进程或世界时游戏退出，立即以 `game_not_running` 失败并带上退出原因。超时与失败都带回当前状态。
   - `logs.wait` 在 daemon 内每 300 ms 增量读一次手机的日志缓冲，按 ECMAScript 正则匹配。日志尚未落盘镜像（M2）。
   - **自动拉起**：只有 `nlk` 本身会拉起 daemon（`nlk daemon run`，不继承任何句柄，并尝试脱离调用方的作业）。
-    调用方的作业不允许脱离时，daemon 会随作业一起结束，下一条命令再重新拉起；手机的重连退避保证它很快重新拨入。
+    调用方的作业不允许脱离并设置了结束时终止子进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）时，daemon 会随作业一起结束，下一条命令再重新拉起；手机的重连退避保证它很快重新拨入。但首次配对与 `nlk daemon start` 需要窗口/进程在命令退出后继续存活：此时避免弹出即关的配对窗口，改为返回 `daemon_unavailable`，引导先常驻运行 `nlk daemon run` 或改用 `nlk pair --wait` 在前台保持配对窗口直到配对完成。
   - 状态目录：`NLK_HOME`，否则 `%LOCALAPPDATA%\NetherLink`；已配对设备的长期凭据在 `trusted.json`。设备监听端点可用 `NLK_LISTEN` 改。
 - **并发**：支持多个 agent 同时调用。同一设备的会话类操作（`launch`、`stop`、`sync`、`reload`）串行执行，`exec`、`call`、`logs`、`shot` 可以并发。
 - daemon 的启动、退出和错误写入 `%LOCALAPPDATA%\NetherLink\daemon.log`，`nlk doctor` 会读取它。

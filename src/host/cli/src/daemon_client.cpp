@@ -57,11 +57,32 @@ std::string logTail(const std::filesystem::path& home) {
     return text;
 }
 
+#ifdef _WIN32
+bool processExited(const int pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    const bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    return exited;
+}
+#endif
+
 bool alive(const std::filesystem::path& home, host::DaemonInfo& info) {
     const auto current = host::readDaemonInfo(home);
     if (!current) {
         return false;
     }
+#ifdef _WIN32
+    // Windows 下连接已退出的本地端口会等约 2 秒 SYN 超时；若进程已知不在了，直接跳过探测。
+    if (processExited(current->pid)) {
+        return false;
+    }
+#endif
     const auto response = host::controlCall(current->port, current->token, "daemon.status", json::object(), kProbeTimeout);
     if (!response.ok) {
         return false;
@@ -108,8 +129,28 @@ bool runningAsNlk(const std::filesystem::path& executable) {
 #endif
 }
 
+#ifdef _WIN32
+bool currentJobKillsOnClose() {
+    BOOL inJob = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) {
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    DWORD returned = 0;
+    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &info, sizeof(info), &returned)) {
+        return true;
+    }
+    const DWORD flags = info.BasicLimitInformation.LimitFlags;
+    if ((flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0) {
+        return false;
+    }
+    return (flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+}
+#endif
+
 // 在后台拉起 `nlk daemon run`：不继承任何句柄（否则 agent 的 shell 会一直等管道关闭），脱离当前控制台与作业。
-Result<void> spawnDaemon(const std::filesystem::path& executable) {
+// 返回值表示 daemon 是否被困在"结束时杀死子进程"的作业里（ephemeral）。
+Result<bool> spawnDaemon(const std::filesystem::path& executable) {
 #ifdef _WIN32
     const auto& exe = executable.native();
     std::wstring command = L"\"" + exe + L"\" daemon run";
@@ -118,8 +159,10 @@ Result<void> spawnDaemon(const std::filesystem::path& executable) {
     PROCESS_INFORMATION process{};
     DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
     BOOL  created = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &startup, &process);
+    bool  ephemeral = false;
     if (!created && GetLastError() == ERROR_ACCESS_DENIED) {
-        // 所在作业不允许脱离：留在作业里（作业结束时 daemon 会随之结束，下次调用再拉起）
+        // 所在作业不允许脱离：留在作业里（若作业设置了 KILL_ON_JOB_CLOSE，命令退出时 daemon 会随之结束）
+        ephemeral = currentJobKillsOnClose();
         flags &= ~static_cast<DWORD>(CREATE_BREAKAWAY_FROM_JOB);
         created = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &startup, &process);
     }
@@ -128,9 +171,12 @@ Result<void> spawnDaemon(const std::filesystem::path& executable) {
     }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    return {};
+    return ephemeral;
 #else
-    return host::spawnDaemonProcess(executable);
+    if (auto spawned = host::spawnDaemonProcess(executable); !spawned) {
+        return std::move(spawned).error();
+    }
+    return false;
 #endif
 }
 
@@ -157,9 +203,11 @@ Result<DaemonConnection> ensureDaemon(const Context& context, const bool autosta
     if (!autostart || !runningAsNlk(exe)) {
         return makeError(ErrorCode::daemon_unavailable, "The nlk daemon is not running", "Run `nlk daemon start`");
     }
-    if (auto spawned = spawnDaemon(exe); !spawned) {
+    auto spawned = spawnDaemon(exe);
+    if (!spawned) {
         return std::move(spawned).error();
     }
+    connection.ephemeral = spawned.value();
     const auto deadline = std::chrono::steady_clock::now() + kStartTimeout;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(100ms);

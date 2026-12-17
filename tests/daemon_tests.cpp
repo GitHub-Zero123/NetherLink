@@ -29,7 +29,11 @@ using nl::ErrorCode;
 // 一台"手机"：已配对（令牌写在 trusted.json），收到 game.launch 后按脚本推送状态。
 class FakePhone {
 public:
-    FakePhone(const nl::link::Endpoint& pc, std::string script) : script_(std::move(script)) {
+    FakePhone(
+        const nl::link::Endpoint& pc, std::string script, std::string token = "phone-token",
+        std::string deviceId = "phone0000000000001", std::string deviceName = "Test Phone"
+    )
+        : script_(std::move(script)) {
         registry_ = std::make_unique<nl::link::TransportRegistry>(nl::link::makeDefaultTransportRegistry(io_.io()));
         auto methods = std::make_shared<nl::link::RpcMethodTable>();
         (*methods)["agent.status"] = [this](const json&, const nl::link::RpcReply& reply) {
@@ -57,9 +61,9 @@ public:
         };
         nl::agent::PcLinkOptions options;
         options.endpoints  = {pc};
-        options.token      = "phone-token";
-        options.deviceId   = "phone0000000000001";
-        options.deviceName = "Test Phone";
+        options.token      = std::move(token);
+        options.deviceId   = std::move(deviceId);
+        options.deviceName = std::move(deviceName);
         options.minBackoff = 100ms;
         link_ = nl::agent::PcLink::create(io_.io(), *registry_, options, methods);
         io_.call([this] {
@@ -195,15 +199,63 @@ void unpairedNeedsTheUser() {
 
     const auto pairing = nl::host::controlCall(info.port, info.token, "pair.open", json::object(), 5s);
     CHECK(pairing.ok && pairing.result.value("code", "").size() == 6);
-    // 配对窗口开着时就等手机来配对
+    // 配对窗口开着时就等手机来配对；关闭窗口后 wait 立即返回，不空等到超时
     const auto pending = nl::host::controlCall(info.port, info.token, "device.wait", {{"state", "device"}, {"timeout_ms", 300}}, 5s);
     CHECK(!pending.ok && pending.failure.error.code == ErrorCode::timeout);
+
+    std::thread canceller([&] {
+        std::this_thread::sleep_for(120ms);
+        (void)nl::host::controlCall(info.port, info.token, "pair.cancel", json::object(), 5s);
+    });
+    const auto started = std::chrono::steady_clock::now();
+    const auto cancelledWait =
+        nl::host::controlCall(info.port, info.token, "device.wait", {{"state", "device"}, {"timeout_ms", 5000}}, 6s);
+    canceller.join();
+    CHECK(!cancelledWait.ok && cancelledWait.failure.error.code == ErrorCode::needs_user_action);
+    CHECK(std::chrono::steady_clock::now() - started < 3s);
 
     const auto stop = nl::host::controlCall(info.port, info.token, "daemon.stop", json::object(), 5s);
     CHECK(stop.ok);
     thread.join(); // daemon.stop 让 run 返回
     CHECK(!nl::host::readDaemonInfo(home).has_value());
     fs::remove_all(home, ignored);
+}
+
+void pairWaitTracksEachPairingSession() {
+    DaemonFixture fixture;
+    // 已经有一台手机在线时，pair.wait 仍要等新打开的这次配对完成，而不是直接返回旧手机
+    FakePhone first(fixture.endpoint, "idle");
+    CHECK(fixture.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}).ok);
+
+    const auto opened = fixture.call("pair.open", json::object());
+    CHECK(opened.ok && opened.result.value("pairing_id", std::uint64_t{0}) > 0);
+    const auto code      = opened.result.value("code", "");
+    const auto pairingId = opened.result.value("pairing_id", std::uint64_t{0});
+
+    const auto timedOut = fixture.call("pair.wait", {{"pairing_id", pairingId}, {"timeout_ms", 150}}, 3s);
+    CHECK(!timedOut.ok && timedOut.failure.error.code == ErrorCode::timeout);
+
+    std::unique_ptr<FakePhone> second;
+    std::thread joiner([&] {
+        std::this_thread::sleep_for(120ms);
+        second = std::make_unique<FakePhone>(fixture.endpoint, "idle", code, "phone0000000000002", "Second Phone");
+    });
+    const auto paired = fixture.call("pair.wait", {{"pairing_id", pairingId}, {"timeout_ms", 5000}}, 6s);
+    joiner.join();
+    CHECK(paired.ok && paired.result.value("paired", false));
+    CHECK(paired.ok && paired.result["device"].value("id", "") == "phone0000000000002");
+
+    // 取消窗口时，pair.wait 立即以 needs_user_action 结束
+    const auto secondOpen = fixture.call("pair.open", json::object());
+    CHECK(secondOpen.ok);
+    const auto secondId = secondOpen.result.value("pairing_id", std::uint64_t{0});
+    std::thread cancelSecond([&] {
+        std::this_thread::sleep_for(100ms);
+        (void)fixture.call("pair.cancel", json::object());
+    });
+    const auto cancelled = fixture.call("pair.wait", {{"pairing_id", secondId}, {"timeout_ms", 5000}}, 6s);
+    cancelSecond.join();
+    CHECK(!cancelled.ok && cancelled.failure.error.code == ErrorCode::needs_user_action);
 }
 
 } // namespace
@@ -215,5 +267,6 @@ int main() {
     logsWaitFindsTheLine();
     offlineAndUnpaired();
     unpairedNeedsTheUser();
+    pairWaitTracksEachPairingSession();
     return nl::test::finish("daemon_tests");
 }

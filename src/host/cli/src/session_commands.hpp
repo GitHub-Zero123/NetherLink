@@ -32,6 +32,7 @@ struct SessionHandlers {
     HumanFormatter humanShot;
     HumanFormatter humanTest;
     HumanFormatter humanUsb;
+    HumanFormatter humanPair;
 };
 
 [[nodiscard]] SessionHandlers sessionHandlers();
