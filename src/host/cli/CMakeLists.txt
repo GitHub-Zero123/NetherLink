@@ -31,4 +31,13 @@ if(MSVC)
     target_link_options(nlk PRIVATE "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")
 elseif(APPLE)
     target_link_options(nlk PRIVATE "$<$<CONFIG:Release>:-Wl,-dead_strip>")
+    add_custom_command(
+        TARGET nlk POST_BUILD
+        COMMAND "${CMAKE_COMMAND}"
+            "-DBINARY=$<TARGET_FILE:nlk>"
+            "-DCONFIG=$<CONFIG>"
+            -P "${PROJECT_SOURCE_DIR}/cmake/StripAppleBinary.cmake"
+        COMMENT "Stripping and re-signing macOS nlk (Release)"
+        VERBATIM
+    )
 endif()

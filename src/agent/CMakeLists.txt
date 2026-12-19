@@ -5,6 +5,7 @@ add_library(netherlink_agent SHARED
     src/agent_jni.cpp
 )
 netherlink_target_defaults(netherlink_agent)
+netherlink_android_shared_defaults(netherlink_agent)
 target_link_libraries(netherlink_agent PRIVATE NetherLink::agent_core log)
 target_compile_definitions(netherlink_agent PRIVATE NETHERLINK_VERSION="${PROJECT_VERSION}")
 # 16 KB 内存页对齐：部分新机型（Android 15+）用 16 KB 页，4 KB 对齐的库在那里加载不了，后台服务就起不来。

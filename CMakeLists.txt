@@ -23,6 +23,10 @@ include(NetherLinkTarget)
 # 运行侧：PC 构建 daemon 与 CLI；Android 构建 agent。两端都构建 common/proto/link。
 if(ANDROID)
     set(NETHERLINK_SIDE "agent")
+    # 默认隐藏所有非 JNI 符号（覆盖自研库、MCDevLink 与 zstd），避免模板长符号名膨胀 .dynsym/.dynstr。
+    set(CMAKE_C_VISIBILITY_PRESET hidden)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 else()
     set(NETHERLINK_SIDE "host")
 endif()

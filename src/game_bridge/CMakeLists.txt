@@ -5,4 +5,5 @@ add_library(netherlink_game SHARED
     src/engine_bridge_jni.cpp
 )
 netherlink_target_defaults(netherlink_game)
+netherlink_android_shared_defaults(netherlink_game)
 target_link_libraries(netherlink_game PRIVATE log dl)
