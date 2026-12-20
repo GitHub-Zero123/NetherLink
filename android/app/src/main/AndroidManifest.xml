@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- :game 使用宿主权限执行游戏原生震动和 ModSDK SetDeviceVibrate。 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- 保活：可选的开机自启、游戏运行期间保持唤醒、引导用户豁免电池优化、后台启动游戏（悬浮窗权限） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
