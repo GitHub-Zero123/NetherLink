@@ -4,9 +4,9 @@
     python tools/release/package.py [--vcvars "<vcvars64.bat>"] [--java-home <JDK 17>] [--output-dir dist] [--skip-build] [--allow-debug-signing]
     python3 tools/release/package.py [--macos-binary <nlk>] [--output-dir dist]
 
-macOS 上默认使用 macos-release 预设；只打包 nlk、文档、示例与许可证，无需 Android SDK。
+macOS 上默认使用 macos-release 预设；只打包 nlk、文档与许可证，无需 Android SDK。
 Windows 包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
-使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档及示例、licenses/（第三方许可证）。
+使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档、licenses/（第三方许可证）。
 旁边生成 SHA256SUMS.txt。
 
 APK 必须用发布密钥签名（见 android/app/build.gradle.kts 的签名说明）；用调试密钥签名的只能加 --allow-debug-signing
@@ -119,7 +119,6 @@ def release_files(ver, nlk, apk=None):
         'AI使用说明.md': os.path.join(ROOT, 'docs', 'agents.md'),
         '更新日志.md': os.path.join(ROOT, 'CHANGELOG.md'),
         'docs/automation.md': os.path.join(ROOT, 'docs', 'automation.md'),
-        'tools/dev/scenarios/qupvz-levels.json': os.path.join(ROOT, 'tools', 'dev', 'scenarios', 'qupvz-levels.json'),
         'licenses/THIRD_PARTY_NOTICES.md': os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
         'licenses/zstd-LICENSE.txt': os.path.join(ROOT, 'third_party', 'zstd', 'LICENSE'),
         'licenses/asio-LICENSE_1_0.txt': os.path.join(ROOT, 'external', 'MCDevLink', 'third_party', 'asio', 'LICENSE_1_0.txt'),

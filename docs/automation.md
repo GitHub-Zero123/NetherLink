@@ -9,8 +9,8 @@ nlk observe --shot --json
 nlk ui list --json
 nlk ui tree --limit 12 --json
 nlk ui tree --all --offset 12 --limit 12 --json
-nlk ui inspect --path QuZero_MainUI_main/panel/button --json
-nlk ui find --text "主线关卡" --json
+nlk ui inspect --path my_mod_hud/panel/open_btn --json
+nlk ui find --text "商店" --json
 ```
 
 - `observe` 返回世界、玩家位置（脚底）、视角（俯仰、偏航）、维度、生命值、输入向量、游戏模式、画布尺寸、屏幕栈和动作忙碌状态。部分字段在特定版本取不到时为 null。
@@ -38,19 +38,19 @@ nlk input walk_to 2 3 --observe
 
 ## 一次执行多步
 
-把以下 JSON 存为 UTF-8 文件，执行 `nlk act -f steps.json --observe --shot --json`。支持数组、仅含 actions 的对象、`-f -` 或 `--actions` 内联 JSON。例子需要已加载 QuPvz 且初始菜单关闭。
+把以下 JSON 存为 UTF-8 文件，执行 `nlk act -f steps.json --observe --shot --json`。支持数组、仅含 actions 的对象、`-f -` 或 `--actions` 内联 JSON。下面的控件路径和文字为示例，请先用 `nlk ui tree` 查看你的 Mod 实际节点。
 
 ```json
 [
-  {"type":"wait_ui","path":"QuZero_MainUI_main/panel/button"},
-  {"type":"click","path":"QuZero_MainUI_main/panel/button"},
-  {"type":"wait_ui","text":"主线关卡"},
-  {"type":"click","text":"主线关卡"},
-  {"type":"wait_ui","text":"前院关卡"}
+  {"type":"wait_ui","path":"my_mod_hud/panel/open_btn"},
+  {"type":"click","path":"my_mod_hud/panel/open_btn"},
+  {"type":"wait_ui","text":"商店"},
+  {"type":"click","text":"商店"},
+  {"type":"wait_ui","text":"确认购买"}
 ]
 ```
 
-仓库还提供 [七步 QuPvz 选关示例](../tools/dev/scenarios/qupvz-levels.json)：`nlk act -f tools/dev/scenarios/qupvz-levels.json --observe --shot --json`。不会进入第一关。验证目标靠 wait_ui，不是点击回执；同一个 HUD 内可切换多页，不能仅凭 screen 判断是否成功。
+验证目标靠 `wait_ui`，不是点击回执；同一个 HUD 内可切换多页，不能仅凭 `screen` 判断是否成功。
 
 | type | 参数 |
 | --- | --- |
@@ -66,11 +66,6 @@ nlk input walk_to 2 3 --observe
 
 ## 实现与边界
 
-参考本地 ModSDK 的点击任务、UI 控件枚举和 VoxelDirective 的分帧定位、按键绑定与移动控制。CLI 发送结构化 `game.automation` RPC，游戏 Python 主线程按 tick 推进。点击前连续两帧检查目标位置，优先使用引擎的画布点击接口，缺失时才使用像素接口（两者按下/松开的取值相反）。滑动由游戏进程向有焦点的 Activity 分发 MotionEvent，按帧插值并等待结果。断链、取消、离开世界时请求释放输入；游戏线程被系统暂停时需等恢复执行。保持游戏前台，避免同时人工触摸、重载或切换存档。
+CLI 发送结构化 `game.automation` RPC，游戏 Python 主线程按 tick 推进。点击前连续两帧检查目标位置，优先使用引擎的画布点击接口，缺失时才使用像素接口（两者按下/松开的取值相反）。滑动由游戏进程向有焦点的 Activity 分发 MotionEvent，按帧插值并等待结果。断链、取消、离开世界时请求释放输入；游戏线程被系统暂停时需等恢复执行。保持游戏前台，避免同时人工触摸、重载或切换存档。
 
-## 验收记录（2026-12-16）
-
-- SDK 参考版本 3.10.100.299889。实际设备为独立 Android 15 x86_64 模拟器，ARM64 转译，游戏测试版 3.10.100.301421；不代表所有安卓机型。游戏内自动化不走 ADB，安装、启动测试环境和对照截图用到了 ADB。
-- QuPvz 测试：七步选关脚本完成；滑动前第 7 关不在视口，拒绝点击，滑动后按控件路径等待成功。点击第一关、分步推进对话、读取阳光标签（100）并退出关卡。背包键、返回、移动、跳跃、视角、短距离行走和双指滑动均有实际反馈。
-- 取消动作、超时和重启隔离 daemon 后，重新观察时输入向量均恢复为零；并发第二个写动作被拒绝。自动化单测可单独运行 `python -B tests/automation_tests.py`。
-- **未通过的部分**：切换模拟器到宿主 GPU 后普通世界地形恢复；第一关自定义维度 19598 仍为蓝色背景，系统截图与游戏截图一致。两端查询 (26, 0, 19) 均有方块。选卡并点击后未观察到阳光扣除，不能据此认定种植成功或确定是 Mod、引擎还是模拟器的问题。
+自动化行为可在本地运行单元测试验证：`python -B tests/automation_tests.py`。取消动作、超时和重启 daemon 后输入向量会自动归零，并拒绝并发提交第二个写动作。

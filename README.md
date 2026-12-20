@@ -104,12 +104,12 @@ JSON 输出将返回值、打印输出和异常分开放在 `data.value`、`data
 ```powershell
 nlk observe --shot --json             # 玩家状态、界面栈、画布大小和截图路径
 nlk ui tree --limit 12 --json         # 当前屏幕的交互控件
-nlk ui find --text "主线关卡" --json
-nlk ui click --text "主线关卡" --shot --json
-nlk ui wait --text "前院关卡" --timeout 5 --json
+nlk ui find --text "商店" --json
+nlk ui click --text "商店" --shot --json
+nlk ui wait --text "确认购买" --timeout 5 --json
 ```
 
-按钮名称取决于具体 Mod。可按控件路径点击，或直接模拟触屏、按键和短距离移动。参见[自动化指令与验收示例](docs/automation.md)。
+按钮名称取决于具体 Mod。可按控件路径点击，或直接模拟触屏、按键和短距离移动。参见[游戏自动化指南](docs/automation.md)。
 
 ## 同步与热重载
 

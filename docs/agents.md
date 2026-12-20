@@ -61,10 +61,10 @@ nlk stop --json                                             # 结束游戏
 - **玩家操作与 UI 回归**（需要配套新版 APK 和 CLI，只用于自己的离线测试存档）：
   1. 先 `nlk observe --shot --json` 读世界、玩家位置/视角、屏幕栈和截图路径。界面切换时栈可能暂为空，先等目标。
   2. `nlk ui list --json` 看屏幕全名；`nlk ui tree --limit 12 --json` 默认列交互控件，`--all` 包括其他节点。按 `next` 用 `--offset` 翻页，不要把整棵树灌进上下文。
-  3. `nlk ui find --text 主线关卡 --json` 或 `nlk ui inspect --path panel/start --json`。路径可用唯一后缀；文本优先精确匹配，否则子串匹配。重名时用更长路径，不猜坐标。
-  4. `nlk ui click --text 主线关卡 --screen hud.hud_screen --shot --json`。引擎接受输入不等于功能正常！用 `nlk ui wait --text 前院关卡 --timeout 5 --json` 或 Mod 内断言验证。HUD 内切页时顶层名可能不变。
+  3. `nlk ui find --text 商店 --json` 或 `nlk ui inspect --path panel/start --json`。路径可用唯一后缀；文本优先精确匹配，否则子串匹配。重名时用更长路径，不猜坐标。
+  4. `nlk ui click --text 商店 --screen hud.hud_screen --shot --json`。引擎接受输入不等于功能正常！用 `nlk ui wait --text 确认购买 --timeout 5 --json` 或 Mod 内断言验证。HUD 内切页时顶层名可能不变。
   5. 找不到结构信息时才按图操作：`nlk input tap 0.5 0.3`，默认全画面比例；`--unit ui` 对应控件 center，`--unit px` 是原图像素，不是缩略图。`nlk input swipe 0.7 0.6 0.3 0.6 --duration 400` 在游戏窗口滑动。可用 `nlk input key inventory`、`nlk input back`、`nlk input walk_to 2 3 --observe`。
-  6. 重复场景用 `nlk act -f steps.json --observe --shot --json`，例如 `[{"type":"click","path":"panel/start"},{"type":"wait_ui","text":"关卡"}]`。一次 1–32 步，默认总时限 10 秒，最多 60 秒。失败看 `data.index`（从 0 开始）和 `data.completed`。不自动回滚，不要盲目重放；用 `nlk act --cancel` 停止。同步、重载和输入不要并发。
+  6. 重复场景用 `nlk act -f steps.json --observe --shot --json`，例如 `[{"type":"click","path":"panel/start"},{"type":"wait_ui","text":"确认购买"}]`。一次 1–32 步，默认总时限 10 秒，最多 60 秒。失败看 `data.index`（从 0 开始）和 `data.completed`。不自动回滚，不要盲目重放；用 `nlk act --cancel` 停止。同步、重载和输入不要并发。
 - 在 Mod 里预留测试入口，用一行 `[NL_TEST] {"case":"...","ok":true,...}` 输出业务断言；触控验证交互，服务端状态验证实际效果。
 - 手机上的游戏日志同时显示在手机的悬浮控制台里（开发者调试路线），两边读的是同一份缓冲。
 - 后台的 `nlk daemon` 由第一条需要它的命令自动拉起，一般不需要手动管理；`nlk daemon status` 查看它的状态。
