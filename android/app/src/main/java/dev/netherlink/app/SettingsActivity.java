@@ -1,6 +1,10 @@
 package dev.netherlink.app;
 
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -19,6 +23,7 @@ import dev.netherlink.app.ui.Ui;
 
 /** 设置：外观、连接偏好、诊断信息、首次向导与版本。 */
 public final class SettingsActivity extends NlActivity {
+    private static final String GITHUB_URL = "https://github.com/GitHub-Zero123/NetherLink";
     private static final String[] THEMES = {"跟随系统", "浅色", "深色"};
     private static final String[] ACCENTS = {"跟随壁纸", "经典蓝"};
 
@@ -76,6 +81,13 @@ public final class SettingsActivity extends NlActivity {
                 v -> startActivity(new Intent(this, DiagnosticsActivity.class))), Ui.fill());
         other.addView(ui.listRow(R.drawable.ic_cube, p.textSecondary, "重新运行首次向导", "重新确认 dev 版、后台权限与电脑连接", null,
                 v -> startActivity(new Intent(this, OnboardingActivity.class))), Ui.fill());
+        View repoRow = ui.listRow(R.drawable.ic_link, p.textSecondary, "开源仓库（GitHub）",
+                "github.com/GitHub-Zero123/NetherLink · 长按复制", null, v -> openGitHub());
+        repoRow.setOnLongClickListener(v -> {
+            copyGitHubUrl("已复制仓库地址");
+            return true;
+        });
+        other.addView(repoRow, Ui.fill());
         TextView version = ui.text(BuildConfig.VERSION_NAME, 15, p.textSecondary, false);
         other.addView(ui.listRow(R.drawable.ic_help, p.textSecondary, "版本", "Android " + Build.VERSION.RELEASE, version, null), Ui.fill());
         body.addView(other, ui.top(Ui.fill(), 8));
@@ -162,5 +174,21 @@ public final class SettingsActivity extends NlActivity {
     private void selectAccent(int accent) {
         Appearance.setAccent(this, accent);
         recreate();
+    }
+
+    private void openGitHub() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)));
+        } catch (ActivityNotFoundException e) {
+            copyGitHubUrl("未找到浏览器，已复制仓库地址");
+        }
+    }
+
+    private void copyGitHubUrl(String toast) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("NetherLink GitHub", GITHUB_URL));
+            Toast.makeText(this, toast, Toast.LENGTH_SHORT).show();
+        }
     }
 }
