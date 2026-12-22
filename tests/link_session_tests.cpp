@@ -8,6 +8,7 @@
 #include "netherlink/host/device_hub.hpp"
 #include "netherlink/link/mux_session.hpp"
 #include "netherlink/link/rpc_link.hpp"
+#include "netherlink/link/route_auth.hpp"
 #include "netherlink/link/rpc_peer.hpp"
 #include "netherlink/link/tcp_transport.hpp"
 #include "netherlink/link/transport_registry.hpp"
@@ -205,8 +206,14 @@ void muxIdleTimeout() {
 // ---- DeviceHub ↔ PcLink ----------------------------------------------------
 
 struct PcSide {
-    explicit PcSide(std::string token, std::uint16_t port = 0) : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
+    explicit PcSide(std::string token, std::uint16_t port = 0, std::string routeKey = {}) : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         nl::host::DeviceHubOptions options;
+        if (!routeKey.empty()) {
+            options.pairedKeys["phone"] = routeKey;
+            options.routeHosts = [] { return std::vector<std::string>{
+                "100.64.0.42", "192.168.1.42", "192.168.1.42", "8.8.8.8", "127.0.0.1", "malformed"
+            }; };
+        }
         options.listen       = loopback(port);
         options.token        = std::move(token);
         options.pcId         = "pc-test";
@@ -249,7 +256,8 @@ struct DeviceSide {
         : DeviceSide(std::vector<nl::link::Endpoint>{endpoint}, std::move(token), std::move(id), std::move(methods)) {}
 
     DeviceSide(std::vector<nl::link::Endpoint> endpoints, std::string token, std::string id = "device-1",
-               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr, std::chrono::milliseconds pairingTimeout = 0ms)
+               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr, std::chrono::milliseconds pairingTimeout = 0ms,
+               bool verify = false, bool automatic = true)
         : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         if (!methods) {
             methods = std::make_shared<nl::link::RpcMethodTable>();
@@ -267,6 +275,9 @@ struct DeviceSide {
         options.maxBackoff   = 200ms;
         options.helloTimeout = 1s;
         options.pairingTimeout = pairingTimeout;
+        options.verifyRoutes = verify;
+        options.automatic = automatic;
+        if (verify) options.probeInterval = 50ms;
         link = nl::agent::PcLink::create(io.io(), registry, options, methods);
         io.call([&] { link->start(); });
     }
@@ -371,6 +382,45 @@ void pairingDeadlineAndRecovery() {
     CHECK(waitUntil([&] { return device.state() == "online"; }));
     CHECK(device.status()["endpoint"] == nl::link::toUri(pc.endpoint));
     CHECK(device.status()["endpoints"] == json::array({nl::link::toUri(pc.endpoint), nl::link::toUri(alternate)}));
+}
+
+void pairedRouteSelection() {
+    CHECK(nl::link::isRouteAddress("100.64.0.1"));
+    CHECK(nl::link::isRouteAddress("100.127.255.254"));
+    CHECK(!nl::link::isRouteAddress("100.128.0.1"));
+    CHECK(!nl::link::isRouteAddress("198.18.0.1"));
+    const auto key = nl::link::routeNonce();
+    PcSide pc("", 0, key);
+    PcSide other("", 0, nl::link::routeNonce());
+    {
+        // 同一 IP 段中另一台电脑即使也运行着 nlk，也不能抢走当前连接。
+        DeviceSide phone({other.endpoint, pc.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        const auto routes = phone.status()["endpoints"];
+        CHECK(routes.size() == 4);
+        CHECK(routes.at(3) == "nl+tcp://192.168.1.42:" + std::to_string(pc.endpoint.port));
+        CHECK(routes.at(2) == "nl+tcp://100.64.0.42:" + std::to_string(pc.endpoint.port));
+        CHECK(waitUntil([&] { return other.status().value("accepted_connections", 0) >= 2; }));
+        CHECK(other.deviceCount() == 0);
+        for (const auto& target : {pc.endpoint, other.endpoint}) {
+            std::promise<int> promise;
+            auto measured = promise.get_future();
+            phone.io.call([&] { phone.link->testRoute(target, [&](int ms) { promise.set_value(ms); }); });
+            CHECK((measured.get() >= 0) == (target == pc.endpoint));
+        }
+        CHECK(phone.status()["connects"] == 1);
+        CHECK(pc.request("echo", json::object()).ok());
+    }
+    {
+        DeviceSide phone({pc.endpoint}, key, "phone", nullptr, 0ms, true, false);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        CHECK(phone.status()["endpoints"].size() == 1);
+    }
+    {
+        DeviceSide phone({other.endpoint}, key, "phone", nullptr, 0ms, true, false);
+        CHECK(waitUntil([&] { return phone.status().value("attempts", 0) > 1; }));
+        CHECK(phone.status()["connects"] == 0);
+    }
 }
 
 void wrongTokenIsRejected() {
@@ -623,6 +673,7 @@ int main() {
     muxIdleTimeout();
     handshakeAndRequest();
     oversizedReplyFailsFast();
+    pairedRouteSelection();
     wrongTokenIsRejected();
     silentClientIsDropped();
     reconnectsAfterPcRestart();

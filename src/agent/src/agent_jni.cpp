@@ -215,7 +215,7 @@ public:
 
     // 连接（或改连）PC。uri 可以是逗号分隔的多个端点，按优先顺序（USB 的回环端点在前）。
     // 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
-    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing) {
+    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing, bool automatic, bool discover) {
         std::vector<nl::link::Endpoint> endpoints;
         std::size_t                     begin = 0;
         while (begin <= uri.size()) {
@@ -242,6 +242,9 @@ public:
                 link_->stop();
             }
             nl::agent::PcLinkOptions options;
+            options.automatic = automatic;
+            options.discover = discover;
+            options.verifyRoutes = !pairing && token.size() == 32;
             options.endpoints    = std::move(endpoints);
             options.token        = std::move(token);
             options.deviceId     = std::move(deviceId);
@@ -258,6 +261,18 @@ public:
             __android_log_print(ANDROID_LOG_INFO, kTag, "pc link started: %s", uri.c_str());
             return json{{"ok", true}, {"link", link_->status()}}.dump();
         });
+    }
+
+    int testRoute(const std::string& uri) {
+        auto endpoint = nl::link::parseEndpoint(uri);
+        if (!endpoint) return -1;
+        auto result = std::make_shared<std::promise<int>>();
+        auto future = result->get_future();
+        asio::post(io_, [this, endpoint = endpoint.value(), result] {
+            if (!link_) result->set_value(-1);
+            else link_->testRoute(endpoint, [result](int ms) { result->set_value(ms); });
+        });
+        return future.wait_for(std::chrono::seconds(8)) == std::future_status::ready ? future.get() : -1;
     }
 
     void retryPcIfWaiting() {
@@ -652,12 +667,17 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_reque
 
 // 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
 extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_connectPc(
-    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing) {
+    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing, jboolean automatic, jboolean discover) {
     if (!Agent::instance().started()) {
         return notStarted(env);
     }
     return toJava(env, Agent::instance().connectPc(toString(env, endpoint), toString(env, token),
-                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE));
+                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE, automatic == JNI_TRUE, discover == JNI_TRUE));
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_testRoute(JNIEnv* env, jclass, jstring endpoint) {
+    if (!Agent::instance().started()) return -1;
+    return Agent::instance().testRoute(toString(env, endpoint));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_netherlink_agent_NativeAgent_retryPcIfWaiting(JNIEnv*, jclass) {

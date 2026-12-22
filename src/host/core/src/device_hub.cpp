@@ -3,6 +3,7 @@
 #include "netherlink/common/bytes.hpp"
 #include "netherlink/link/rpc_link.hpp"
 
+#include "netherlink/link/route_auth.hpp"
 #include <asio.hpp>
 
 #include <algorithm>
@@ -52,12 +53,14 @@ struct Connection {
     std::uint64_t      serial = 0;
     link::RpcLink      link;
     asio::steady_timer timer; // 握手超时；拒绝后的延迟关闭
+    std::string        expectedProof;
+    std::string        challengeDevice;
     bool               authenticated = false;
     bool               rejected      = false;
     std::string        id;
     std::string        name;
     std::string        agentVersion;
-    std::string        route; // usb | lan；旧版 agent 不报告时为空
+    std::string        route; // usb | tcp；旧版 agent 不报告时为空
     Clock::time_point  since{};
 };
 
@@ -72,7 +75,7 @@ std::string routeOf(const std::string& endpointUri) {
         return {};
     }
     const auto& host = endpoint.value().host;
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "lan";
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "tcp";
 }
 
 class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
@@ -316,6 +319,9 @@ private:
                 self->onHello(serial, params, reply);
             }
         };
+        (*methods)["link.challenge"] = [weak = weak_from_this(), serial](const json& params, const link::RpcReply& reply) {
+            if (auto self = weak.lock()) self->challenge(serial, params, reply);
+        };
         connection->link = link::openRpcLink(
             io_, std::move(stream), std::move(methods),
             [weak = weak_from_this(), serial](const Error&) {
@@ -342,6 +348,25 @@ private:
             }
         });
         connections_.emplace(serial, std::move(connection));
+    }
+
+    // 每条连接只发一次挑战。只探测路线的手机在这里关闭，不会挤掉正在工作的连接。
+    void challenge(std::uint64_t serial, const json& params, const link::RpcReply& reply) {
+        auto found = connections_.find(serial);
+        if (found == connections_.end()) return;
+        auto& c = *found->second;
+        auto id = stringField(params, "id");
+        auto nonce = stringField(params, "nonce");
+        auto key = options_.pairedKeys.find(id);
+        if (c.authenticated || c.rejected || !c.expectedProof.empty() || !isValidDeviceId(id)
+            || nonce.size() != 32 || key == options_.pairedKeys.end() || key->second.size() != 32) {
+            reply(makeError(ErrorCode::device_not_paired, "Unknown paired route"));
+            return;
+        }
+        const auto salt = link::routeNonce();
+        c.challengeDevice = id;
+        c.expectedProof = link::routeProof(key->second, "phone", id, nonce, salt);
+        reply(json{{"nonce", salt}, {"proof", link::routeProof(key->second, "pc", id, nonce, salt)}});
     }
 
     void onHello(const std::uint64_t serial, const json& params, const link::RpcReply& reply) {
@@ -377,7 +402,15 @@ private:
         // 认证：已配对设备的长期凭据（或开发用的固定令牌）；配对窗口内也接受配对码或一次性令牌，并发放长期凭据
         const auto  token = stringField(params, "token");
         std::string issued;
-        if (!isTrusted(token)) {
+        const auto key = options_.pairedKeys.find(id);
+        if (!connection.expectedProof.empty()) {
+            if (connection.challengeDevice != id ||
+                !link::constantTimeEquals(connection.expectedProof, stringField(params, "proof"))) {
+                reject(connection, reply, makeError(ErrorCode::device_not_paired, "Route verification failed"));
+                return;
+            }
+        } else if (!isTrusted(token) && !(key != options_.pairedKeys.end() && !token.empty()
+                                         && link::constantTimeEquals(token, key->second))) {
             if (!matchesPairing(token)) {
                 std::string message = "The link token was not accepted";
                 // 只有看起来是配对码（6 位数字）的才算一次输错：手机上残留的旧长期凭据会在后台不停重连，
@@ -394,7 +427,7 @@ private:
                 return;
             }
             issued = randomToken();
-            options_.trustedTokens.push_back(issued);
+            options_.pairedKeys[id] = issued;
         }
 
         connection.authenticated = true;
@@ -430,6 +463,14 @@ private:
             {"protocol", link::kLinkProtocolVersion},
             {"pc", {{"id", options_.pcId}, {"name", options_.pcName}}},
         };
+        if (options_.routeHosts) {
+            auto& routes = result["routes"] = json::array();
+            for (const auto& host : options_.routeHosts()) {
+                if (link::isRouteAddress(host)) {
+                    routes.push_back(link::toUri({link::EndpointScheme::tcp, host, endpoint_.port, {}}));
+                }
+            }
+        }
         if (!issued.empty()) {
             result["token"] = issued; // 设备保存它，之后用它重连
         }

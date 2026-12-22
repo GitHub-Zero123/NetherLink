@@ -8,3 +8,7 @@
 
 zstd 取自官方发布包 `zstd-1.5.7.tar.gz`（https://github.com/facebook/zstd/releases/tag/v1.5.7），
 SHA-256 `eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3`，源码未做修改。
+
+## BLAKE2s
+
+[Official reference implementation](https://github.com/BLAKE2/BLAKE2/tree/ed1974ea83433eba7b2d95c5dcd9ac33cb847913/ref), Samuel Neves, CC0 1.0. See third_party/blake2/COPYING. Used for paired route authentication.

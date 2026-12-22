@@ -486,8 +486,11 @@ public:
         hubOptions.listen        = options_.listen;
         hubOptions.pcId          = pcId();
         hubOptions.pcName        = computerName();
+        hubOptions.routeHosts = [host = options_.listen.host] {
+            return host == "0.0.0.0" ? lanAddresses() : std::vector<std::string>{host};
+        };
         for (const auto& item : trusted_) {
-            hubOptions.trustedTokens.push_back(item.value("token", ""));
+            hubOptions.pairedKeys[item.value("device_id", "")] = item.value("token", "");
         }
         hub_ = DeviceHub::create(io_, registry_, std::move(hubOptions));
         hub_->setOnDeviceOnline([this](const json& device) { onDeviceOnline(device); });
@@ -1420,6 +1423,13 @@ private:
             if (usb_) {
                 usb_->stop(true); // 撤掉自己建立的 adb reverse
                 usb_.reset();
+                // 删除 adb reverse 不会关闭已有的 TCP 流，让自动模式立即回到网络。
+                for (const auto& device : hub_->devices()) {
+                    if (device["route"] == "usb") {
+                        auto mux = hub_->mux(device.at("id").get<std::string>());
+                        if (mux) mux.value()->close(makeError(ErrorCode::device_offline, "USB route disabled"));
+                    }
+                }
                 log("usb route off");
             }
             usbError_.clear();

@@ -22,6 +22,8 @@ interface IAgentService {
     // pairPc：用配对码或二维码里的一次性令牌连接，电脑签发长期令牌后才保存（design.md §6.2）
     String connectPc(String endpoint, String token);
     String pairPc(String endpoint, String code);
+    String savePresets(String data);
+    String testRoute(String uri);
     void disconnectPc();
 
     // 用户调试路线（design.md §16）：开关悬浮控制台；开启时 agent 经 Safaia 连接手机上运行的游戏

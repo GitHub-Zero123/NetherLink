@@ -9,6 +9,12 @@ android {
 
     defaultConfig {
         applicationId = "dev.netherlink"
+        if (providers.gradleProperty("nlkTestApp").isPresent) {
+            applicationId = "dev.netherlink.test"
+            testInstrumentationRunner = "dev.netherlink.testtools.RouteSmoke"
+        }
+        // 默认 debug 的测试 APK 不能占用真机测试版的包名。
+        testApplicationId = "dev.netherlink.routesmoke"
         // targetSdk 与 dev 版（3.10.100：targetSdk 28）保持一致：游戏进程运行的是 dev 版自己的代码，
         // 随 targetSdk 变化的系统行为（动态广播导出标志、PendingIntent 可变性等）必须与它的预期一致。
         // minSdk 不能高于 targetSdk；宿主实际需要 Android 11（ResourcesLoader），由 LauncherActivity 运行时检查。

@@ -19,6 +19,7 @@ import org.json.JSONObject;
 import dev.netherlink.BuildConfig;
 import dev.netherlink.R;
 import dev.netherlink.agent.AgentService;
+import dev.netherlink.agent.ConnectionPresets;
 import dev.netherlink.agent.Readiness;
 import dev.netherlink.app.scan.ScannerActivity;
 import dev.netherlink.app.ui.Palette;
@@ -52,6 +53,8 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
     private LinearLayout readinessCard;
     private TextView footer;
     private TextView pcSubtitle;
+    private TextView pcLatency;
+    private AlertDialog connectionDetails;
     private TextView gameSubtitle;
     private String pcKey;
     private String gameKey;
@@ -246,6 +249,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         JSONObject lastError = link.optJSONObject("last_error");
         String key = linkState + "|" + configured + "|" + (pc != null ? pc.optString("name") : "")
                 + "|" + (lastError != null ? lastError.optString("code") : "");
+        key += "|" + link.optJSONObject("profile") + "|" + link.opt("discovered");
         if (key.equals(pcKey)) {
             return;
         }
@@ -259,10 +263,10 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         TextView pill = null;
         boolean online = "online".equals(linkState);
         if (online) {
-            title = "已连接 " + (pc != null ? pc.optString("name", "电脑") : "电脑");
+            title = pc != null ? pc.optString("name", "电脑") : "电脑";
             badgeBg = p.successContainer;
             badgeFg = p.success;
-            pill = ui.pill("在线", p.successContainer, p.success);
+            pill = ui.pill("延迟测量中", p.successContainer, p.success);
         } else if ("rejected".equals(linkState) || "timed_out".equals(linkState)) {
             title = "timed_out".equals(linkState) ? Format.linkTitle(linkState) : "电脑拒绝了连接";
             badgeBg = p.dangerContainer;
@@ -277,7 +281,24 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             title = "还没有连接电脑";
         }
         pcSubtitle = ui.caption("");
-        pcCard.addView(header(R.drawable.ic_computer, badgeBg, badgeFg, "电脑", title, pcSubtitle, pill));
+        pcLatency = online ? pill : null;
+        if (online) {
+            pcCard.addView(connectedHeader(title));
+        } else {
+            pcCard.addView(header(R.drawable.ic_computer, badgeBg, badgeFg, "电脑", title, pcSubtitle, pill));
+            pcSubtitle.setSingleLine(false);
+            pcSubtitle.setEllipsize(null);
+        }
+
+        ConnectionPresets presets = profile(link);
+        if (!presets.items.isEmpty()) {
+            ConnectionPresets.Item selected = presets.find(presets.selection);
+            String mode = selected == null ? "自动" : selected.title();
+            pcCard.addView(ui.button("当前连接 · " + mode, Ui.ButtonStyle.OUTLINED, v -> {
+                JSONObject latest = state.optJSONObject("link");
+                if (latest != null) new PresetDialog(this, ui, client, profile(latest), latest).show();
+            }), ui.top(Ui.fill(), 16));
+        }
 
         if ("timed_out".equals(linkState)) {
             pcCard.addView(scanActions("重新扫码"), ui.top(Ui.fill(), 16));
@@ -291,12 +312,73 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
         } else {
             // 与游戏卡片一致：左侧说明，右侧操作
             LinearLayout actions = ui.row();
-            TextView note = ui.caption(online ? "断线后会自动重连" : "电脑上线后会自动连接");
+            TextView note = ui.caption(online ? "断线后会自动重连" : "仅在所选路线可用时连接");
             note.setTextColor(p.textTertiary);
             actions.addView(note, Ui.weight());
-            actions.addView(ui.button("断开", Ui.ButtonStyle.OUTLINED, v -> confirmDisconnect()), ui.start(Ui.wrap(), 12));
+            actions.addView(ui.button("取消配对", Ui.ButtonStyle.OUTLINED, v -> confirmDisconnect()), ui.start(Ui.wrap(), 12));
             pcCard.addView(actions, ui.top(Ui.fill(), 16));
         }
+    }
+
+    // 延迟和标题分行，电脑名和地址都可使用图标右边的全部宽度。
+    private View connectedHeader(String name) {
+        Palette p = ui.palette;
+        LinearLayout row = ui.row();
+        row.setBackground(ui.pressable(0, 14));
+        row.setOnClickListener(v -> showConnectionDetails());
+        row.setFocusable(true);
+        row.addView(ui.badge(R.drawable.ic_computer, p.successContainer, p.success));
+        LinearLayout info = ui.column();
+        LinearLayout status = ui.row();
+        status.addView(ui.label("已连接电脑"), Ui.weight());
+        status.addView(pcLatency, Ui.wrap());
+        status.addView(ui.icon(R.drawable.ic_chevron_right, 18, p.textTertiary), ui.start(Ui.wrap(), 6));
+        info.addView(status, Ui.fill());
+        info.addView(ui.text(name, 18, p.text, true), ui.top(Ui.fill(), 5));
+        info.addView(pcSubtitle, ui.top(Ui.fill(), 4));
+        row.addView(info, ui.start(Ui.weight(), 14));
+        return row;
+    }
+
+    private static String latency(JSONObject link) {
+        Object ms = link.opt("rtt_ms");
+        return ms instanceof Number ? "延迟 " + ms + " ms" : "延迟测量中";
+    }
+
+    private static String connectionInfo(JSONObject link) {
+        if (link == null || !"online".equals(link.optString("state"))) return "连接已断开";
+        JSONObject pc = link.optJSONObject("pc");
+        JSONObject transport = link.optJSONObject("transport");
+        ConnectionPresets presets = profile(link);
+        String uri = link.optString("endpoint");
+        ConnectionPresets.Item item = presets.find(uri);
+        String address = uri.replace("nl+tcp://", "");
+        String remote = transport == null ? "" : transport.optString("remote");
+        String mode = ConnectionPresets.AUTO.equals(presets.selection) ? "自动选择" : "手动指定";
+        String preset = item == null || (item.name.isEmpty() && !item.usb()) ? "" : " · " + item.title();
+        return "电脑名称\n" + (pc == null ? "电脑" : pc.optString("name", "电脑"))
+                + "\n\n连接方式\n" + mode + preset
+                + "\n\n连接地址\n" + address
+                + (remote.isEmpty() || remote.equals(address) ? "" : "\n\n实际连接地址\n" + remote)
+                + "\n\n" + latency(link) + "    ·    已连接 " + Format.duration(link.optLong("connected_ms"));
+    }
+
+    private void showConnectionDetails() {
+        if (state == null || connectionDetails != null) return;
+        connectionDetails = new AlertDialog.Builder(this)
+                .setTitle("连接详情")
+                .setMessage(connectionInfo(state.optJSONObject("link")))
+                .setPositiveButton("关闭", null)
+                .setOnDismissListener(d -> connectionDetails = null)
+                .show();
+    }
+
+    private static ConnectionPresets profile(JSONObject link) {
+        JSONObject data = link.optJSONObject("profile");
+        try {
+            if (data != null) return ConnectionPresets.from(data);
+        } catch (org.json.JSONException ignored) {}
+        return new ConnectionPresets();
     }
 
     private void renderGame(JSONObject game, JSONObject runtime) {
@@ -611,14 +693,17 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
             return;
         }
         JSONObject link = state.optJSONObject("link");
+        if (connectionDetails != null) connectionDetails.setMessage(connectionInfo(link));
         if (pcSubtitle != null && link != null) {
             String linkState = link.optString("state", "idle");
             JSONObject transport = link.optJSONObject("transport");
             if ("online".equals(linkState)) {
                 String remote = transport != null ? transport.optString("remote") : "";
-                Object rtt = link.opt("rtt_ms");
-                String route = "usb".equals(link.optString("route")) ? "USB 数据线" : remote;
-                pcSubtitle.setText(route + (rtt instanceof Number ? " · 延迟 " + rtt + " ms" : ""));
+                if (pcLatency != null) pcLatency.setText(latency(link));
+                ConnectionPresets.Item current = profile(link).find(link.optString("endpoint"));
+                String route = current == null ? remote : current.usb() ? current.title()
+                        : current.name.isEmpty() ? remote : current.title() + " · " + remote;
+                pcSubtitle.setText(route);
             } else if (link.optBoolean("configured") || "timed_out".equals(linkState)) {
                 pcSubtitle.setText(Format.linkDetail(link));
             } else {
@@ -669,7 +754,7 @@ public final class LauncherActivity extends NlActivity implements AgentClient.Ob
 
     private void confirmDisconnect() {
         new AlertDialog.Builder(this)
-                .setTitle("断开电脑？")
+                .setTitle("取消配对？")
                 .setMessage("断开后手机不再自动连接这台电脑，需要重新配对才能恢复。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("断开", (dialog, which) -> client.call(service -> {

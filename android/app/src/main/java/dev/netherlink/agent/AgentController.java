@@ -105,6 +105,7 @@ final class AgentController {
     private String runtimeError;
     private long runtimeCachedAt;
     private String linkEndpoint;
+    private ConnectionPresets presets = new ConnectionPresets();
 
     private AgentController(Context app) {
         this.app = app;
@@ -142,7 +143,12 @@ final class AgentController {
         }
         JSONObject saved = readJson(new File(app.getFilesDir(), LINK_SETTINGS));
         if (saved != null && runtimePort > 0) {
-            connectPc(saved.optString("endpoint"), saved.optString("token"), LinkMode.RESTORE);
+            try {
+                presets = ConnectionPresets.from(saved);
+                connectPc(presets, saved.optString("token"), LinkMode.RESTORE, !saved.has("presets"));
+            } catch (JSONException | IllegalArgumentException e) {
+                Log.w(TAG, "Invalid saved connection presets");
+            }
         }
         scheduleTick();
         changed();
@@ -437,22 +443,49 @@ final class AgentController {
     enum LinkMode { PAIR, RESTORE, SAVE }
 
     synchronized JSONObject connectPc(String endpoint, String token, LinkMode mode) {
-        if (endpoint == null || endpoint.isEmpty() || token == null || token.isEmpty()) {
-            return failure("invalid_argument", "需要 endpoint 与 token");
-        }
-        String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
-        endpoint = withUsbFirst(endpoint);
-        collectIssuedPairing(); // 切换链路前不要丢掉上一次已签发、还没轮询到的凭据
-        String raw = NativeAgent.connectPc(endpoint, token, deviceId(), deviceName, mode == LinkMode.PAIR);
-        Log.i(TAG, "pc_link " + raw);
+        if (endpoint == null || endpoint.isEmpty()) return failure("invalid_argument", "缺少电脑地址");
         try {
-            JSONObject result = new JSONObject(raw);
+            ConnectionPresets next = ConnectionPresets.from(new JSONObject().put("endpoint", withUsbFirst(endpoint)));
+            return connectPc(next, token, mode, true);
+        } catch (JSONException e) {
+            return failure("invalid_argument", "地址无效");
+        }
+    }
+
+    synchronized JSONObject savePresets(String data) {
+        collectIssuedPairing();
+        JSONObject saved = readJson(new File(app.getFilesDir(), LINK_SETTINGS));
+        if (saved == null) return failure("invalid_argument", "请先配对电脑");
+        try {
+            ConnectionPresets next = ConnectionPresets.from(new JSONObject(data));
+            next.validate();
+            String key = saved.optString("token");
+            if (key.length() != 32) return failure("invalid_argument", "请先使用新版电脑端配对");
+            return connectPc(next, key, LinkMode.SAVE, false);
+        } catch (JSONException | IllegalArgumentException e) {
+            return failure("invalid_argument", e.getMessage());
+        }
+    }
+
+    private JSONObject connectPc(ConnectionPresets next, String token, LinkMode mode, boolean discover) {
+        String endpoint = next.targets();
+        if (endpoint.isEmpty() || token == null || token.isEmpty()) return failure("invalid_argument", "缺少地址或凭据");
+        collectIssuedPairing();
+        try {
+            boolean unchanged = mode == LinkMode.SAVE && !discover && endpoint.equals(linkEndpoint)
+                    && next.selection.equals(presets.selection);
+            String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
+            JSONObject result = unchanged ? new JSONObject().put("ok", true) :
+                    new JSONObject(NativeAgent.connectPc(endpoint, token, deviceId(), deviceName,
+                            mode == LinkMode.PAIR, ConnectionPresets.AUTO.equals(next.selection), discover));
             if (result.optBoolean("ok") && mode == LinkMode.SAVE) {
-                write(new File(app.getFilesDir(), LINK_SETTINGS),
-                        new JSONObject().put("endpoint", endpoint).put("token", token).toString());
+                JSONObject saved = discover ? new JSONObject().put("endpoint", endpoint) : next.json();
+                if (!write(new File(app.getFilesDir(), LINK_SETTINGS), saved.put("token", token).toString()))
+                    return failure("internal_error", "无法保存连接预设");
             }
             if (result.optBoolean("ok")) {
                 linkEndpoint = endpoint;
+                if (mode != LinkMode.PAIR) presets = next;
             }
             updateLocks();
             changed();
@@ -569,6 +602,7 @@ final class AgentController {
         }
         try {
             linkEndpoint = new JSONObject(pairing).getString("endpoint");
+            presets = ConnectionPresets.from(new JSONObject(pairing));
             write(new File(app.getFilesDir(), LINK_SETTINGS), pairing);
             Log.i(TAG, "pc_link paired, long-term token saved for " + linkEndpoint);
         } catch (JSONException e) {
@@ -578,6 +612,7 @@ final class AgentController {
 
     synchronized void disconnectPc() {
         NativeAgent.disconnectPc();
+        presets = new ConnectionPresets();
         if (!new File(app.getFilesDir(), LINK_SETTINGS).delete()) {
             Log.i(TAG, "pc_link no saved settings");
         }
@@ -769,6 +804,7 @@ final class AgentController {
                 updateLocks();
             }
             link.put("configured", linkEndpoint != null);
+            link.put("profile", presets.json());
             JSONObject runtime = runtimeJson();
             return new JSONObject()
                     .put("agent", agent)
@@ -904,11 +940,11 @@ final class AgentController {
         }
     }
 
-    static void write(File file, String text) {
+    static boolean write(File file, String text) {
         File parent = file.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
             Log.w(TAG, "cannot create " + parent);
-            return;
+            return false;
         }
         File temporary = new File(file.getPath() + ".tmp");
         try (FileOutputStream stream = new FileOutputStream(temporary)) {
@@ -916,10 +952,12 @@ final class AgentController {
             stream.getFD().sync();
         } catch (IOException e) {
             Log.w(TAG, "cannot write " + file, e);
-            return;
+            return false;
         }
         if (!temporary.renameTo(file)) {
             Log.w(TAG, "cannot rename " + temporary);
+            return false;
         }
+        return true;
     }
 }

@@ -191,6 +191,17 @@ public final class AgentService extends Service {
         }
 
         @Override
+        public String savePresets(String data) {
+            return controller.savePresets(data).toString();
+        }
+
+        @Override
+        public String testRoute(String uri) {
+            int ms = NativeAgent.testRoute(uri);
+            return "{\"ms\":" + ms + "}";
+        }
+
+        @Override
         public void disconnectPc() {
             controller.disconnectPc();
         }
