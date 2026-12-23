@@ -54,11 +54,29 @@ namespace nl::gui {
             auto slot = pool_.slot(n);
             if (!slot.id || slot.index >= data.size() || data.id(slot.index) != slot.id) break;
             selected_ = slot.id;
-            follow(false);
-            for (std::size_t i = 0; i < views_.size(); i++) views_[i].row->SetClass("picked", i == n);
-            return &data.at(slot.index);
+            viewport_->Focus();
+            return navigate(0);
         }
         return nullptr;
+    }
+    const Row* VirtualList::selected() const {
+        const auto index = data.indexOf(selected_);
+        return index == data.size() ? nullptr : &data.at(index);
+    }
+    const Row* VirtualList::navigate(int delta) {
+        if (!pitch_ || data.size() == 0) return nullptr;
+        auto i = data.indexOf(selected_);
+        if (i == data.size()) i = std::min(data.size() - 1, static_cast<std::size_t>(anchored_));
+        else
+            i = static_cast<std::size_t>(std::clamp(static_cast<int>(i) + delta, 0, static_cast<int>(data.size() - 1)));
+        selected_ = data.id(i);
+        for (std::size_t j = 0; j < views_.size(); ++j)
+            views_[j].row->SetClass("picked", pool_.slot(j).id == selected_);
+        follow(false);
+        // The detail pane can shrink the viewport after the click.
+        // Wait until sync() knows the new height before revealing the selection.
+        reveal_ = true;
+        return &data.at(i);
     }
     void VirtualList::prepare(float dpi) {
         const int pitch = std::max(1, int(std::round(25 * dpi)));
@@ -83,6 +101,14 @@ namespace nl::gui {
             removed_        = data.removed();
             float scroll    = follow_ ? std::max(0.f, float(heightRows_ * pitch) - height)
                                       : std::max(0.f, (anchored_ - float(lost)) * pitch);
+            if (reveal_ && !follow_) {
+                const auto i = data.indexOf(selected_);
+                if (i < data.size()) {
+                    const auto top = static_cast<float>(i * pitch);
+                    scroll         = std::clamp(scroll, top + std::min(0.f, pitch - height), top);
+                }
+            }
+            reveal_ = false;
             viewport_->SetScrollTop(scroll);
             positionDirty_ = false;
             dirty          = true;

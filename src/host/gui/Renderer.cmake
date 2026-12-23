@@ -48,20 +48,45 @@ renderer_replace("m_swapchain_images.resize(count);" [=[
     }
     m_swapchain_images.resize(count);]=])
 
-# Acquisition can fail during a live resize before WM_SIZE has arrived.
+# Unlike the sample loop, the desktop may not draw again until the next input.
+# Keep the previous swapchain alive until its replacement exists, and let the
+# host retry a missed frame instead of sleeping on an unpresented swapchain.
+string(FIND "${renderer}" "void RenderInterface_VK::SetViewport(" begin_viewport)
+string(FIND "${renderer}" "bool RenderInterface_VK::Initialize(" end_viewport)
+if(begin_viewport LESS 0 OR end_viewport LESS_EQUAL begin_viewport)
+    message(FATAL_ERROR "Review the RmlUi viewport implementation before updating")
+endif()
+string(SUBSTRING "${renderer}" 0 ${begin_viewport} before_viewport)
+string(SUBSTRING "${renderer}" ${end_viewport} -1 after_viewport)
+set(renderer "${before_viewport}#include \"swapchain.inl\"\n${after_viewport}")
+renderer_replace("info.oldSwapchain = nullptr;" "info.oldSwapchain = m_p_swapchain;")
+renderer_replace("VkResult status = vkCreateSwapchainKHR(m_p_device, &info, nullptr, &m_p_swapchain);" [=[
+    VkSwapchainKHR next = VK_NULL_HANDLE;
+    VkResult status = vkCreateSwapchainKHR(m_p_device, &info, nullptr, &next);
+    m_p_swapchain = status == VK_SUCCESS ? next : VK_NULL_HANDLE;
+    if (status != VK_SUCCESS) {
+        m_image_index = status == VK_ERROR_OUT_OF_DATE_KHR ? retryFrame : failedFrame;
+        return;
+    }]=])
+# Only image views, framebuffers and depth storage depend on the extent. RmlUi
+# uses dynamic viewport/scissor, so keep the pipelines across same-format resizes.
+renderer_replace("CreateRenderPass();" "const bool rebuild = !m_p_render_pass; if (rebuild) CreateRenderPass();")
+renderer_replace("Create_Pipelines();" "if (rebuild) Create_Pipelines();")
+renderer_replace("m_texture_depthstencil.m_p_vk_image = nullptr;" "m_texture_depthstencil = {};")
 renderer_replace("RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, \"failed to vkAcquireNextImageKHR (see status)\");" [=[
     if (status == VK_ERROR_OUT_OF_DATE_KHR) {
-        RecreateSwapchain();
-        m_image_index = UINT32_MAX;
+        m_image_index = retryFrame;
         return;
     }
     if ((status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) || m_image_index >= m_semaphores_finished_render.size()) {
-        m_image_index = UINT32_MAX - 1;
+        m_image_index = failedFrame;
         return;
     }]=])
 renderer_replace("Wait();\n\n\tUpdate_PendingForDeletion_Textures_By_Frames();" [=[Wait();
-    if (m_image_index == UINT32_MAX) return;
-    if (m_image_index == UINT32_MAX - 1) throw std::runtime_error("Vulkan swapchain unavailable");
+    if (!IsSwapchainValid()) return;
     Update_PendingForDeletion_Textures_By_Frames();]=])
+renderer_replace("RecreateSwapchain();" "if (status == VK_ERROR_OUT_OF_DATE_KHR) m_image_index = retryFrame;")
+renderer_replace("RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, \"failed to vkQueuePresentKHR\");"
+    "m_image_index = failedFrame;")
 renderer_replace("m_memory_pool.Initialize(kVideoMemoryForAllocation," "m_memory_pool.Initialize(4 * kVideoMemoryForAllocation,")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp" CONTENT "#include <stdexcept>\n${renderer}")

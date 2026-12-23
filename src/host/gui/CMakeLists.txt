@@ -28,6 +28,7 @@ set(backends "${rmlui_SOURCE_DIR}/Backends")
 include(Renderer.cmake)
 add_library(nl_gui_backend STATIC "${backends}/RmlUi_Platform_Win32.cpp" "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp")
 target_include_directories(nl_gui_backend SYSTEM PUBLIC "${backends}")
+target_include_directories(nl_gui_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(nl_gui_backend PUBLIC RmlUi::Core imm32)
 
 add_library(nl_gui_model STATIC workspace.cpp)
@@ -40,7 +41,7 @@ netherlink_target_defaults(nl_gui_bridge)
 target_link_libraries(nl_gui_bridge PUBLIC nl_gui_model PRIVATE NetherLink::cli windowscodecs ole32)
 
 enable_language(RC)
-add_executable(nlk_gui WIN32 main.cpp desktop.cpp virtual_list.cpp desktop.rc)
+add_executable(nlk_gui WIN32 main.cpp desktop.cpp menus.cpp virtual_list.cpp desktop.rc)
 set_source_files_properties(desktop.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop.ico"
     COMPILE_DEFINITIONS "NLK_MAJOR=${PROJECT_VERSION_MAJOR};NLK_MINOR=${PROJECT_VERSION_MINOR};NLK_PATCH=${PROJECT_VERSION_PATCH}")

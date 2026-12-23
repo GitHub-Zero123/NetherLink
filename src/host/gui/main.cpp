@@ -17,6 +17,14 @@ namespace nl::embedded {
 namespace {
     using nl::gui::Desktop;
     struct Platform final : SystemInterface_Win32 {
+        HWND hwnd = nullptr;
+        void SetMouseCursor(const Rml::String& name) override {
+            if (name == "resize-horizontal") {
+                auto cursor = LoadCursorW(nullptr, IDC_SIZEWE);
+                SetCursor(cursor);
+                SetClassLongPtrW(hwnd, GCLP_HCURSOR, reinterpret_cast<LONG_PTR>(cursor));
+            } else SystemInterface_Win32::SetMouseCursor(name);
+        }
         bool LogMessage(Rml::Log::Type level, const Rml::String& msg) override {
             OutputDebugStringW(RmlWin32::ConvertToUTF16(msg + "\n").c_str());
             if (trace && level <= Rml::Log::LT_WARNING) trace << msg << std::endl;
@@ -47,37 +55,75 @@ namespace {
         Renderer                    vk;
         Rml::Context*               context = nullptr;
         std::unique_ptr<Desktop>    desktop;
-        bool                        running = true, dirty = true, resize = true;
+        bool                        running = true, dirty = true, sizing = false, drawing = false;
+        Rml::Vector2i               viewport{};
+        UINT                        viewportDpi = 0;
+        unsigned                    rebuilds    = 0;
+        double                      next        = INFINITY;
+        std::exception_ptr          paintError;
+        std::optional<bool>         rounded;
         unsigned                    draws = 0;
-        void                        corners(bool maximized) const {
+        void                        corners(bool maximized) {
+            if (rounded && *rounded == !maximized) return;
+            rounded = !maximized;
             // Let DWM clip the swapchain and shadow together. A window region disables
             // native antialiasing and leaves jagged corners on high-DPI monitors.
             constexpr DWORD cornerPreference = 33;                  // DWMWA_WINDOW_CORNER_PREFERENCE
             const DWORD     preference       = maximized ? 1u : 2u; // DONOTROUND / ROUND
             DwmSetWindowAttribute(handle, cornerPreference, &preference, sizeof(preference));
         }
-        void draw() {
+        bool draw() {
             RECT rc{};
             GetClientRect(handle, &rc);
-            if (rc.right <= 0 || rc.bottom <= 0 || IsIconic(handle)) return;
-            const auto dpi = GetDpiForWindow(handle) / 96.f;
-            if (resize || !vk.IsSwapchainValid()) {
-                resize = false;
-                vk.SetViewport(rc.right, rc.bottom);
-                context->SetDimensions({rc.right, rc.bottom});
-                context->SetDensityIndependentPixelRatio(dpi);
+            if (rc.right <= 0 || rc.bottom <= 0 || IsIconic(handle)) return false;
+            const Rml::Vector2i size{rc.right, rc.bottom};
+            const auto          dpi = GetDpiForWindow(handle);
+            // DWM sends WM_SIZE for non-client changes too, including theme changes.
+            // A same-size notification must not discard the last presented image.
+            if (viewport != size || !vk.IsSwapchainValid()) {
+                vk.SetViewport(size.x, size.y);
+                ++rebuilds;
+                if (!vk.IsSwapchainValid()) return false;
+                viewport = size;
+                context->SetDimensions(size);
             }
-            if (!vk.IsSwapchainValid()) return;
-            desktop->update(dpi);
+            if (viewportDpi != dpi) {
+                viewportDpi = dpi;
+                context->SetDensityIndependentPixelRatio(dpi / 96.f);
+            }
+            desktop->update(dpi / 96.f);
             vk.BeginFrame();
+            if (!vk.IsSwapchainValid()) return false;
             // Dynamic scissor must be defined before the first un-clipped draw.
             vk.EnableScissorRegion(false);
             context->Render();
             vk.EndFrame();
+            if (!vk.IsSwapchainValid()) return false;
             ++draws;
+            return true;
+        }
+        void paint() {
+            if (drawing || !running || IsIconic(handle)) return;
+            drawing = true;
+            dirty   = false;
+            try {
+                const double start = system.GetElapsedTime();
+                if (draw()) {
+                    // Short hover transitions should not introduce an unlimited render loop.
+                    next = std::max(start + 1.0 / 120, system.GetElapsedTime() + context->GetNextUpdateDelay());
+                } else {
+                    // An out-of-date acquire/present produced no image. Keep one retry
+                    // scheduled even if there is no more input after a resize.
+                    next = system.GetElapsedTime() + 0.016;
+                }
+            } catch (...) {
+                // This can run inside a Win32 modal resize loop.
+                paintError = std::current_exception();
+                running    = false;
+            }
+            drawing = false;
         }
         void loop() {
-            double next = INFINITY;
             while (running) {
                 MSG msg{};
                 while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -91,12 +137,8 @@ namespace {
                     if (!running) break;
                 }
                 if (!running) break;
-                if (!IsIconic(handle) && (dirty || system.GetElapsedTime() >= next)) {
-                    dirty = false;
-                    draw();
-                    next = system.GetElapsedTime() + context->GetNextUpdateDelay();
-                    if (!vk.IsSwapchainValid()) next = INFINITY;
-                }
+                if (!IsIconic(handle) && (dirty || system.GetElapsedTime() >= next)) paint();
+                if (!running) break;
                 if (dirty && !IsIconic(handle)) continue;
                 DWORD timeout = INFINITE;
                 if (!IsIconic(handle) && std::isfinite(next))
@@ -105,6 +147,7 @@ namespace {
                     );
                 MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
+            if (paintError) std::rethrow_exception(paintError);
         }
     };
     Window* app = nullptr;
@@ -204,16 +247,39 @@ namespace {
         case WM_PAINT: {
             PAINTSTRUCT paint;
             BeginPaint(hwnd, &paint);
-            EndPaint(hwnd, &paint);
             win.dirty = true;
+            // Also cover restore/maximize: the compositor can expose the client
+            // area as soon as EndPaint returns.
+            if (ui && (win.sizing || (IsWindowVisible(hwnd) && win.draws && !IsIconic(hwnd)))) win.paint();
+            EndPaint(hwnd, &paint);
             return 0;
         }
+        case WM_ENTERSIZEMOVE:
+            if (ui) ui->dismissPopups();
+            win.sizing = true;
+            return 0;
+        case WM_EXITSIZEMOVE:
+            win.sizing = false;
+            win.dirty  = true;
+            return 0;
+        case WM_NCACTIVATE:
+            if (ui && !wp) {
+                ui->dismissPopups();
+                win.dirty = true;
+            }
+            return DefWindowProcW(hwnd, msg, wp, -1);
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
-            win.resize = win.dirty = true;
+            win.dirty = true;
             if (win.handle && wp != SIZE_MINIMIZED) win.corners(wp == SIZE_MAXIMIZED);
-            if (ui) ui->visible(wp != SIZE_MINIMIZED);
+            if (ui) {
+                ui->dismissPopups();
+                ui->visible(wp != SIZE_MINIMIZED);
+            }
+            // DefWindowProc owns the message pump until a sizing drag ends.
+            if (ui && win.sizing && wp != SIZE_MINIMIZED && !win.drawing)
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
             return 0;
         case WM_DPICHANGED: {
             auto* rect = reinterpret_cast<RECT*>(lp);
@@ -226,7 +292,7 @@ namespace {
                 rect->bottom - rect->top,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
-            win.resize = win.dirty = true;
+            win.dirty = true;
             return 0;
         }
         case WM_SETTINGCHANGE:
@@ -254,7 +320,8 @@ namespace {
             if (ui && !win.ime.IsComposing() && ui->key(wp)) return 0;
             break;
         case WM_LBUTTONDBLCLK:
-            if (ui && ui->mouse(WM_LBUTTONDOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
+            win.dirty = true;
+            if (ui && ui->mouse(msg, GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
             msg = WM_LBUTTONDOWN;
             break;
         case WM_MOUSEMOVE:
@@ -323,6 +390,7 @@ namespace {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
         );
         w.corners(false);
+        w.system.hwnd = w.handle;
         w.system.SetWindow(w.handle);
         auto module = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module) throw std::runtime_error("未找到 Vulkan 运行库。请更新显卡驱动，或继续使用 nlk.exe。");
@@ -405,7 +473,32 @@ namespace {
             click("addPath");
             if (!doc->GetElementById("path0")) throw std::runtime_error("Add path interaction failed");
             click("cancel");
+            const auto beforeTheme = w.rebuilds;
             click("theme");
+            auto menuVisible = [&] { return !doc->GetElementById("popup")->IsClassSet("hidden"); };
+            if (!menuVisible() || !doc->GetElementById("menuItem0")->IsClassSet("checked"))
+                throw std::runtime_error("Theme menu did not show the system preference");
+            click("menuItem1");
+            if (menuVisible() || doc->IsClassSet("dark")) throw std::runtime_error("Light theme selection failed");
+            click("theme");
+            w.desktop->key(VK_END);
+            w.desktop->key(VK_RETURN);
+            w.desktop->dispatch();
+            w.draw();
+            if (!doc->IsClassSet("dark") || menuVisible()) throw std::runtime_error("Dark theme selection failed");
+            click("theme");
+            w.desktop->key(VK_ESCAPE);
+            if (menuVisible()) throw std::runtime_error("Menu did not close on Escape");
+            click("theme");
+            click("menuItem0");
+            if (w.rebuilds != beforeTheme) throw std::runtime_error("Theme change recreated the swapchain");
+            click("devices");
+            if (!menuVisible()) throw std::runtime_error("Device menu did not open");
+            click("tab0");
+            if (menuVisible()) throw std::runtime_error("Outside click did not close menu");
+            click("moreActions");
+            if (!menuVisible()) throw std::runtime_error("Actions menu failed");
+            w.desktop->key(VK_ESCAPE);
             click("localSearch");
             if (doc->GetElementById("filterBar")->IsClassSet("hidden")) throw std::runtime_error("Log search failed");
             click("clearFilter");
@@ -414,6 +507,44 @@ namespace {
             click("errors");
             if (view->GetScrollHeight() > extent / 2) throw std::runtime_error("Log error filter failed");
             click("errors");
+            click("logView");
+            auto*      detail   = static_cast<Rml::ElementFormControl*>(doc->GetElementById("output"));
+            const auto selected = detail->GetValue();
+            if (selected.empty() || !w.desktop->key(VK_DOWN) || selected == detail->GetValue())
+                throw std::runtime_error("Log navigation failed");
+            click("hideResult");
+            w.desktop->action("latest");
+            w.draw();
+            click("launch");
+            if (!menuVisible()) throw std::runtime_error("Missing device selection on offline launch");
+            w.desktop->key(VK_ESCAPE);
+            click("pageMenu");
+            click("menuItem2");
+            if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
+            click("tab0");
+            click("localSearch");
+            static_cast<Rml::ElementFormControl*>(doc->GetElementById("filter"))->SetValue("no matching rows");
+            w.desktop->action("filter");
+            w.draw();
+            click("resetFilters");
+            if (view->GetScrollHeight() < extent) throw std::runtime_error("Reset filters failed");
+            SendMessageW(w.handle, WM_ENTERSIZEMOVE, 0, 0);
+            for (int i = 0; i < 12; ++i) {
+                auto previous = w.draws;
+                SetWindowPos(
+                    w.handle,
+                    nullptr,
+                    0,
+                    0,
+                    MulDiv(1150 - i * 12, dpi, 96),
+                    MulDiv(740 - i * 6, dpi, 96),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                );
+                if (w.draws == previous) SendMessageW(w.handle, WM_PAINT, 0, 0);
+                if (w.draws == previous) throw std::runtime_error("Sizing loop did not present");
+            }
+            SendMessageW(w.handle, WM_EXITSIZEMOVE, 0, 0);
+            w.system.trace << "12 live resizes; no swapchain rebuilds during theme changes" << std::endl;
             SetWindowPos(
                 w.handle,
                 nullptr,
@@ -427,6 +558,11 @@ namespace {
             checkFrame(w, *doc);
             w.context->ProcessMouseLeave();
             w.draw();
+            // Finish any short hover transitions before checking the static frame.
+            for (int i = 0; i < 20 && w.context->GetNextUpdateDelay() < 1.0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                w.draw();
+            }
             w.system.trace << "idle delay " << w.context->GetNextUpdateDelay() << std::endl;
             if (w.context->GetNextUpdateDelay() < 3600) throw std::runtime_error("Unexpected periodic redraw");
             // Exercise the same blocking pump used by the interactive window.
@@ -438,6 +574,9 @@ namespace {
             w.loop();
             w.system.trace << "additional idle frames after initial paint: " << w.draws - initial - 1 << std::endl;
         } else {
+            // Never expose an uninitialized surface while WIC uploads the atlas
+            // and FreeType builds the first set of glyphs.
+            if (!w.draw() && !w.draw()) throw std::runtime_error("无法显示首帧，请检查 Vulkan 驱动");
             ShowWindow(w.handle, SW_SHOWNORMAL);
             w.loop();
         }

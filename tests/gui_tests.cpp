@@ -30,12 +30,19 @@ namespace {
         const auto before = writes;
         pool.update(feed, 99000, 32, bind);
         CHECK(writes == before + 41);
+        const auto first = feed.id(0), stable = feed.id(99000);
         feed.append({"", "INFO", "CLI", "100000"});
+        CHECK(feed.indexOf(first) == feed.size());
+        CHECK(feed.indexOf(stable) == 98999);
         CHECK(feed.size() == 100000);
         CHECK(feed.errors() == 9999);
         pool.update(feed, 98999, 32, bind);
         CHECK(writes == before + 41);
         feed.filter("99", "ERROR", "CLI");
+        CHECK(feed.errors() == feed.size());
+        CHECK(feed.filtered());
+        CHECK(feed.indexOf(stable) < feed.size());
+        CHECK(feed.indexOf(stable + 1) == feed.size());
         for (std::size_t i = 0; i < feed.size(); ++i)
             CHECK(feed.at(i).level == "ERROR" && feed.at(i).text.find("99") != std::string::npos);
         feed.clear();

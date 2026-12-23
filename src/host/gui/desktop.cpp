@@ -129,7 +129,7 @@ namespace nl::gui {
         else static_cast<Rml::ElementText*>(element->GetFirstChild())->SetText(v);
     }
     void Desktop::notice(const std::string& message) {
-        text("notice", message.substr(0, 300));
+        text("noticeText", message.substr(0, 300));
         show("notice", !message.empty());
     }
     void Desktop::output(const std::string& title, const std::string& body) {
@@ -168,11 +168,16 @@ namespace nl::gui {
             &light,
             &size
         );
-        const auto& t    = workspace_.theme;
-        const BOOL  dark = t == "dark" || (t == "system" && !light);
-        DwmSetWindowAttribute(window_, 20, &dark, sizeof(dark));
-        doc_.SetClass("dark", dark != FALSE);
-        text("themeTip", t == "dark" ? "深色 · 切换主题" : t == "light" ? "浅色 · 切换主题" : "跟随系统 · 切换主题");
+        const auto& t       = workspace_.theme;
+        const bool  dark    = t == "dark" || (t == "system" && !light);
+        BOOL        animate = FALSE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+        doc_.SetClass("motion", animate != FALSE);
+        if (dark_ == dark) return;
+        dark_                = dark;
+        const BOOL frameDark = dark;
+        DwmSetWindowAttribute(window_, 20, &frameDark, sizeof(frameDark));
+        doc_.SetClass("dark", dark);
     }
     void Desktop::layout() {
         show("sidebar", !workspace_.collapsed);
@@ -193,7 +198,10 @@ namespace nl::gui {
                   + "</span></div></button><div class='handle' id='grip" + n
                   + "'><img class='glyph' sprite='grip'/></div></div>";
         }
-        if (rows.empty()) rows = "<div class='noenv'>暂无测试环境</div>";
+        show("setup", rows.empty());
+        show("new", !rows.empty());
+        show("quickActions", !rows.empty());
+        show("moduleBox", false);
         el("environmentList")->SetInnerRML(rows);
         const auto* env = workspace_.current();
         show("chosen", env != nullptr);
@@ -328,6 +336,10 @@ namespace nl::gui {
             live_   = false;
         }
         el("deviceDot")->SetClass("online", !target().empty());
+        std::string name = "选择设备";
+        for (const auto& d : devices_)
+            if (str(d, "id") == device_) name = str(d, "name");
+        text("deviceName", name);
         pendingSync_.clear();
         screen_.clear();
         selectedPath_.clear();
@@ -351,28 +363,20 @@ namespace nl::gui {
         if (devices_ == devices) return;
         const auto oldTarget = target();
         devices_             = devices;
-        auto* select         = static_cast<Rml::ElementFormControlSelect*>(el("devices"));
-        setting_             = true;
-        select->RemoveAll();
-        select->Add("选择设备", "");
         std::string only;
         int         online = 0;
         bool        keep   = false;
-        for (const auto& d : devices) {
-            auto id    = str(d, "id");
-            auto label = str(d, "name");
-            if (devices.size() > 1) label += " · " + id.substr(0, 6);
+        for (const auto& d : devices_) {
+            auto id = str(d, "id");
             if (d.value("online", false)) {
                 ++online;
                 only = id;
-            } else label += " · 离线";
-            select->Add(esc(label), id);
+            }
             keep |= device_ == id;
         }
         const auto next = keep ? device_ : online == 1 ? only : "";
-        select->SetValue(next);
-        setting_ = false;
         if (device_ != next || oldTarget != target()) selectDevice(next);
+        if (menuAnchor_ == "devices") closeMenu();
     }
     void Desktop::schedule() {
         KillTimer(window_, 1);
@@ -488,8 +492,11 @@ namespace nl::gui {
         notice("");
         schedule();
     }
-    void Desktop::operate(bool preview) {
-        auto op = value("operation");
+    void Desktop::operate(const std::string& op, Mode mode) {
+        if (mode != Mode::Preview && op != "pair" && target().empty()) {
+            toggleMenu("devices");
+            return;
+        }
         Args args;
         bool write = false;
         if (op == "list") args = {"world", "list"};
@@ -497,18 +504,19 @@ namespace nl::gui {
         else {
             auto* env = workspace_.current();
             if (!env) throw std::runtime_error("请先创建测试环境");
-            args  = plan(*env, op, world(), value("modules"));
+            args  = plan(*env, op, world(), el("moduleBox")->IsClassSet("hidden") ? "" : value("modules"));
             write = op != "check";
         }
-        if (preview) {
+        if (mode == Mode::Preview) {
             output("操作预览 · 未执行", (target().empty() ? "未选择在线设备" : target()) + "\n" + labelFor(args));
-            previewArgs_   = args;
-            previewTarget_ = target();
+            previewOperation_ = op;
+            previewArgs_      = args;
+            previewTarget_    = target();
             show("execute", op == "pair" || !previewTarget_.empty());
             return;
         }
-        if (previewArgs_ != args || previewTarget_ != target())
-            throw std::runtime_error("目标或参数已经改变，请重新预览。");
+        if (mode == Mode::ConfirmPreview && (previewTarget_ != target() || previewArgs_ != args))
+            throw std::runtime_error("设备、环境或参数已改变，请重新预览。");
         show("execute", false);
         if (op == "sync") {
             args.push_back("--dry-run");
@@ -697,6 +705,42 @@ namespace nl::gui {
             schedule();
             return;
         }
+        if (id.starts_with("menuItem")) {
+            const auto i = index(8);
+            if (i >= menuItems_.size()) return;
+            const auto cmd    = menuItems_[i].action;
+            const auto anchor = menuAnchor_;
+            closeMenu();
+            el(anchor)->Focus();
+            action(cmd);
+            return;
+        }
+        if (id == "theme" || id == "devices" || id == "pageMenu" || id == "moreActions") {
+            toggleMenu(id);
+            return;
+        }
+        closeMenu();
+        if (id.starts_with("theme:")) {
+            const auto old   = workspace_.theme;
+            workspace_.theme = id.substr(6);
+            try {
+                persist();
+            } catch (...) {
+                workspace_.theme = old;
+                throw;
+            }
+            theme();
+            return;
+        }
+        if (id.starts_with("target:")) {
+            const auto chosen = id.substr(7);
+            for (const auto& d : devices_)
+                if (str(d, "id") == chosen) {
+                    selectDevice(chosen);
+                    break;
+                }
+            return;
+        }
         if (id.starts_with("pick")) {
             const auto chosen = choices_.at(std::stoul(matches_.at(index(4)))).second;
             auto       q      = value("query");
@@ -713,7 +757,11 @@ namespace nl::gui {
         }
         if (id != "query") show("choices", false);
         if (id.starts_with("tab") && id.size() == 4 && id.back() >= '0' && id.back() <= '4') switchPage(int(index(3)));
-        else if (id == "new" || id == "edit") edit(id == "new");
+        else if (id == "createFirst" || id == "new" || id == "edit") edit(id != "edit");
+        else if (id == "importFirst") {
+            edit(true);
+            action("import");
+        } else if (id == "dismiss") notice("");
         else if (id.starts_with("env") && id.size() > 3 && isdigit(static_cast<unsigned char>(id[3]))) {
             auto i = index(3);
             if (i >= workspace_.environments.size()) return;
@@ -731,11 +779,6 @@ namespace nl::gui {
             else workspace_.collapsed = !workspace_.collapsed;
             layout();
             persist();
-        } else if (id == "theme") {
-            auto& t = workspace_.theme;
-            t       = t == "system" ? "light" : t == "light" ? "dark" : "system";
-            theme();
-            persist();
         } else if (id == "github")
             ShellExecuteW(
                 window_,
@@ -748,7 +791,7 @@ namespace nl::gui {
         else if (id == "close") PostMessageW(window_, WM_CLOSE, 0, 0);
         else if (id == "min") ShowWindow(window_, SW_MINIMIZE);
         else if (id == "max") ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE);
-        else if (id == "query" || id == "pageMenu" || id == "searchBox") {
+        else if (id == "query" || id == "searchBox") {
             el("query")->Focus();
             search();
         } else if (id == "filterFocus" || id == "localSearch") {
@@ -760,6 +803,10 @@ namespace nl::gui {
             filter();
             el("filter")->Blur();
             show("filterBar", false);
+        } else if (id == "resetFilters") {
+            value("source", "");
+            value("level", "all");
+            action("clearFilter");
         } else if (id == "filter" || id == "level" || id == "source") filter();
         else if (id == "errors") {
             value("level", value("level") == "ERROR" ? "all" : "ERROR");
@@ -768,25 +815,37 @@ namespace nl::gui {
             logs_.follow(true);
             unseen_ = 0;
         } else if (id == "runsLatest") runs_.follow(true);
-        else if (id == "devices") {
-            selectDevice(value("devices"));
+        else if (id == "reloadDevices") request({"devices"});
+        else if (id == "pair") request({"pair"});
+        else if (id == "connect") {
+            if (devices_.empty()) request({"pair"});
+            else toggleMenu("devices");
         } else if (id == "refresh") {
             if (target().empty()) request({"devices"});
             else readLogs();
-        } else if (id == "connect") request({devices_.empty() ? "pair" : "devices"});
-        else if (id == "live") {
-            if (target().empty()) throw std::runtime_error("请先连接设备");
+        } else if (id == "live") {
+            if (target().empty()) {
+                toggleMenu("devices");
+                return;
+            }
             live_ = !live_;
             if (live_) readLogs();
             schedule();
-        } else if (id == "operation" || id.starts_with("op:")) {
-            if (id != "operation") {
-                value("operation", id.substr(3));
-                workspace_.collapsed = false;
-                layout();
-            }
-            show("modules", value("operation") == "python");
-        } else if (id == "preview" || id == "execute") operate(id == "preview");
+        } else if (id == "specifyModules") {
+            show("moduleBox", true);
+            el("modules")->Focus();
+        } else if (id == "cancelModules") {
+            value("modules", "");
+            show("moduleBox", false);
+        } else if (id == "applyModules") {
+            if (value("modules").empty()) throw std::runtime_error("请输入要热更的模块名");
+            operate("python", Mode::Direct);
+        } else if (id == "launch" || id == "sync" || id == "python" || id == "shot") {
+            show("moduleBox", false);
+            operate(id, Mode::Direct);
+        } else if (id.starts_with("do:")) operate(id.substr(3), Mode::Direct);
+        else if (id.starts_with("op:")) operate(id.substr(3), Mode::Preview);
+        else if (id == "execute") operate(previewOperation_, Mode::ConfirmPreview);
         else if (id == "run") code();
         else if (id == "method") {
             bool test = value("method") == "test";
@@ -842,8 +901,7 @@ namespace nl::gui {
         }
         auto id = actionId(node);
         if (event.GetType() == "change") {
-            if (id == "query" || id == "devices" || id == "operation" || id == "filter" || id == "level"
-                || id == "source" || id == "method") {
+            if (id == "query" || id == "filter" || id == "level" || id == "source" || id == "method") {
                 if (actions_.empty() || actions_.back() != id) actions_.push_back(id);
             }
             return;
@@ -851,10 +909,7 @@ namespace nl::gui {
         if (id == "logView" || id == "runView") {
             if (const auto* row = (id == "logView" ? logs_ : runs_).select(node))
                 output(row->stamp + "   " + row->source, row->text);
-        } else if (
-            id != "devices" && id != "method" && id != "operation" && id != "level" && id != "filter" && id != "source"
-        )
-            actions_.push_back(id);
+        } else if (id != "method" && id != "level" && id != "filter" && id != "source") actions_.push_back(id);
     }
     // DOM mutations are deferred until the Win32/RmlUi input dispatch stack has unwound.
     void Desktop::dispatch() {
@@ -871,6 +926,7 @@ namespace nl::gui {
     }
 
     bool Desktop::key(WPARAM k) {
+        if (menuKey(k)) return true;
         if (k == VK_ESCAPE) {
             if (!drag_.empty()) cancelDrag();
             else if (editing_) actions_.push_back("cancel");
@@ -894,6 +950,21 @@ namespace nl::gui {
             }
         }
         const bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
+        if ((page_ == 0 || page_ == 4) && context_.GetFocusElement() == el(page_ == 0 ? "logView" : "runView")) {
+            auto& list = page_ == 0 ? logs_ : runs_;
+            if (k == VK_UP || k == VK_DOWN) {
+                if (auto* row = list.navigate(k == VK_UP ? -1 : 1)) output(row->stamp + "   " + row->source, row->text);
+                return true;
+            }
+            if (ctrl && k == 'C') {
+                if (auto* row = list.selected()) Rml::GetSystemInterface()->SetClipboardText(row->text);
+                return true;
+            }
+            if (ctrl && k == VK_END) {
+                list.follow(true);
+                return true;
+            }
+        }
         if (ctrl && k == 'K') {
             el("query")->Focus();
             search();
@@ -916,14 +987,27 @@ namespace nl::gui {
         return id == "header" || id == "actions" || id == "winButtons" ? HTCAPTION : HTCLIENT;
     }
     bool Desktop::mouse(UINT msg, int x, int y) {
+        if (msg == WM_LBUTTONDBLCLK && !editing_) {
+            if (actionId(context_.GetElementAtPoint({float(x), float(y)})) != "divider") return false;
+            workspace_.sidebar = Workspace{}.sidebar;
+            layout();
+            try {
+                persist();
+            } catch (const std::exception& e) {
+                notice(e.what());
+            }
+            return true;
+        }
         if (msg == WM_LBUTTONDOWN && !editing_) {
             const auto id = actionId(context_.GetElementAtPoint({float(x), float(y)}));
+            if (!menuAnchor_.empty() && id != menuAnchor_ && id != "popup" && !id.starts_with("menuItem")) closeMenu();
             if (id != "query" && !id.starts_with("pick")) show("choices", false);
             if (id != "divider" && id != "dock" && !id.starts_with("grip")) return false;
             drag_     = id;
             dragX_    = x;
             dragY_    = y;
             oldWidth_ = workspace_.sidebar;
+            el("divider")->SetClass("dragging", id == "divider");
             SetCapture(window_);
             return true;
         }
@@ -933,7 +1017,28 @@ namespace nl::gui {
             workspace_.sidebar =
                 std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 184, maxWidth);
         }
+        if (msg == WM_MOUSEMOVE && drag_ == "dock") {
+            const auto width = context_.GetDimensions().x;
+            auto*      hint  = el("dropHint");
+            const auto bar   = el("sidebar")->GetOffsetWidth();
+            hint->SetProperty("width", std::to_string(int(bar)) + "px");
+            hint->SetProperty("left", std::to_string(x > width * .65f ? int(width - bar) : 0) + "px");
+            show("dropHint", std::abs(x - dragX_) > 4 * dpi_ && (x < width * .35f || x > width * .65f));
+        }
+        if (msg == WM_MOUSEMOVE && drag_.starts_with("grip")) {
+            const auto from = std::stoul(drag_.substr(4));
+            for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
+                auto* row = el("item" + std::to_string(i));
+                auto  pos = row->GetAbsoluteOffset(Rml::BoxArea::Border);
+                bool  inside =
+                    y >= pos.y && y < pos.y + row->GetOffsetHeight() && x >= pos.x && x < pos.x + row->GetOffsetWidth();
+                row->SetClass("dragging", i == from);
+                row->SetClass("before", inside && from > i);
+                row->SetClass("after", inside && from < i);
+            }
+        }
         if (msg == WM_LBUTTONUP) {
+            clearDropHint();
             auto drag = std::exchange(drag_, {});
             ReleaseCapture();
             if (drag == "dock") {
@@ -945,7 +1050,8 @@ namespace nl::gui {
                 for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
                     auto*      row = el("item" + std::to_string(i));
                     const auto pos = row->GetAbsoluteOffset();
-                    if (y >= pos.y && y <= pos.y + row->GetOffsetHeight()) {
+                    if (x >= pos.x && x < pos.x + row->GetOffsetWidth() && y >= pos.y
+                        && y < pos.y + row->GetOffsetHeight()) {
                         workspace_.reorder(from, i);
                         break;
                     }
@@ -961,12 +1067,80 @@ namespace nl::gui {
         }
         return true;
     }
+    void Desktop::clearDropHint() {
+        show("dropHint", false);
+        el("divider")->SetClass("dragging", false);
+        if (!drag_.starts_with("grip")) return;
+        for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
+            auto* row = el("item" + std::to_string(i));
+            for (auto name : {"before", "after", "dragging"}) row->SetClass(name, false);
+        }
+    }
     void Desktop::cancelDrag() {
         if (drag_.empty()) return;
+        clearDropHint();
         workspace_.sidebar = oldWidth_;
         drag_.clear();
         ReleaseCapture();
         layout();
+    }
+    void Desktop::hint() {
+        const auto id       = actionId(context_.GetHoverElement());
+        const auto now      = Rml::GetSystemInterface()->GetElapsedTime();
+        const auto eligible = !editing_ && drag_.empty() && menuAnchor_.empty() && el("choices")->IsClassSet("hidden");
+        if (!eligible || id != hintTarget_) {
+            hintTarget_ = eligible ? id : "";
+            hintSince_  = now;
+            if (!el("tooltip")->IsClassSet("hidden")) {
+                show("tooltip", false);
+                context_.Update();
+            }
+        }
+        if (!eligible || !el("tooltip")->IsClassSet("hidden")) return;
+        static constexpr std::pair<std::string_view, std::string_view> labels[] = {
+            {"toggle", "显示或隐藏测试环境   Alt 1"},
+            {"theme", "切换主题"},
+            {"github", "打开 GitHub 仓库"},
+            {"pageMenu", "切换工作页"},
+            {"refresh", "刷新日志"},
+            {"localSearch", "在日志中查找   Ctrl F"},
+            {"collapse", "收起侧栏"},
+            {"dock", "拖动换边，或单击切换停靠位置"},
+            {"divider", "拖动调整宽度"},
+            {"live", "开启或停止实时读取"},
+            {"sync", "先检查差异，再确认同步"},
+            {"python", "重载手机上的模块，不上传本地文件"},
+            {"launch", "启动或复用当前存档，不自动同步"}
+        };
+        for (auto [key, label] : labels) {
+            if (key != id) continue;
+            const auto remaining = hintSince_ + 0.5 - now;
+            if (remaining > 0) {
+                context_.RequestNextUpdate(remaining);
+                return;
+            }
+            auto*      button = el(id);
+            const auto pos    = button->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto extent = context_.GetDimensions();
+            auto*      tip    = el("tooltip");
+            text("tooltip", std::string(label));
+            show("tooltip", true);
+            tip->SetProperty("left", "0px");
+            tip->SetProperty("top", "0px");
+            context_.Update();
+            const float x =
+                std::clamp(pos.x, 6 * dpi_, std::max(6 * dpi_, extent.x - tip->GetOffsetWidth() - 6 * dpi_));
+            const float y = pos.y + button->GetOffsetHeight() + 6 * dpi_;
+            tip->SetProperty("left", std::to_string(int(x)) + "px");
+            tip->SetProperty(
+                "top",
+                std::to_string(
+                    int(y + tip->GetOffsetHeight() < extent.y ? y : pos.y - tip->GetOffsetHeight() - 4 * dpi_)
+                ) + "px"
+            );
+            context_.Update();
+            return;
+        }
     }
     void Desktop::update(float dpi) {
         dpi_ = dpi;
@@ -975,20 +1149,33 @@ namespace nl::gui {
             maximized_ = !maximized_;
             el("maxIcon")->SetAttribute("sprite", maximized_ ? "restore" : "maximize");
         }
-        show("themeTip", actionId(context_.GetHoverElement()) == "theme" && !editing_);
         if (drag_ == "divider") layout();
         if (page_ == 0) {
             const bool empty = !logs_.data.size();
             show("empty", empty);
             if (empty) {
-                const bool connected = !target().empty();
-                text("emptyTitle", !connected ? "等待设备连接" : "暂无匹配日志");
+                const bool        connected = !target().empty();
+                const bool        filtered  = logs_.data.filtered();
+                const std::string icon      = filtered ? "search" : connected ? "logs" : "phone";
+                if (el("emptyIcon")->GetAttribute<std::string>("sprite", "") != icon)
+                    el("emptyIcon")->SetAttribute("sprite", icon);
+                text(
+                    "emptyTitle",
+                    filtered           ? "没有匹配的日志"
+                    : connected        ? "暂无日志"
+                    : devices_.empty() ? "连接安卓设备"
+                                       : "选择调试设备"
+                );
                 text(
                     "emptyHint",
-                    !connected ? "可先在左侧创建测试环境，或连接安卓设备。" : "刷新获取最近一次日志，或开启实时读取。"
+                    filtered           ? "试试更换关键词、会话或日志级别。"
+                    : connected        ? "点击刷新，或开启实时读取。"
+                    : devices_.empty() ? "请在手机上打开 NetherLink，扫码或输入配对码。"
+                                       : "从设备菜单选择在线设备，或配对新设备。"
                 );
-                text("connect", devices_.empty() ? "配对设备" : "刷新设备");
-                show("connect", !connected);
+                text("connect", devices_.empty() ? "配对设备" : "选择设备");
+                show("emptyActions", !connected && !filtered);
+                show("resetFilters", filtered);
             }
             text("errors", std::to_string(logs_.data.errors()) + " 错误");
             el("errors")->SetClass("none", !logs_.data.errors());
@@ -1000,6 +1187,7 @@ namespace nl::gui {
         if (page_ == 4) runs_.prepare(dpi);
         context_.Update();
         if ((page_ == 0 && logs_.sync(dpi)) || (page_ == 4 && runs_.sync(dpi))) context_.Update();
+        hint();
     }
     void Desktop::stress() {
         workspace_.environments = {

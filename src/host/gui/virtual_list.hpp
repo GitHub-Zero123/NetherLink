@@ -21,7 +21,7 @@ namespace nl::gui {
         int               pitch_          = 0;
         float             previousHeight_ = 0;
         float             anchored_       = 0;
-        bool              follow_ = true, positionDirty_ = true;
+        bool              follow_ = true, positionDirty_ = true, reveal_ = false;
         std::uint64_t     selected_ = 0;
         void              grow();
 
@@ -38,6 +38,8 @@ namespace nl::gui {
         void       resetFilter(std::string text, std::string level, std::string source);
         void       clear();
         const Row* select(Rml::Element* target);
+        const Row* navigate(int delta);
+        const Row* selected() const;
         // Call after layout, then update the context again only when nodes changed.
         bool        sync(float dpi);
         void        prepare(float dpi);

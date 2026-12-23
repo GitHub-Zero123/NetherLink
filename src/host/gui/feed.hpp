@@ -24,14 +24,13 @@ namespace nl::gui {
             const auto id  = first_ + rows_.size();
             bytes_        += row.bytes();
             rows_.push_back(std::move(row));
-            if (matches(rows_.back())) visible_.push_back(id);
-            if (rows_.back().level == "ERROR") ++errors_;
+            include(rows_.back(), id);
             while (rows_.size() > maxRows || bytes_ > maxBytes) {
                 if (!visible_.empty() && visible_.front() == first_) {
                     visible_.pop_front();
                     ++removed_;
                 }
-                if (rows_.front().level == "ERROR") --errors_;
+                if (rows_.front().level == "ERROR" && inScope(rows_.front())) --errors_;
                 bytes_ -= rows_.front().bytes();
                 ++first_;
                 rows_.pop_front();
@@ -49,21 +48,31 @@ namespace nl::gui {
             level_  = std::move(level);
             source_ = std::move(source);
             visible_.clear();
-            removed_ = 0;
-            for (std::size_t i = 0; i < rows_.size(); ++i)
-                if (matches(rows_[i])) visible_.push_back(first_ + i);
+            removed_ = errors_ = 0;
+            for (std::size_t i = 0; i < rows_.size(); ++i) include(rows_[i], first_ + i);
             return true;
         }
+        bool          filtered() const { return !text_.empty() || !source_.empty() || !level_.empty(); }
         std::size_t   size() const { return visible_.size(); }
         std::size_t   errors() const { return errors_; }
         std::size_t   removed() const { return removed_; }
         std::uint64_t id(std::size_t index) const { return visible_.at(index); }
-        const Row&    at(std::size_t index) const { return rows_.at(id(index) - first_); }
+        std::size_t   indexOf(std::uint64_t id) const {
+            auto it = std::lower_bound(visible_.begin(), visible_.end(), id);
+            return it != visible_.end() && *it == id ? static_cast<std::size_t>(it - visible_.begin()) : size();
+        }
+        const Row& at(std::size_t index) const { return rows_.at(id(index) - first_); }
 
     private:
-        bool matches(const Row& row) const {
-            return (level_.empty() || row.level == level_) && (source_.empty() || row.source == source_)
+        bool inScope(const Row& row) const {
+            return (source_.empty() || row.source == source_)
                 && (text_.empty() || row.text.find(text_) != std::string::npos);
+        }
+        // Error shortcut counts the current session/query independently of severity.
+        void include(const Row& row, std::uint64_t id) {
+            if (!inScope(row)) return;
+            if (row.level == "ERROR") ++errors_;
+            if (level_.empty() || row.level == level_) visible_.push_back(id);
         }
         std::deque<Row>           rows_;
         std::deque<std::uint64_t> visible_;

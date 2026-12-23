@@ -37,13 +37,15 @@
 }
 * { box-sizing:border-box; }
 body {
- --paper: #ffffff; --panel: #f5f6f9; --rule: #dedfe6; --fg: #262934; --dim: #616679;
+ --paper: #ffffff; --panel: #f5f6f9; --rule: #e2e4eb; --fg: #262934; --dim: #62687a;
+ --hover: #e9ebf2; --float: #ffffff; --press: #dde1ee; --disabled:#9ca1b1;
  --pick: #e7e9fc; --hot: #4853be; --green: #147354; --red: #bc3647; --errorbg: #fff1f2; --warn: #956011;
  width: 100%; height: 100%; margin: 0; color: var(--fg); background-color: var(--paper);
  font-family: ui; font-size: 13dp; line-height: 1.45; display: flex; flex-direction: column;
 }
 body.dark {
- --paper: #1e2024; --panel: #282a30; --rule: #393d46; --fg: #e4e6ef; --dim: #a5acbc;
+ --paper: #1d1f24; --panel: #26282f; --rule: #343741; --fg: #e4e6ef; --dim: #a5acbc;
+ --hover: #333641; --float: #2b2e37; --press: #3f4350; --disabled:#797e8b;
  --pick: #393d5b; --hot: #b4baff; --green: #70d5ab; --red: #ff9096; --errorbg: #38292e; --warn: #e7b267;
 }
 div { display: block; }
@@ -57,11 +59,15 @@ button, input, textarea, select {
  border-radius:5dp; padding:4dp 8dp; font-size:13dp; tab-index:auto;
 }
 button { white-space:nowrap; text-align:center; cursor:pointer; }
-button:hover, option:hover { background-color:var(--pick); }
+button:hover, option:hover { background-color:var(--hover); }
+button:active { background-color:var(--press); }
 button:focus-visible, input:focus, textarea:focus, select:focus { border-color:#777fed; }
 button:disabled { color:var(--dim); }
 button.plain { border-color:transparent; background-color:transparent; }
-button.plain:hover { background-color:var(--pick); }
+button.plain:hover { background-color:var(--hover); }
+button.plain:active { background-color:var(--press); }
+body.motion button.plain, body.motion button.quick { transition:background-color 0.09s cubic-out; }
+button.plain.active { background-color:var(--pick); color:var(--hot); }
 button.primary { background-color:#555ec8; border-color:#555ec8; color:#ffffff; }
 button.primary:hover { background-color:#414abe; }
 button.active, button.active:hover, option:checked { color:var(--hot); background-color:var(--pick); }
@@ -71,7 +77,7 @@ selection { background-color:#5866c9; color:white; }
 select { padding:0; cursor:pointer; }
 select selectvalue { padding:4dp 6dp; white-space:nowrap; overflow:hidden; }
 select selectarrow { width:6dp; height:6dp; border-right:1dp var(--dim); border-bottom:1dp var(--dim); margin:9dp 9dp 0 0; transform:rotate(45deg); }
-select selectbox { margin-top:3dp; padding:3dp; background:var(--paper); border:1dp var(--rule); border-radius:5dp; max-height:300dp; overflow:auto; }
+select selectbox { margin-top:4dp; padding:5dp; background:var(--float); border:1dp var(--rule); border-radius:7dp; max-height:300dp; overflow:auto; }
 select option { display:block; padding:6dp; }
 scrollbarvertical { width:10dp; }
 scrollbarhorizontal { height:10dp; }
@@ -92,43 +98,83 @@ button.active .glyph { image-color:var(--hot); }
 #query { padding:4dp 3dp; background-color:transparent; border:0; }
 .shortcut { font:11dp code; padding:2dp 6dp; background:var(--panel); border:1dp var(--rule); border-radius:4dp; color:var(--dim); pointer-events:none; }
 #actions { justify-content:flex-end; gap:1dp; }
-#devices { width:117dp; border-color:transparent; background:transparent; font-size:12dp; }
-#devices:hover { background:var(--pick); }
-#deviceDot { width:7dp; height:7dp; border-radius:4dp; flex-shrink:0; background-color:var(--dim); }
+#header #theme { width:44dp; }
+#header .caret { width:12dp; height:12dp; margin-left:3dp; }
+#devices { display:flex; align-items:center; justify-content:flex-end; padding:0 5dp; gap:5dp; max-width:126dp; min-width:80dp; }
+#deviceName { font-size:12dp; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; pointer-events:none; }
+#deviceDot { width:7dp; height:7dp; border-radius:4dp; flex-shrink:0; background-color:var(--dim); pointer-events:none; }
 #deviceDot.online { background-color:var(--green); }
-#winButtons { margin-left:5dp; padding-left:7dp; border-left:1dp var(--rule); gap:2dp; }
-#themeTip { position:absolute; top:44dp; right:106dp; z-index:30; font-size:12dp; border:1dp var(--rule); padding:4dp 8dp; background:var(--paper); border-radius:4dp; pointer-events:none; }
-#themeTip.hidden { display:none; }
+#winButtons { margin-left:4dp; padding-left:6dp; border-left:1dp var(--rule); gap:1dp; }
+/* The Vulkan backend doesn't implement the offscreen layers needed by box-shadow. */
+#popup, #choices { position:absolute; z-index:25; padding:5dp; border-radius:9dp; border:1dp #82859966; background:var(--float); }
+#popup { max-height:369dp; overflow-y:auto; }
+#popup.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #quickActions.hidden { display:none; }
+#popup .menu-title { font-size:12dp; padding:6dp 9dp; color:var(--dim); }
+#popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:36dp; width:100%; background:transparent; border:0; padding:0 9dp; }
+#popup .menu-item div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+#popup .menu-item:hover, #popup .highlight { background:var(--hover); }
+#popup .checked { color:var(--hot); }
+#popup .tick { image-color:var(--hot); }
+#popup .menu-hint { font-size:12dp; color:var(--dim); max-width:94dp; }
+.swatch { width:21dp; height:16dp; border-radius:4dp; border:1dp #8c90a477; background:#fafafa; flex-shrink:0; }
+.swatch div { height:100%; width:5dp; background:#dadce6; }
+.swatch.dark { background:#202127; }
+.swatch.dark div { background:#45495a; }
+.swatch.system div { background:#303341; width:50%; }
+#tooltip { position:absolute; padding:5dp 8dp; background:var(--float); border:1dp var(--rule); color:var(--fg); border-radius:5dp; font-size:12dp; z-index:50; pointer-events:none; }
+#tooltip.hidden { display:none; }
 #shell { display:flex; flex:1 1 0dp; min-height:0; }
 #shell.right { flex-direction:row-reverse; }
 #sidebar { width:222dp; padding:8dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; background:var(--panel); }
 #sidebar .flex { gap:2dp; }
 #sidebar button { padding:4dp; }
-#sidebar .full, #environmentList, .envrow, #sideActions select, #sideActions input { width:100%; }
+#sidebar .full, #environmentList, .envrow, #moduleBox input { width:100%; }
 #dock { cursor:move; padding:5dp 1dp; font-weight:bold; }
-#divider { width:4dp; background:var(--panel); border-right:1dp var(--rule); cursor:resize-horizontal; }
-#divider:hover { background:var(--hot); }
+#divider { width:8dp; margin:0 -4dp; position:relative; z-index:5; cursor:resize-horizontal; }
+#divider div { margin:auto; background:var(--rule); width:1dp; height:100%; pointer-events:none; }
+#divider:hover div, #divider.dragging div { background:var(--hot); width:2dp; }
 #new, #edit { color:var(--hot); font-size:12dp; }
 #new .glyph, #edit .glyph { width:14dp; height:14dp; image-color:var(--hot); margin-right:3dp; }
 #dock .glyph { margin-right:4dp; }
 .envrow { border-radius:5dp; height:48dp; margin-top:4dp; }
-.envrow.active, .envrow:hover { background:var(--pick); }
+.envrow:hover { background:var(--hover); }
+.envrow.active, .envrow.active button:hover { background:var(--pick); }
+.envrow.dragging { opacity:0.55; }
 .envrow button { text-align:left; display:flex; align-items:center; gap:7dp; height:48dp; overflow:hidden; }
 .envrow.active .glyph { image-color:var(--hot); }
 .envrow .dim { line-height:1.55; }
 .handle { width:20dp; cursor:move; }
 .handle .glyph { opacity:0.6; }
-.envrow.drop { border-top:2dp var(--hot); }
+.envrow.before { border-top:2dp var(--hot); }
+.envrow.after { border-bottom:2dp var(--hot); }
+#dropHint { position:absolute; top:52dp; bottom:0; z-index:18; background:#777fed20; border:2dp var(--hot); pointer-events:none; }
+#dropHint.hidden {display:none;}
 .section { margin-top:10dp; padding:8dp 0; border-top:1dp var(--rule); }
 .dir { font-family:code; font-size:12dp; margin:5dp 1dp; word-break:break-all; }
 .dir .glyph { margin-right:5dp; width:15dp; height:15dp; }
 .noenv { color:var(--dim); padding:10dp 4dp; font-size:12dp; }
-#sideActions { padding:12dp 4dp; }
-#sideActions select, #sideActions input, #sideActions button { margin-top:8dp; }
-#preview .glyph { margin-right:4dp; }
+#sideActions { padding:12dp 0; }
+#sideActions .group { padding:0 6dp 7dp; color:var(--dim); font-size:12dp; }
+#sidebar button.quick { display:flex; align-items:center; gap:8dp; height:33dp; width:100%; background:transparent; border:0; text-align:left; padding:0 8dp; }
+#sidebar button.quick:hover { background-color:var(--hover); }
+#sidebar button.quick:active { background-color:var(--press); }
+#sideActions #launch .glyph { image-color:var(--green); }
+#sidebar .quick div { pointer-events:none; }
+#moduleBox { padding:4dp 6dp 6dp; }
+#moduleBox button { margin-top:5dp; }
+#setup { padding:6dp 3dp 2dp; }
+#setup button { width:100%; margin-bottom:6dp; }
+#setup .glyph { margin-right:4dp; }
+#sidebar .noenv { padding:9dp 5dp 5dp; }
+#sidebar #new .glyph { image-color:var(--hot); }
+#sidebar #new { padding:5dp; }
+#sidebar .handle { padding:7dp 0; }
+#sidebar .envrow button:hover { background-color:transparent; }
+#dock.marker { color:var(--hot); }
 #tabs { background:var(--panel); height:37dp; border-bottom:1dp var(--rule); gap:0; flex-shrink:0; }
 #tabs button { height:36dp; font-size:12dp; border-radius:0; border:0; border-right:1dp var(--rule); padding:8dp 13dp 6dp; background:transparent; }
-#tabs button:hover { background:var(--pick); }
+#tabs button:hover { background:var(--hover); }
+#tabs button:active { background:var(--press); }
 #tabs button.active { background:var(--paper); color:var(--fg); border-bottom:2dp #6973e7; }
 #tabs .glyph { margin-right:7dp; }
 #tabs #pageMenu { border:0; padding:8dp; }
@@ -148,7 +194,7 @@ button.active .glyph { image-color:var(--hot); }
 #filterBar { padding:0 10dp 7dp; border-bottom:1dp var(--rule); }
 #filterBar.hidden, #execute.hidden, #latest.hidden { display:none; }
 #page0 { position:relative; }
-.viewport { position:relative; overflow-y:auto; overflow-x:hidden; }
+.viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; }
 .track { position:relative; width:100%; height:0; }
 .row { display:flex; align-items:center; position:absolute; left:0; width:100%; padding:0 11dp; font:13dp code; white-space:pre; overflow:hidden; cursor:pointer; }
 .row div { white-space:pre; overflow:hidden; }
@@ -160,17 +206,22 @@ button.active .glyph { image-color:var(--hot); }
 .row.bad .level { color:var(--red); }
 .row.warn .level { color:var(--warn); }
 .row:hover, .row.picked { background:var(--pick); }
-.empty { position:absolute; left:0; top:33%; width:100%; text-align:center; color:var(--dim); }
-.empty .lead { font-size:16dp; margin:12dp 0 5dp; font-weight:bold; color:var(--fg); }
-.empty .glyph { width:32dp; height:32dp; image-color:var(--hot); }
-.empty button { margin:16dp auto; width:108dp; height:32dp; }
+.empty { position:absolute; left:0; top:29%; width:100%; text-align:center; color:var(--dim); }
+.empty .lead { font-size:17dp; margin:14dp 0 5dp; font-weight:bold; color:var(--fg); }
+.empty .badge { width:54dp; height:54dp; margin:0 auto; border-radius:16dp; background:var(--pick); padding:13dp; }
+.empty .badge .glyph { width:28dp; height:28dp; image-color:var(--hot); }
+.empty .actions { margin-top:16dp; justify-content:center; }
+.empty button { padding:5dp 15dp; height:32dp; }
+.empty .actions.hidden { display:none; }
 .panel { padding:14dp; gap:10dp; }
 .panel input, .panel select { width:100%; }
 .label { font-size:12dp; color:var(--dim); }
-#notice { color:var(--red); background:var(--errorbg); padding:5dp 12dp; }
+#notice { color:var(--red); background:var(--errorbg); padding:3dp 10dp; }
+#noticeText { word-break:break-all; }
+#results .flex { padding:2dp 7dp; }
 #results { height:170dp; border-top:1dp var(--rule); }
 #output { border-radius:0; padding:8dp 12dp; }
-#choices { position:absolute; top:45dp; width:40%; max-width:560dp; padding:5dp; background:var(--paper); border:1dp var(--rule); border-radius:6dp; z-index:20; }
+#choices { top:45dp; width:40%; max-width:560dp; }
 #choices button { width:100%; text-align:left; }
 #editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#14182355; align-items:center; justify-content:center; z-index:30; }
 .dialog { width:610dp; max-height:90%; padding:18dp; gap:10dp; border:1dp var(--rule); border-radius:9dp; background:var(--paper); }
@@ -201,8 +252,8 @@ button.active .glyph { image-color:var(--hot); }
 <div class="shortcut">Ctrl K</div>
 </div>
 <div class="flex grow" id="actions">
-<div id="deviceDot"></div><select id="devices"><option value="">选择设备</option></select>
-<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/></button>
+<button class="plain" id="devices"><div id="deviceDot"></div><div id="deviceName">选择设备</div><img class="glyph caret" sprite="down"/></button>
+<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/><img class="glyph caret" sprite="down"/></button>
 <button class="btn-icon plain" id="github"><img class="glyph" sprite="github"/></button>
 <div id="winButtons" class="flex">
 <button class="btn-icon plain" id="min"><img class="glyph" sprite="minimize"/></button>
@@ -211,26 +262,38 @@ button.active .glyph { image-color:var(--hot); }
 </div>
 </div>
 </div>
-<div id="themeTip" class="hidden"></div>
+<div id="popup" class="hidden"></div>
+<div id="tooltip" class="hidden"></div>
+<div id="dropHint" class="hidden"></div>
 <div id="choices" class="hidden"></div>
 <div id="shell">
 <div id="sidebar">
 <div class="flex"><div id="dock" class="grow"><img class="glyph" sprite="grip"/>测试环境</div><button class="plain" id="new"><img class="glyph" sprite="add"/>新建</button><button id="collapse" class="plain"><img id="sideIcon" class="glyph" sprite="left"/></button></div>
 <div id="environmentList"></div>
+<div id="setup">
+<button id="createFirst"><img class="glyph" sprite="add"/>新建测试环境</button>
+<button class="plain" id="importFirst"><img class="glyph" sprite="folder"/>从 MCDevTool 导入</button>
+</div>
 <div id="chosen" class="section">
 <div class="flex"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit"><img class="glyph" sprite="edit"/>编辑</button></div>
 <div id="paths"></div>
 </div>
 <div id="sideActions" class="section">
-<div class="dim">设备操作</div>
-<select id="operation"><option value="check">检查同步差异</option><option value="sync">同步 Mod</option><option value="launch">启动 / 复用存档</option>
-<option value="python">Python 热更</option><option value="addons">重载资源并重进</option><option value="world">重进当前存档</option>
-<option value="list">存档列表</option><option value="shot">游戏截图</option><option value="status">设备状态</option><option value="stop">停止游戏</option><option value="pair">配对新设备</option></select>
-<input id="modules" class="hidden" type="text" placeholder="模块名，逗号分隔（可选）"/>
-<button class="full" id="preview"><img class="glyph" sprite="right"/>预览操作</button>
+<div class="group">快捷操作</div>
+<div id="quickActions">
+<button class="quick" id="launch"><img class="glyph" sprite="execute"/><div>启动存档</div></button>
+<button class="quick" id="sync"><img class="glyph" sprite="refresh"/><div>同步 Mod</div></button>
+<button class="quick" id="python"><img class="glyph" sprite="code"/><div>Python 热更</div></button>
+</div>
+<div id="moduleBox" class="hidden">
+<input id="modules" type="text" placeholder="模块名，逗号分隔"/>
+<div class="flex"><button class="grow" id="applyModules">热更模块</button><button id="cancelModules">取消</button></div>
+</div>
+<button class="quick" id="shot"><img class="glyph" sprite="inspect"/><div>游戏截图</div></button>
+<button class="quick" id="moreActions"><img class="glyph" sprite="source"/><div class="grow">更多操作</div><img class="glyph" sprite="right"/></button>
 </div>
 </div>
-<div id="divider"></div>
+<div id="divider"><div/></div>
 <div id="main" class="column grow">
 <div class="flex" id="tabs">
 <button id="tab0"><img class="glyph" sprite="logs"/>日志</button>
@@ -241,7 +304,7 @@ button.active .glyph { image-color:var(--hot); }
 <div class="dim grow" id="activity"></div>
 <button id="pageMenu"><img class="glyph" sprite="down"/></button>
 </div>
-<div id="notice" class="hidden"></div>
+<div id="notice" class="flex hidden"><div id="noticeText" class="grow"></div><button id="dismiss" class="plain"><img class="glyph" sprite="close"/></button></div>
 <div id="page0" class="column grow">
 <div class="flex toolbar" id="logTools">
 <select id="source"><option value="">全部会话</option></select>
@@ -257,7 +320,12 @@ button.active .glyph { image-color:var(--hot); }
 <button class="plain" id="clearFilter"><img class="glyph" sprite="close"/></button>
 </div>
 <div id="logView" class="grow viewport"><div class="track"></div></div>
-<div class="empty" id="empty"><img class="glyph" sprite="phone"/><div class="lead" id="emptyTitle">等待设备连接</div><div id="emptyHint">配对设备后即可读取日志</div><button class="primary" id="connect">配对设备</button></div>
+<div class="empty" id="empty">
+<div class="badge"><img class="glyph" id="emptyIcon" sprite="phone"/></div>
+<div class="lead" id="emptyTitle">连接安卓设备</div><div id="emptyHint">首次连接需要在手机端确认。</div>
+<div class="flex actions" id="emptyActions"><button class="primary" id="connect">配对设备</button><button id="reloadDevices">刷新列表</button></div>
+<button id="resetFilters" class="hidden" style="width:108dp;margin:12dp auto">清除筛选</button>
+</div>
 </div>
 <div id="page1" class="column grow">
 <div class="flex toolbar"><button id="inspectTree">读取控件树</button><button id="more">下一页</button><input id="needle" class="grow" type="text" placeholder="控件文字 / 路径"/><button id="find">查找</button><button id="observe">观察</button></div>
