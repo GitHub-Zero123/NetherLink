@@ -396,10 +396,12 @@ void pairedRouteSelection() {
         // 同一 IP 段中另一台电脑即使也运行着 nlk，也不能抢走当前连接。
         DeviceSide phone({other.endpoint, pc.endpoint}, key, "phone", nullptr, 0ms, true);
         CHECK(waitUntil([&] { return phone.state() == "online"; }));
-        const auto routes = phone.status()["endpoints"];
-        CHECK(routes.size() == 4);
-        CHECK(routes.at(3) == "nl+tcp://192.168.1.42:" + std::to_string(pc.endpoint.port));
-        CHECK(routes.at(2) == "nl+tcp://100.64.0.42:" + std::to_string(pc.endpoint.port));
+        const auto status = phone.status();
+        CHECK(status["endpoints"] == json::array({nl::link::toUri(other.endpoint), nl::link::toUri(pc.endpoint)}));
+        const auto port = std::to_string(pc.endpoint.port);
+        CHECK(status["discovered"] == json::array({"nl+tcp://100.64.0.42:" + port, "nl+tcp://192.168.1.42:" + port}));
+        // 发现候选地址不会触发 Java 端重写已保存的名称、排序和停用项。
+        CHECK(!phone.io.call([&] { return phone.link->takeIssuedToken(); }));
         CHECK(waitUntil([&] { return other.status().value("accepted_connections", 0) >= 2; }));
         CHECK(other.deviceCount() == 0);
         for (const auto& target : {pc.endpoint, other.endpoint}) {
@@ -421,6 +423,64 @@ void pairedRouteSelection() {
         CHECK(waitUntil([&] { return phone.status().value("attempts", 0) > 1; }));
         CHECK(phone.status()["connects"] == 0);
     }
+}
+
+void pairedRouteFailures() {
+    const auto key = nl::link::routeNonce();
+    PcSide forgotten("");
+    PcSide valid("", 0, key);
+    {
+        DeviceSide phone({forgotten.endpoint, valid.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        CHECK(phone.status()["attempts"] == 2);
+    }
+    {
+        auto unavailable = loopback(1);
+        DeviceSide phone({forgotten.endpoint, unavailable}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "rejected"; }));
+        CHECK(phone.status()["attempts"] == 2);
+        CHECK(phone.status()["last_error"]["code"] == "device_not_paired");
+    }
+    {
+        // 开发控制台 --token 模式也能进行挑战应答。
+        PcSide console(key);
+        DeviceSide phone({console.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+    }
+
+    // 旧电脑只注册 hello，收到 challenge 时由真实 RPC 层返回 method_not_found。
+    IoThread legacy;
+    auto registry = nl::link::makeDefaultTransportRegistry(legacy.io());
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    int hellos = 0;
+    (*methods)["link.hello"] = [&](const json&, const nl::link::RpcReply& reply) {
+        ++hellos;
+        reply(json{{"pc", json::object()}, {"token", key}});
+    };
+    std::optional<nl::link::RpcLink> session;
+    auto endpoint = legacy.call([&] {
+        return registry.find(loopback(0)).value()->listen(loopback(0), [&](auto stream) {
+            if (stream) session = nl::link::openRpcLink(legacy.io(), std::move(stream).value(), methods, [](const auto&) {});
+        }).value();
+    });
+    {
+        DeviceSide phone({endpoint}, "123456", "phone", nullptr, 2s);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        legacy.call([&] { session->close(nl::makeError(ErrorCode::device_offline, "restart")); });
+        CHECK(waitUntil([&] { return phone.state() == "upgrade_required"; }));
+    }
+    {
+        DeviceSide phone({endpoint, loopback(1)}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "upgrade_required"; }));
+        CHECK(phone.status()["last_error"]["code"] == "not_implemented");
+    }
+    {
+        DeviceSide phone({forgotten.endpoint, endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "rejected"; }));
+        CHECK(phone.status()["attempts"] == 2);
+    }
+    legacy.stop();
+    CHECK(hellos == 1); // 首次配对后绝不再回退到明文 hello。
 }
 
 void wrongTokenIsRejected() {
@@ -674,6 +734,7 @@ int main() {
     handshakeAndRequest();
     oversizedReplyFailsFast();
     pairedRouteSelection();
+    pairedRouteFailures();
     wrongTokenIsRejected();
     silentClientIsDropped();
     reconnectsAfterPcRestart();

@@ -20,6 +20,16 @@ public class ConnectionPresetsSmoke {
         String usb = "nl+tcp://127.0.0.1:47100";
         String lan = "nl+tcp://192.168.1.42:47100";
         String vpn = "nl+tcp://100.64.0.42:47100";
+        // 离线时只改名称、添加停用项，拨号目标不变，保存后仍应完整恢复。
+        ConnectionPresets offline = ConnectionPresets.from(new JSONObject().put("endpoint", lan));
+        offline.items.set(0, new Item("家里", lan, true));
+        offline.items.add(new Item("远程", vpn, false));
+        offline.validate();
+        check(offline.targets().equals(lan));
+        ConnectionPresets restored = ConnectionPresets.from(new JSONObject(offline.json().toString()));
+        check(restored.targets().equals(lan));
+        check(restored.find(lan).title().equals("家里"));
+        check(!restored.find(vpn).enabled);
         String legacy = String.join(",", usb, lan, vpn);
         ConnectionPresets p = ConnectionPresets.from(new JSONObject().put("endpoint", legacy).put("selection", vpn));
         check(p.targets().equals(vpn));

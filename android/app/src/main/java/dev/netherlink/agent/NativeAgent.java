@@ -43,7 +43,7 @@ public final class NativeAgent {
      * 连接（或改连）PC：设备主动拨号 endpoint（nl+tcp://host:port），以 token 完成握手，断线后自动重连。
      * 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
      */
-    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName, boolean pairing, boolean automatic, boolean discover);
+    public static native String connectPc(String endpoint, String token, String deviceId, String deviceName, boolean pairing, boolean automatic);
     public static native int testRoute(String endpoint);
 
     public static native void retryPcIfWaiting();

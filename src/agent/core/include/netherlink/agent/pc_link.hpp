@@ -27,14 +27,13 @@ namespace nl::agent {
 //
 // 多个端点（例如 USB 与局域网）：每一轮按顺序依次拨号，第一个握手成功的就用它；整轮都不通才退避。
 // 自动模式按保存顺序轮询更高优先级的端点，验证配对身份后再切换。
-// 手动模式只传入选中的一个端点。已管理的预设不自动追加电脑上报的地址。
+// 手动模式只传入选中的一个端点。预设不自动追加电脑上报的地址。
 //
 // 线程：所有方法在驱动 io 的线程上调用；registry 与 methods 的生命周期须覆盖本对象。
 struct PcLinkOptions {
     std::vector<link::Endpoint> endpoints; // 按优先顺序，至少一个
     bool verifyRoutes = false; // 仅对已配对设备使用挑战应答，绝不回退到明文令牌
     bool automatic = true;
-    bool discover = true;
     std::string               token;
     std::string               deviceId;
     std::string               deviceName;
@@ -66,7 +65,7 @@ public:
     virtual void testRoute(link::Endpoint endpoint, std::function<void(int)> done) = 0;
 
     // {state, endpoint, endpoints, route, attempts, last_error, pc, connected_ms, transport, rtt_ms}（不含任何令牌）
-    // route：usb（回环端点） 或 tcp
+    // route：usb（回环端点） 或 lan
     [[nodiscard]] virtual nlohmann::json status() const = 0;
 
     // 配对时 PC 发放的长期凭据：PcLink 已改用它重连；调用方取走后负责持久化（只返回一次）。

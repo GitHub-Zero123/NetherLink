@@ -27,7 +27,6 @@ namespace nl::host {
 struct DeviceHubOptions {
     link::Endpoint            listen;   // 例如 nl+tcp://0.0.0.0:47100；端口 0 由系统分配
     std::string               token;    // 可选：固定令牌（开发用的过渡认证，见 netherlink/link/rpc_link.hpp）
-    std::vector<std::string>  trustedTokens; // 已配对设备的长期凭据（由调用方持久化）
     std::map<std::string, std::string> pairedKeys;
     std::function<std::vector<std::string>()> routeHosts;
     std::string               pcId;
@@ -84,7 +83,7 @@ public:
     // 配对窗口结束：paired | expired | too_many_attempts | cancelled
     virtual void setOnPairingClosed(std::function<void(const std::string& reason)> handler) = 0;
 
-    // [{id, name, agent_version, remote, route, connected_ms, rtt_ms}]；route：usb（adb reverse）| tcp | null（旧版 agent）
+    // [{id, name, agent_version, remote, route, connected_ms, rtt_ms}]；route：usb（adb reverse）| lan | null（旧版 agent）
     [[nodiscard]] virtual nlohmann::json devices() const = 0;
     // {listening, endpoint, devices, accepted_connections, rejected_connections, pairing}
     [[nodiscard]] virtual nlohmann::json status() const = 0;

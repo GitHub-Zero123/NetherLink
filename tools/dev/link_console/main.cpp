@@ -162,7 +162,8 @@ public:
         hubOptions.token  = options_.token;
         for (const auto& entry : trusted_) {
             if (entry.is_object() && entry.contains("token") && entry["token"].is_string()) {
-                hubOptions.trustedTokens.push_back(entry["token"].get<std::string>());
+                const auto id = entry.value("device_id", "");
+                if (!id.empty()) hubOptions.pairedKeys[id] = entry["token"].get<std::string>();
             }
         }
         hubOptions.pcId   = "dev-console";

@@ -145,7 +145,7 @@ final class AgentController {
         if (saved != null && runtimePort > 0) {
             try {
                 presets = ConnectionPresets.from(saved);
-                connectPc(presets, saved.optString("token"), LinkMode.RESTORE, !saved.has("presets"));
+                connectPc(presets, saved.optString("token"), LinkMode.RESTORE, false);
             } catch (JSONException | IllegalArgumentException e) {
                 Log.w(TAG, "Invalid saved connection presets");
             }
@@ -446,7 +446,7 @@ final class AgentController {
         if (endpoint == null || endpoint.isEmpty()) return failure("invalid_argument", "缺少电脑地址");
         try {
             ConnectionPresets next = ConnectionPresets.from(new JSONObject().put("endpoint", withUsbFirst(endpoint)));
-            return connectPc(next, token, mode, true);
+            return connectPc(next, token, mode, false);
         } catch (JSONException e) {
             return failure("invalid_argument", "地址无效");
         }
@@ -461,25 +461,25 @@ final class AgentController {
             next.validate();
             String key = saved.optString("token");
             if (key.length() != 32) return failure("invalid_argument", "请先使用新版电脑端配对");
-            return connectPc(next, key, LinkMode.SAVE, false);
+            return connectPc(next, key, LinkMode.SAVE, true);
         } catch (JSONException | IllegalArgumentException e) {
             return failure("invalid_argument", e.getMessage());
         }
     }
 
-    private JSONObject connectPc(ConnectionPresets next, String token, LinkMode mode, boolean discover) {
+    private JSONObject connectPc(ConnectionPresets next, String token, LinkMode mode, boolean editingPresets) {
         String endpoint = next.targets();
         if (endpoint.isEmpty() || token == null || token.isEmpty()) return failure("invalid_argument", "缺少地址或凭据");
         collectIssuedPairing();
         try {
-            boolean unchanged = mode == LinkMode.SAVE && !discover && endpoint.equals(linkEndpoint)
+            boolean unchanged = editingPresets && endpoint.equals(linkEndpoint)
                     && next.selection.equals(presets.selection);
             String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
             JSONObject result = unchanged ? new JSONObject().put("ok", true) :
                     new JSONObject(NativeAgent.connectPc(endpoint, token, deviceId(), deviceName,
-                            mode == LinkMode.PAIR, ConnectionPresets.AUTO.equals(next.selection), discover));
+                            mode == LinkMode.PAIR, ConnectionPresets.AUTO.equals(next.selection)));
             if (result.optBoolean("ok") && mode == LinkMode.SAVE) {
-                JSONObject saved = discover ? new JSONObject().put("endpoint", endpoint) : next.json();
+                JSONObject saved = next.json();
                 if (!write(new File(app.getFilesDir(), LINK_SETTINGS), saved.put("token", token).toString()))
                     return failure("internal_error", "无法保存连接预设");
             }

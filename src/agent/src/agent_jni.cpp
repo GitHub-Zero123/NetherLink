@@ -215,7 +215,7 @@ public:
 
     // 连接（或改连）PC。uri 可以是逗号分隔的多个端点，按优先顺序（USB 的回环端点在前）。
     // 返回 {"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
-    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing, bool automatic, bool discover) {
+    std::string connectPc(const std::string& uri, std::string token, std::string deviceId, std::string deviceName, bool pairing, bool automatic) {
         std::vector<nl::link::Endpoint> endpoints;
         std::size_t                     begin = 0;
         while (begin <= uri.size()) {
@@ -243,7 +243,6 @@ public:
             }
             nl::agent::PcLinkOptions options;
             options.automatic = automatic;
-            options.discover = discover;
             options.verifyRoutes = !pairing && token.size() == 32;
             options.endpoints    = std::move(endpoints);
             options.token        = std::move(token);
@@ -667,12 +666,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_reque
 
 // 连接 PC（配对落地前以令牌认证）。返回 JSON：{"ok":true,"link":{...}} 或 {"ok":false,"error":{...}}。
 extern "C" JNIEXPORT jstring JNICALL Java_dev_netherlink_agent_NativeAgent_connectPc(
-    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing, jboolean automatic, jboolean discover) {
+    JNIEnv* env, jclass, jstring endpoint, jstring token, jstring deviceId, jstring deviceName, jboolean pairing, jboolean automatic) {
     if (!Agent::instance().started()) {
         return notStarted(env);
     }
     return toJava(env, Agent::instance().connectPc(toString(env, endpoint), toString(env, token),
-                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE, automatic == JNI_TRUE, discover == JNI_TRUE));
+                                                   toString(env, deviceId), toString(env, deviceName), pairing == JNI_TRUE, automatic == JNI_TRUE));
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_dev_netherlink_agent_NativeAgent_testRoute(JNIEnv* env, jclass, jstring endpoint) {

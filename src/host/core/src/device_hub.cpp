@@ -60,7 +60,7 @@ struct Connection {
     std::string        id;
     std::string        name;
     std::string        agentVersion;
-    std::string        route; // usb | tcp；旧版 agent 不报告时为空
+    std::string        route; // usb | lan；旧版 agent 不报告时为空
     Clock::time_point  since{};
 };
 
@@ -75,7 +75,7 @@ std::string routeOf(const std::string& endpointUri) {
         return {};
     }
     const auto& host = endpoint.value().host;
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "tcp";
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" ? "usb" : "lan";
 }
 
 class DeviceHubImpl final : public DeviceHub, public std::enable_shared_from_this<DeviceHubImpl> {
@@ -236,17 +236,6 @@ private:
         }
     }
 
-    bool isTrusted(const std::string& token) const {
-        if (token.empty()) {
-            return false;
-        }
-        if (!options_.token.empty() && link::constantTimeEquals(token, options_.token)) {
-            return true;
-        }
-        return std::any_of(options_.trustedTokens.begin(), options_.trustedTokens.end(),
-                           [&token](const std::string& trusted) { return link::constantTimeEquals(token, trusted); });
-    }
-
     static bool looksLikePairingCode(const std::string& token) {
         return token.size() == 6
             && std::all_of(token.begin(), token.end(), [](const char c) { return c >= '0' && c <= '9'; });
@@ -358,15 +347,17 @@ private:
         auto id = stringField(params, "id");
         auto nonce = stringField(params, "nonce");
         auto key = options_.pairedKeys.find(id);
+        // 开发控制台允许显式固定令牌；已配对设备优先使用自己的凭据。
+        const auto& secret = key == options_.pairedKeys.end() ? options_.token : key->second;
         if (c.authenticated || c.rejected || !c.expectedProof.empty() || !isValidDeviceId(id)
-            || nonce.size() != 32 || key == options_.pairedKeys.end() || key->second.size() != 32) {
+            || nonce.size() != 32 || secret.size() != 32) {
             reply(makeError(ErrorCode::device_not_paired, "Unknown paired route"));
             return;
         }
         const auto salt = link::routeNonce();
         c.challengeDevice = id;
-        c.expectedProof = link::routeProof(key->second, "phone", id, nonce, salt);
-        reply(json{{"nonce", salt}, {"proof", link::routeProof(key->second, "pc", id, nonce, salt)}});
+        c.expectedProof = link::routeProof(secret, "phone", id, nonce, salt);
+        reply(json{{"nonce", salt}, {"proof", link::routeProof(secret, "pc", id, nonce, salt)}});
     }
 
     void onHello(const std::uint64_t serial, const json& params, const link::RpcReply& reply) {
@@ -409,8 +400,8 @@ private:
                 reject(connection, reply, makeError(ErrorCode::device_not_paired, "Route verification failed"));
                 return;
             }
-        } else if (!isTrusted(token) && !(key != options_.pairedKeys.end() && !token.empty()
-                                         && link::constantTimeEquals(token, key->second))) {
+        } else if (token.empty() || (!link::constantTimeEquals(token, options_.token) &&
+                   (key == options_.pairedKeys.end() || !link::constantTimeEquals(token, key->second)))) {
             if (!matchesPairing(token)) {
                 std::string message = "The link token was not accepted";
                 // 只有看起来是配对码（6 位数字）的才算一次输错：手机上残留的旧长期凭据会在后台不停重连，
