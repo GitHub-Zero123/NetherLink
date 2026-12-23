@@ -2,6 +2,9 @@
 
 #include "exit_codes.hpp"
 #include "output.hpp"
+#include "netherlink/host/control.hpp"
+#include "netherlink/host/daemon.hpp"
+#include "netherlink/host/local_machine.hpp"
 
 #include <chrono>
 #include <exception>
@@ -82,6 +85,44 @@ int run(
         return exitCodeFor(error.code);
     }
 
+    // An invocation may issue several RPCs. Report it once, without command arguments,
+    // using only a daemon already reached by the actual command.
+    std::optional<host::DaemonInfo> observed;
+    nlohmann::json                  activity;
+    auto                            publish = [&] {
+        try {
+            (void)host::controlCall(
+                observed->port,
+                observed->token,
+                "activity.record",
+                activity,
+                std::chrono::milliseconds(75)
+            );
+        } catch (const std::exception&) { /* Observers must not change the CLI result. */
+        }
+    };
+    if (command->name != "daemon"
+        && !(environment.desktop && (command->name == "logs" || command->name == "devices"))) {
+        context.onConnected = [&](const host::DaemonInfo& info) {
+            if (observed) return;
+            auto actor = environment.desktop ? std::string("GUI") : std::string("CLI");
+            if (!environment.desktop && environment.get) {
+                auto tag = environment.get("NLK_ACTOR");
+                if (tag && !tag->empty() && tag->size() <= 32
+                    && tag->find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+                           == std::string::npos)
+                    actor = *tag;
+            }
+            activity = {
+                {"id", host::randomHex(12)},
+                {"actor", actor},
+                {"command", command->name},
+                {"device", invocation.value("device").value_or("")}
+            };
+            observed = info;
+            publish();
+        };
+    }
     Result<CommandOutcome> outcome = makeError(ErrorCode::internal_error, "Command did not run");
     try {
         outcome = command->handler(invocation, context);
@@ -89,6 +130,13 @@ int run(
         outcome = makeError(ErrorCode::internal_error, std::string("Unhandled exception: ") + exception.what());
     }
 
+    if (observed) {
+        activity["ms"]   = elapsed().count();
+        activity["exit"] = !outcome                ? exitCodeFor(outcome.error().code)
+                         : outcome.value().failure ? exitCodeFor(outcome.value().failure->code)
+                                                   : outcome.value().exitCode;
+        publish();
+    }
     if (!outcome) {
         writeFailure(out, err, command->name, outcome.error(), {context.json, elapsed()});
         return exitCodeFor(outcome.error().code);

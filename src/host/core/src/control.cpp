@@ -231,7 +231,7 @@ Result<std::shared_ptr<ControlServer>> ControlServer::start(
 
 ControlResponse controlCall(
     const std::uint16_t port, const std::string& token, const std::string& method, const json& params,
-    const std::chrono::milliseconds timeout
+    const std::chrono::milliseconds timeout, std::stop_token stop
 ) {
     asio::io_context io;
     tcp::socket      socket(io);
@@ -283,6 +283,7 @@ ControlResponse controlCall(
         });
     });
 
+    std::stop_callback cancel(stop, [&io] { io.stop(); });
     io.run_for(timeout);
     if (!outcome) {
         fail(connected ? ErrorCode::timeout : ErrorCode::daemon_unavailable,

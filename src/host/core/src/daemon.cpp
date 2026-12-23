@@ -522,11 +522,15 @@ public:
             (void)startUsb({}); // 用上次记住的 adb；找不到时记在 usb.status 里
         }
 
-        auto control = ControlServer::start(io_, options_.controlPort, token_,
-                                            [this](const std::string& method, const json& params, ControlRespond respond) {
-                                                lastCall_ = Clock::now();
-                                                dispatch(method, params, std::move(respond));
-                                            });
+        auto control = ControlServer::start(
+            io_,
+            options_.controlPort,
+            token_,
+            [this](const std::string& method, const json& params, ControlRespond respond) {
+                if (method != "activity.wait") lastCall_ = Clock::now();
+                dispatch(method, params, std::move(respond));
+            }
+        );
         if (!control) {
             log("cannot listen for nlk: " + control.error().message);
             return std::move(control).error();
@@ -535,7 +539,7 @@ public:
         startedAt_ = unixMillis();
         lastCall_  = Clock::now();
         if (!writeJsonFile(infoPath(), {{"pid", currentProcessId()}, {"port", control_->port()}, {"token", token_},
-                                        {"version", options_.version}, {"started_at", startedAt_}})) {
+                                        {"version", options_.version}, {"started_at", startedAt_}, {"activity", true}})) {
             return makeError(ErrorCode::daemon_unavailable, "Cannot write " + pathText(infoPath()));
         }
         log("listening for devices on " + link::toUri(endpoint_) + ", nlk on 127.0.0.1:" + std::to_string(control_->port()));
@@ -562,7 +566,7 @@ public:
     }
 
     [[nodiscard]] DaemonInfo info() const override {
-        return {currentProcessId(), control_ ? control_->port() : std::uint16_t{0}, token_, options_.version};
+        return {currentProcessId(), control_ ? control_->port() : std::uint16_t{0}, token_, options_.version, true};
     }
 
 private:
@@ -624,6 +628,7 @@ private:
         record.link   = device;
         record.paired = record.paired || isTrustedDevice(id);
         log("device online: " + record.name + " (" + id + ")");
+        publishDevices();
         evaluateWaiters();
         // 读一次完整状态（之后靠手机推送的 agent.state 更新）
         hub_->request(id, "agent.status", json::object(), kStatusTimeout, [this, id](Result<json> result) {
@@ -641,6 +646,7 @@ private:
         if (const auto found = records_.find(id); found != records_.end()) {
             found->second.online = false;
             log("device offline: " + found->second.name);
+            publishDevices();
         }
         evaluateWaiters();
     }
@@ -650,6 +656,7 @@ private:
         record.id      = id;
         record.state   = state;
         record.stateAt = unixMillis();
+        publishDevices();
         evaluateWaiters();
     }
 
@@ -659,6 +666,7 @@ private:
         trusted_.push_back({{"token", token}, {"device_id", id}, {"name", device.value("name", "")}, {"paired_at", unixMillis() / 1000}});
         writeJsonFile(trustedPath(), trusted_);
         records_[id].paired = true;
+        publishDevices();
         log("paired: " + device.value("name", id));
         if (options_.onPairingUpdated) {
             options_.onPairingUpdated("paired", device.value("name", ""));
@@ -725,6 +733,10 @@ private:
     // ---- 控制方法 --------------------------------------------------------------
 
     void dispatch(const std::string& method, const json& params, ControlRespond respond) {
+        if (method == "activity.wait" || method == "activity.record") {
+            activity(method, params, std::move(respond));
+            return;
+        }
         const auto device = params.value("device", "");
         if (method == "daemon.status") {
             respond(controlOk({{"version", options_.version}, {"pid", currentProcessId()}, {"home", pathText(options_.home)},
@@ -1455,6 +1467,82 @@ private:
         });
     }
 
+    // All mutations and snapshot watermarks run on the daemon's single I/O thread.
+    // One outstanding response per reader; a slow reader resumes from its own cursor.
+    struct Reader {
+        std::uint64_t  after;
+        ControlRespond respond;
+    };
+    ControlResponse snapshot(std::uint64_t after) const {
+        json events = json::array();
+        for (auto it = journal_.rbegin(); it != journal_.rend() && it->at("seq").get<std::uint64_t>() > after; ++it)
+            events.push_back(*it);
+        std::reverse(events.begin(), events.end());
+        return controlOk(
+            {{"cursor", revision_},
+             {"devices", listDevices()},
+             {"events", std::move(events)},
+             {"gap", after != 0 && after < evicted_}}
+        );
+    }
+    void wakeReaders() {
+        ++revision_;
+        if (readers_.empty()) return;
+        readerExpiry_.cancel();
+        for (auto& reader : readers_) reader.respond(snapshot(reader.after));
+        readers_.clear();
+    }
+    void publishDevices() {
+        auto next = listDevices();
+        if (next != publishedDevices_) {
+            publishedDevices_ = std::move(next);
+            wakeReaders();
+        }
+    }
+    void activity(const std::string& method, const json& p, ControlRespond respond) {
+        auto invalid = [&] {
+            respond(controlFail(makeError(ErrorCode::invalid_argument, "Invalid activity request")));
+        };
+        if (!p.is_object()) return invalid();
+        if (method == "activity.wait") {
+            if (!p.contains("after") || !p["after"].is_number_unsigned()) return invalid();
+            auto after = p["after"].get<std::uint64_t>();
+            if (after != revision_) return respond(snapshot(after > revision_ ? 0 : after));
+            if (readers_.size() >= 16) return invalid();
+            if (readers_.empty()) {
+                readerExpiry_.expires_after(std::chrono::minutes(10));
+                readerExpiry_.async_wait([this](const asio::error_code& e) {
+                    if (!e) {
+                        for (auto& reader : readers_) reader.respond(snapshot(reader.after));
+                        readers_.clear();
+                    }
+                });
+            }
+            readers_.push_back({after, std::move(respond)});
+            return;
+        }
+        // Project only bounded, non-payload fields. Never retain argv, code, tokens or results.
+        json entry = {{"seq", revision_ + 1}, {"time", unixMillis()}};
+        for (auto key : {"id", "command", "actor", "device"}) {
+            if (!p.contains(key) || !p[key].is_string() || p[key].get_ref<const std::string&>().size() > 128)
+                return invalid();
+            entry[key] = p[key];
+        }
+        if (p.contains("exit")) {
+            if (!p["exit"].is_number_integer() || !p.contains("ms") || !p["ms"].is_number_integer()) return invalid();
+            entry["exit"] = p["exit"];
+            entry["ms"]   = p["ms"];
+        }
+        if (auto device = resolveOnline(entry["device"].get<std::string>()); device)
+            entry["device"] = device.value()->id;
+        journal_.push_back(std::move(entry));
+        if (journal_.size() > 1024) {
+            evicted_ = journal_.front()["seq"].get<std::uint64_t>();
+            journal_.pop_front();
+        }
+        wakeReaders();
+        respond(controlOk(nullptr));
+    }
     void shutdown() {
         if (stopped_) {
             return;
@@ -1473,6 +1561,10 @@ private:
             finishPairingWaiter(waiter, controlFail(makeError(ErrorCode::daemon_unavailable, "The daemon is stopping")));
         }
         idleTimer_.cancel();
+        readerExpiry_.cancel();
+        for (auto& reader : readers_)
+            reader.respond(controlFail(makeError(ErrorCode::daemon_unavailable, "Daemon stopped")));
+        readers_.clear();
         if (control_) {
             control_->stop();
         }
@@ -1489,6 +1581,11 @@ private:
 
     DaemonOptions                                            options_;
     asio::io_context                                         io_;
+    asio::steady_timer                                         readerExpiry_{io_};
+    std::vector<Reader>                                        readers_;
+    std::uint64_t                                              revision_ = 1, evicted_ = 0;
+    std::deque<json>                                           journal_;
+    json                                                       publishedDevices_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     asio::steady_timer                                       idleTimer_;
     link::TransportRegistry                                  registry_;
@@ -1550,6 +1647,7 @@ std::optional<DaemonInfo> readDaemonInfo(const fs::path& home) {
     info.port    = static_cast<std::uint16_t>(value.value("port", 0));
     info.token   = value.value("token", "");
     info.version = value.value("version", "");
+    info.activity = value.value("activity", false);
     return info;
 }
 

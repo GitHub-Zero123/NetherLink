@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -59,7 +60,7 @@ public:
 // 阻塞调用（nlk 使用）：连接、发送请求、等回复或超时。连接失败返回 daemon_unavailable。
 [[nodiscard]] ControlResponse controlCall(
     std::uint16_t port, const std::string& token, const std::string& method, const nlohmann::json& params,
-    std::chrono::milliseconds timeout
+    std::chrono::milliseconds timeout, std::stop_token stop = {}
 );
 
 } // namespace nl::host

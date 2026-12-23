@@ -41,6 +41,7 @@ struct DaemonInfo {
     std::uint16_t port = 0;
     std::string   token;
     std::string   version;
+    bool          activity = false;
 };
 
 class Daemon {

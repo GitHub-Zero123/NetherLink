@@ -15,6 +15,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 
 namespace {
@@ -359,9 +360,37 @@ void reopenPairingPreservesDeviceWaitAndRequireUsbSkipsWindow() {
     fs::remove_all(home, ignored);
 }
 
+void activityFollowsWithoutReplayingCalls() {
+    DaemonFixture fixture;
+    auto first = fixture.call("activity.wait", {{"after", 0}});
+    CHECK(first.ok && first.result["events"].empty());
+    const auto cursor = first.result.at("cursor");
+    auto pending = std::async(std::launch::async, [&] {
+        return fixture.call("activity.wait", {{"after", cursor}}, 2s);
+    });
+    CHECK(pending.wait_for(40ms) == std::future_status::timeout);
+    json activity{{"id", "call-1"}, {"actor", "CLI"}, {"command", "exec"}, {"device", ""}, {"code", "private"}};
+    CHECK(fixture.call("activity.record", activity).ok);
+    auto started = pending.get();
+    CHECK(started.ok && started.result["events"].size() == 1);
+    CHECK(started.result.dump().find("private") == std::string::npos);
+    activity["exit"] = 6;
+    activity["ms"] = 12;
+    CHECK(fixture.call("activity.record", activity).ok);
+    auto delta = fixture.call("activity.wait", {{"after", started.result.at("cursor")}});
+    CHECK(delta.ok && delta.result["events"].size() == 1);
+    CHECK(delta.result["events"][0]["exit"] == 6);
+    auto snapshot = fixture.call("activity.wait", {{"after", 0}});
+    CHECK(snapshot.result["events"].size() == 2);
+    CHECK(snapshot.result["events"][0]["id"] == snapshot.result["events"][1]["id"]);
+    CHECK(!fixture.call("activity.record", {{"command", "bad"}}).ok);
+    CHECK(!fixture.call("activity.wait", {{"after", "bad"}}).ok);
+}
+
 } // namespace
 
 int main() {
+    activityFollowsWithoutReplayingCalls();
     controlTokenIsRequired();
     launchWaitsForTheWorld();
     crashFailsTheWaitImmediately();

@@ -1,7 +1,15 @@
 # NetherLink 桌面工作台设计
 
-> 提案，尚未实现。首版面向 Windows x64，C++20 / Win32 / RmlUi，主渲染后端 Vulkan。
-> GUI 是可随时打开或退出的观察端，不是 AI 操作的前置条件，也不接管手机连接。
+> Windows x64 原生预览版：C++20 / Win32 / RmlUi / Vulkan。[构建与运行](build.md#windows-桌面工作台预览版)。无需 GUI 也可以正常使用 CLI。
+
+## 当前版本怎么用
+
+1. 将同一构建的 `NetherLink.exe` 和 `nlk.exe` 放在一起。已配对时打开 GUI，点击「刷新」或在终端启动同版 `nlk daemon start`。未配对时点击「配对设备」。GUI 不自动结束旧 daemon；若无法看到外部操作，先在终端确认使用了同一构建和同一 `NLK_HOME`，再在没有正在执行的任务时手动重启旧 daemon。
+2. 侧栏「新建」可独立配置存档、多个目录与重载策略，也能从 MCDevTool 导入副本。保存到 `NLK_HOME/environments.json`，不修改手机或原工程。侧栏可调宽、拖动换边、重排。操作前核对目标，**同步会把选中目录的合集作为完整启用集合**，不同于仅更新手机上已有代码的 Python 热更。
+3. 日志默认只读取一次。开启「实时读取」才会按游标增量拉取，切走日志页或最小化时暂停。滚到历史位置时不自动拉回，点击「回到最新」恢复贴底。点击行查看原文、复制；`Ctrl+K` 搜索，`Ctrl+F` 筛选。运行记录可观察外部同版 CLI 的开始与结束事件，默认来源为 CLI，可用 `NLK_ACTOR` 指定短标签。
+4. 「UI 调试」按需读取控件树、截图和坐标框。点选只查看属性，实际点击另行确认。「代码执行」支持客户端/服务端及 Python 测试。`Ctrl+Enter` 先确认目标，再由进程内 CLI 处理器执行，代码不拼入系统命令行。
+
+**当前边界**：性能页显示桌面提交次数、池化行数和本机调用耗时，不是安卓游戏帧分析。GUI 仅串行执行自己的命令，尚无跨进程写操作仲裁；请勿与 AI 同时向同一台设备发起同步、输入、重载或执行代码。高级输入序列、存档增删重置和部分维护功能仍需 CLI。外部调用只显示摘要，不转发脚本、输出正文和配对信息。以下是设计目标及验收路线，并非所有条目已交付。
 
 ## 1. 打开窗口，看到 AI 正在做什么
 
@@ -160,7 +168,7 @@ AI / 人 → nlk.exe ── 原控制请求 + 可选操作标识 ──→ nlk d
 
 ### 快照和事件：一个游标，两种恢复方式
 
-建议在原控制端口增加显式的 `activity.subscribe.v1` 分支，复用帧格式和校验，鉴权后才进入只读流式会话。**不能反复调用现有的 respond**；普通控制请求维持一问一答。通过 `daemon.status` 宣告能力。共用同一 `NLK_HOME`，GUI 只附着，不因版本不符停掉正在跑任务的 daemon。
+当前以 `daemon.json` 的 `activity` 标志声明能力，通过原有认证控制通道实现 `activity.record` 和 `activity.wait`，保持一次请求一次响应。首次取快照，之后用游标阻塞等待变化，最长 10 分钟续接；没有 daemon 时等待目录变更通知。daemon 内存环最多 1,024 个事件，客户端以有界邮箱传递批次。连接令牌变更时重新获取快照。后续若需要更高吞吐量，再考虑专用流式协议。
 
 | 场景 | 拟议行为 |
 | --- | --- |
@@ -194,7 +202,7 @@ AI / 人 → nlk.exe ── 原控制请求 + 可选操作标识 ──→ nlk d
 在 [顶层 CMake](../CMakeLists.txt) 的 Windows host 分支增设 `NETHERLINK_BUILD_GUI`，普通构建默认关。新增 `x64-msvc-gui-debug/release` 预设开启 GUI，默认且首版只编译 Vulkan。拟定 `nlk_gui` 目标输出 `NetherLink.exe`，与同版 `nlk.exe` 一起分发。CLI、旧配对窗口、macOS 和 Android 不增加 Vulkan SDK 或 RmlUi 依赖。
 
 - `src/host/core`：活动记录、快照与订阅；`src/host/cli`：关联 ID 和命令摘要；`src/host/gui`：Win32 外壳、视图模型、RML/RCSS、资源管理和 Vulkan 适配。GUI 不链接 CLI 命令处理器，不直接连手机。
-- 从 [RmlUi 6.3](https://github.com/mikke89/RmlUi/releases/tag/6.3) 固定提交起步，核对静态 CRT、字体引擎与许可证；参考其 [Vulkan 渲染器](https://github.com/mikke89/RmlUi/blob/6.3/Backends/RmlUi_Renderer_VK.cpp)，先实测再决定改动范围。只在 GUI 配置检查 Vulkan SDK，着色器预编译。运行时缺少 Vulkan 支持应有明确诊断，仍可用 CLI，不静默切另一套后端。
+- 使用 [RmlUi 6.3](https://github.com/mikke89/RmlUi/releases/tag/6.3) 的 Win32 平台适配与 [Vulkan 渲染器](https://github.com/mikke89/RmlUi/blob/6.3/Backends/RmlUi_Renderer_VK.cpp)。[构建适配](../src/host/gui/Renderer.cmake) 修正样例后端的实例扩展链、同步和交换链处理。使用内附加载器与预编译着色器，不要求单独安装 Vulkan SDK。
 
 | 阶段 | 可演示结果 | 通过条件 |
 | --- | --- | --- |

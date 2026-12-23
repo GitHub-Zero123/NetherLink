@@ -30,6 +30,23 @@ nlk version
 
 如果希望在其他终端或 AI 工具中使用 `nlk`，将 `nlk.exe` 所在目录加入用户的 `PATH`，再重新打开终端或工具。
 
+## Windows 桌面工作台（预览版）
+
+使用上面的 MSVC x64 环境。首次配置需要联网下载哈希锁定的 RmlUi 6.3 和 FreeType 2.14.1。若已在本机解包，可给配置命令传 `-DFETCHCONTENT_SOURCE_DIR_RMLUI=路径` 和 `-DFETCHCONTENT_SOURCE_DIR_FREETYPE=路径`。不需要单独安装 Vulkan SDK；运行需要支持 Vulkan 的显卡驱动。
+
+~~~powershell
+chcp 65001
+cmake --preset x64-msvc-gui-release
+cmake --build --preset x64-msvc-gui-release --parallel 8
+ctest --preset x64-msvc-gui-release
+cmake --install build/x64-msvc-gui-release --component desktop --prefix dist/NetherLink-desktop-preview
+& .\build\x64-msvc-gui-release\src\host\cli\NetherLink.exe
+~~~
+
+请在配置和编译时使用相同的控制台编码，以便 Ninja 正确跟踪 MSVC 的头文件依赖。只构建工作台和配套 CLI 时加 `--target nlk_gui`（不会构建测试）。调试预设为 `x64-msvc-gui-debug`。两个程序请放在同一目录，使用同一用户的 `NLK_HOME`。
+
+可在构建目录运行 `src\host\cli\NetherLink.exe --smoke` 验证真实 Vulkan 渲染、十万行虚拟列表、切页、输入、窗口尺寸变化和空闲停帧。使用隐藏窗口与合成数据，不读写个人配置或连接设备，结果写入当前目录的 `gui-smoke.log`。普通 CTest 不要求 GPU。
+
 ## macOS 命令行工具（测试版）
 
 需要 Xcode 命令行工具、CMake 3.24+、Ninja 和 Python 3。目标系统 macOS 14+，按原生架构编译，无需 Android SDK 或 JDK。

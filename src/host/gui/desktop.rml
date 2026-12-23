@@ -1,0 +1,189 @@
+<rml>
+<head>
+<title>NetherLink</title>
+<style>
+* { box-sizing: border-box; }
+body {
+ --paper: #ffffff; --panel: #f5f6f9; --rule: #dedfe6; --fg: #262934; --dim: #616679;
+ --pick: #e7e9fc; --hot: #4853be; --green: #147354; --red: #bc3647; --errorbg: #fff1f2; --warn: #956011;
+ width: 100%; height: 100%; margin: 0; color: var(--fg); background-color: var(--paper);
+ font-family: ui; font-size: 13dp; line-height: 1.45; display: flex; flex-direction: column;
+}
+body.dark {
+ --paper: #1e2024; --panel: #282a30; --rule: #393d46; --fg: #e4e6ef; --dim: #a5acbc;
+ --pick: #393d5b; --hot: #b4baff; --green: #70d5ab; --red: #ff9096; --errorbg: #38292e; --warn: #e7b267;
+}
+div { display: block; }
+.flex { display: flex; align-items:center; gap:6dp; }
+.column { display:flex; flex-direction:column; }
+.grow { flex:1 1 0dp; min-width:0; min-height:0; }
+.mono, textarea { font-family: code; }
+.dim { color: var(--dim); font-size:12dp; }
+button, input, textarea, select {
+ display:block; height:30dp; color:var(--fg); background-color: var(--paper); border:1dp var(--rule);
+ border-radius:5dp; padding:4dp 8dp; font-size:13dp; tab-index:auto;
+}
+button { white-space:nowrap; text-align:center; cursor:pointer; }
+button:hover, option:hover { background-color:var(--pick); }
+button:focus-visible, input:focus, textarea:focus, select:focus { border-color:#777fed; }
+button:disabled { color:var(--dim); }
+button.plain { border-color:transparent; background-color:transparent; }
+button.plain:hover { background-color:var(--pick); }
+button.primary { background-color:#555ec8; border-color:#555ec8; color:#ffffff; }
+button.primary:hover { background-color:#414abe; }
+button.active, button.active:hover, option:checked { color:var(--hot); background-color:var(--pick); }
+input, textarea { cursor:text; }
+textarea { white-space:pre-wrap; overflow:auto; }
+selection { background-color:#5866c9; color:white; }
+select { padding:0; cursor:pointer; }
+select selectvalue { padding:4dp 6dp; white-space:nowrap; overflow:hidden; }
+select selectarrow { width:6dp; height:6dp; border-right:1dp var(--dim); border-bottom:1dp var(--dim); margin:9dp 9dp 0 0; transform:rotate(45deg); }
+select selectbox { margin-top:3dp; padding:3dp; background:var(--paper); border:1dp var(--rule); border-radius:5dp; max-height:300dp; overflow:auto; }
+select option { display:block; padding:6dp; }
+scrollbarvertical { width:10dp; }
+scrollbarhorizontal { height:10dp; }
+scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#888ea380; border-radius:4dp; min-height:12dp; min-width:6dp; }
+scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#858ba3; }
+#header { height:52dp; padding:0 8dp 0 14dp; background:var(--panel); border-bottom:1dp var(--rule); flex-shrink:0; }
+.brand { font-weight:bold; font-size:15dp; margin-right:6dp; }
+.logo { font-family:code; font-size:24dp; color:var(--hot); font-weight:bold; }
+#query { width:34%; max-width:520dp; height:34dp; border-radius:7dp; padding:6dp 11dp; }
+#devices { width:150dp; }
+#close:hover { background-color:#c93444; color:white; }
+#shell { display:flex; flex:1 1 0dp; min-height:0; }
+#shell.right { flex-direction:row-reverse; }
+#sidebar { width:222dp; padding:8dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; background:var(--panel); }
+#sidebar .flex { gap:2dp; }
+#sidebar button { padding:4dp; }
+#sidebar .full, #environmentList, .envrow, #sideActions select, #sideActions input { width:100%; }
+#dock { cursor:move; padding:5dp 1dp; font-weight:bold; }
+#divider { width:5dp; background:var(--panel); border-right:1dp var(--rule); cursor:resize-horizontal; }
+#divider:hover { background:var(--hot); }
+.envrow { border-radius:5dp; height:48dp; margin-top:4dp; }
+.envrow.active, .envrow:hover { background:var(--pick); }
+.envrow button { text-align:left; height:48dp; overflow:hidden; }
+.handle { width:18dp; color:var(--dim); cursor:move; }
+.envrow.drop { border-top:2dp var(--hot); }
+.section { margin-top:12dp; padding:10dp 0; border-top:1dp var(--rule); }
+.dir { font-family:code; font-size:12dp; margin:5dp 1dp; word-break:break-all; }
+#sideActions * { margin-top:6dp; }
+#tabs { background:var(--panel); height:37dp; border-bottom:1dp var(--rule); gap:0; flex-shrink:0; }
+#tabs button { height:36dp; border-radius:0; border:0; border-right:1dp var(--rule); padding:8dp 12dp 6dp; background:transparent; }
+#tabs button:hover { background:var(--pick); }
+#tabs button.active { background:var(--paper); color:var(--hot); border-bottom:2dp #6973e7; }
+#activity { text-align:right; margin-right:10dp; overflow:hidden; white-space:nowrap; }
+.toolbar { padding:7dp 10dp; border-bottom:1dp var(--rule); flex-shrink:0; }
+.toolbar select { width:102dp; }
+#errors { color:var(--red); }
+#page0 { position:relative; }
+.viewport { position:relative; overflow-y:auto; overflow-x:hidden; }
+.track { position:relative; width:100%; height:0; }
+.row { display:flex; align-items:center; position:absolute; left:0; width:100%; padding:0 11dp; font:13dp code; white-space:pre; overflow:hidden; cursor:pointer; }
+.row div { white-space:pre; overflow:hidden; }
+.row .stamp { width:93dp; font-size:12dp; color:var(--dim); }
+.row .level { width:63dp; color:var(--green); }
+.row .source { width:94dp; color:var(--hot); }
+.row .message { flex:1 1 0dp; }
+.row.bad { background:var(--errorbg); color:var(--red); }
+.row.bad .level { color:var(--red); }
+.row.warn .level { color:var(--warn); }
+.row:hover, .row.picked { background:var(--pick); }
+.empty { position:absolute; left:0; top:29%; width:100%; text-align:center; color:var(--dim); }
+.empty .lead { font-size:17dp; margin-bottom:10dp; color:var(--fg); }
+.empty button { margin:14dp auto; width:150dp; }
+.panel { padding:14dp; gap:10dp; }
+.panel input, .panel select { width:100%; }
+.label { font-size:12dp; color:var(--dim); }
+#notice { color:var(--red); background:var(--errorbg); padding:5dp 12dp; }
+#results { height:170dp; border-top:1dp var(--rule); }
+#output { border-radius:0; padding:8dp 12dp; }
+#choices { position:absolute; top:45dp; left:21%; width:43%; padding:5dp; background:var(--paper); border:1dp var(--rule); border-radius:6dp; z-index:20; }
+#choices button { width:100%; text-align:left; }
+#editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#14182355; align-items:center; justify-content:center; z-index:30; }
+.dialog { width:610dp; max-height:90%; padding:18dp; gap:10dp; border:1dp var(--rule); border-radius:9dp; background:var(--paper); }
+#directories { max-height:240dp; overflow-y:auto; }
+#directories .flex { margin-bottom:5dp; }
+#editError { color:var(--red); }
+#controls { width:40%; overflow:auto; padding:6dp; }
+#controls button { width:100%; text-align:left; overflow:hidden; }
+#canvas { position:relative; background:var(--panel); border:1dp var(--rule); overflow:hidden; }
+.node { position:absolute; border:1dp var(--hot); background:#7081ff15; cursor:pointer; }
+.node:hover, .node.picked { border:2dp var(--green); background:#40dc7933; }
+.bar { height:8dp; background:var(--hot); }
+#stats { padding:16dp; }
+#stats div { margin-bottom:6dp; }
+#stats .mono { margin-top:10dp; }
+.hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #editor.hidden, #choices.hidden, #results.hidden, #sidebar.hidden, #divider.hidden { display:none; }
+</style>
+</head>
+<body id="root">
+<div class="flex" id="header">
+<div class="logo">N</div><div class="brand">NetherLink</div>
+<button class="plain" id="toggle">☰</button>
+<div class="grow"></div>
+<input id="query" type="text" placeholder="搜索环境、日志和操作                       Ctrl K"/>
+<div class="grow"></div>
+<select id="devices"><option value="">选择设备</option></select>
+<button class="plain" id="theme">跟随系统</button>
+<button class="plain" id="github">GitHub</button>
+<button class="plain" id="min">─</button><button class="plain" id="max">□</button><button class="plain" id="close">×</button>
+</div>
+<div id="choices" class="hidden"></div>
+<div id="shell">
+<div id="sidebar">
+<div class="flex"><div id="dock" class="grow">⠿ 测试环境</div><button class="plain" id="new">＋ 新建</button><button id="collapse" class="plain">‹</button></div>
+<div id="environmentList"></div>
+<div id="chosen" class="section">
+<div class="flex"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit">编辑</button></div>
+<div id="paths"></div>
+</div>
+<div id="sideActions" class="section">
+<div class="dim">设备操作</div>
+<select id="operation"><option value="check">检查同步差异</option><option value="sync">同步 Mod</option><option value="launch">启动 / 复用存档</option>
+<option value="python">Python 热更</option><option value="addons">重载资源并重进</option><option value="world">重进当前存档</option>
+<option value="list">存档列表</option><option value="shot">游戏截图</option><option value="status">设备状态</option><option value="stop">停止游戏</option><option value="pair">配对新设备</option></select>
+<input id="modules" class="hidden" type="text" placeholder="模块名，逗号分隔（可选）"/>
+<button class="full" id="preview">预览操作</button><button class="full primary" id="execute">执行操作</button>
+</div>
+</div>
+<div id="divider"></div>
+<div id="main" class="column grow">
+<div class="flex" id="tabs"><button id="tab0">日志</button><button id="tab1">UI 调试</button><button id="tab2">代码执行</button><button id="tab3">性能调试</button><button id="tab4">运行记录</button><div class="dim grow" id="activity"></div></div>
+<div id="notice" class="hidden"></div>
+<div id="page0" class="column grow">
+<div class="flex toolbar"><select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
+<button id="errors" class="plain">0 错误</button><input type="text" id="filter" class="grow" placeholder="筛选日志   Ctrl F"/>
+<button id="latest" class="hidden">回到最新</button><button id="refresh" class="plain">刷新</button><button id="live">实时读取</button></div>
+<div id="logView" class="grow viewport"><div class="track"></div></div>
+<div class="empty" id="empty"><div class="lead" id="emptyTitle">等待设备连接</div><div id="emptyHint">可先在左侧创建测试环境，或配对安卓设备。</div><button id="connect">配对设备</button></div>
+</div>
+<div id="page1" class="column grow">
+<div class="flex toolbar"><button id="inspectTree">读取控件树</button><button id="more">下一页</button><input id="needle" class="grow" type="text" placeholder="控件文字 / 路径"/><button id="find">查找</button><button id="observe">观察</button></div>
+<div class="flex grow" style="align-items:stretch"><div id="controls" class="column"></div><div id="canvas" class="grow"></div></div>
+<div class="toolbar flex"><div class="grow" id="nodeInfo">读取控件树后，点选节点查看位置与路径</div><button id="inspect">检查</button><button id="wait">等待</button><button id="click">点击控件</button></div>
+</div>
+<div id="page2" class="column grow">
+<div class="flex toolbar"><select id="method"><option value="exec">Python 执行</option><option value="test">运行测试</option></select>
+<select id="side"><option value="client">客户端</option><option value="server">服务端</option></select>
+<input id="repeat" type="text" value="1" size="4" class="hidden"/><div class="grow"></div><button id="run" class="primary">执行   Ctrl Enter</button></div>
+<textarea id="code" class="grow" placeholder="输入 Python 代码"></textarea>
+</div>
+<div id="page3" class="column grow"><div id="stats"></div></div>
+<div id="page4" class="column grow">
+<div class="flex toolbar"><div class="grow dim">时间　　　　　状态　　　来源　　　　命令 / 耗时</div><button id="runsLatest">回到最新</button></div>
+<div id="runView" class="grow viewport"><div class="track"></div></div>
+</div>
+<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="copy" class="plain">复制</button><button id="hideResult" class="plain">×</button></div><textarea id="output" class="grow"></textarea></div>
+</div>
+</div>
+<div id="editor" class="column hidden"><div class="column dialog">
+<div class="flex"><div id="editTitle" class="brand grow">新建测试环境</div><button id="cancel" class="plain">×</button></div>
+<div class="flex"><div class="grow"><div class="label">环境名称</div><input style="width:100%" type="text" id="envName" maxlength="64"/></div>
+<div class="grow"><div class="label">目标存档 ID</div><input style="width:100%" type="text" id="world" maxlength="64"/></div></div>
+<div class="flex"><div class="grow">Mod 路径</div><button id="addDir">＋ 添加目录</button><button id="addPath">手动输入</button></div>
+<div id="directories"></div>
+<div class="flex"><div class="grow">同步后</div><select id="reload" style="width:230dp"><option value="auto">自动选择重载方式</option><option value="none">不重载</option><option value="python">Python 热更</option><option value="addons">重载资源</option><option value="world">重进存档</option></select></div>
+<div id="editError"></div>
+<div class="flex"><button id="import">导入 MCDevTool 配置</button><div class="grow"></div><button id="removeEnv">移除环境</button><button id="save" class="primary">保存并选用</button></div>
+</div></div>
+</body></rml>

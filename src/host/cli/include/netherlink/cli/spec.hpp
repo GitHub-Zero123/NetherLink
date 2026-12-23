@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+namespace nl::host { struct DaemonInfo; }
 namespace nl::cli {
 
 // 命令表是 CLI 的唯一事实来源：参数解析、`nlk help`、`nlk schema --json` 都从这里生成，
@@ -48,11 +49,13 @@ struct ParsedArgs {
 struct Environment {
     // 读取环境变量；测试中可注入。
     std::function<std::optional<std::string>(std::string_view)> get;
+    bool desktop = false;
 };
 
 struct Context {
     bool               json = false;
     const Environment* environment = nullptr;
+    std::function<void(const host::DaemonInfo&)> onConnected;
 };
 
 // 失败时的附加信息（design.md §4.5）：接着执行的命令、需要用户做的事、失败时仍有意义的数据。

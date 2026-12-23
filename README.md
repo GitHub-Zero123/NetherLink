@@ -47,7 +47,7 @@ NetherLink 让你从 Windows 或 [macOS（测试版）](docs/macos.md) 终端调
 | 安卓手机或模拟器 | Android 11 或更高版本，支持 `arm64-v8a`，安装同版本的 `NetherLink-<版本>.apk`（Mac CLI 包不含 APK） |
 | 游戏 | 在同一台安卓设备上预装网易《我的世界测试版》（`com.netease.mctest`）；已验证 **3.9.x、3.10.x**，其他版本由用户在 App 里确认后使用 |
 
-[从源码构建电脑端工具和安卓应用](docs/build.md)。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
+[从源码构建电脑端工具和安卓应用](docs/build.md)。Windows 用户还可构建[原生桌面工作台（预览版）](docs/gui.md)，一边查看日志和设备，一边在终端使用 `nlk`。NetherLink 使用设备上已安装的开发版，不包含游戏本体，也不需要安装 PC 版或 MCDK。
 
 ### 2. 首次配对
 

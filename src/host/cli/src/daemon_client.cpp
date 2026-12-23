@@ -185,20 +185,28 @@ std::filesystem::path homeFor(const Context& context) {
     return host::defaultHome([&context](std::string_view name) { return env(context, name); });
 }
 
-Result<DaemonConnection> ensureDaemon(const Context& context, const bool autostart) {
+static Result<DaemonConnection> connectDaemon(const Context& context, const bool autostart) {
     DaemonConnection connection;
     connection.home = homeFor(context);
     if (alive(connection.home, connection.info)) {
         if (connection.info.version == NETHERLINK_VERSION || !autostart) {
             return connection;
         }
+        if (context.environment && context.environment->desktop)
+            return makeError(
+                ErrorCode::daemon_unavailable,
+                "The running daemon has a different version; restart it manually."
+            );
         // 版本不一致：让旧 daemon 退出，由本版本重新拉起
         (void)host::controlCall(connection.info.port, connection.info.token, "daemon.stop", json::object(), kProbeTimeout);
         for (int attempt = 0; attempt < 50 && host::readDaemonInfo(connection.home); ++attempt) {
             std::this_thread::sleep_for(100ms);
         }
     }
-    const auto exe = executablePath();
+    auto exe = executablePath();
+#ifdef _WIN32
+    if (context.environment && context.environment->desktop && !exe.empty()) exe = exe.parent_path() / L"nlk.exe";
+#endif
     if (!autostart || !runningAsNlk(exe)) {
         return makeError(ErrorCode::daemon_unavailable, "The nlk daemon is not running", "Run `nlk daemon start`");
     }
@@ -227,6 +235,12 @@ Result<DaemonConnection> ensureDaemon(const Context& context, const bool autosta
     const auto tail = logTail(connection.home);
     return makeError(ErrorCode::daemon_unavailable, "The nlk daemon did not start",
                      tail.empty() ? "See daemon.log in the NetherLink state directory" : "daemon.log: " + tail);
+}
+
+Result<DaemonConnection> ensureDaemon(const Context& context, const bool autostart) {
+    auto result = connectDaemon(context, autostart);
+    if (result && result.value().info.activity && context.onConnected) context.onConnected(result.value().info);
+    return result;
 }
 
 host::ControlResponse callDaemon(

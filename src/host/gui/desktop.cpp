@@ -1,0 +1,977 @@
+#include "desktop.hpp"
+
+#include "netherlink/common/file_tree.hpp"
+#include "netherlink/host/mcdev_project.hpp"
+#include <RmlUi_Platform_Win32.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <chrono>
+#include <cmath>
+#include <sstream>
+#include <iomanip>
+
+namespace nl::gui {
+    namespace {
+        using namespace std::chrono_literals;
+        using Microsoft::WRL::ComPtr;
+        std::string esc(const std::string& s) { return Rml::StringUtilities::EncodeRml(s); }
+        std::string str(const Json& obj, const char* name) {
+            auto it = obj.find(name);
+            return it != obj.end() && it->is_string() ? it->get<std::string>() : "";
+        }
+        std::string dump(const Json& j) { return j.dump(2, ' ', false, Json::error_handler_t::replace); }
+        std::string timeOf(std::int64_t ms) {
+            auto    sec = static_cast<std::time_t>(ms / 1000);
+            std::tm local{};
+            if (sec < 0 || localtime_s(&local, &sec)) return "-";
+            std::ostringstream out;
+            out << std::put_time(&local, "%H:%M:%S") << '.' << std::setfill('0') << std::setw(3) << ms % 1000;
+            return out.str();
+        }
+        std::string actionId(Rml::Element* target) {
+            for (auto* e = target; e; e = e->GetParentNode())
+                if (!e->GetId().empty()) return e->GetId();
+            return {};
+        }
+        std::vector<std::filesystem::path> pick(HWND hwnd, bool folders) {
+            ComPtr<IFileOpenDialog> dlg;
+            if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))))
+                throw std::runtime_error("无法打开文件选择器");
+            DWORD flags = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+            if (folders) flags |= FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT;
+            else {
+                flags |= FOS_FILEMUSTEXIST;
+                COMDLG_FILTERSPEC spec{L"MCDevTool (*.json)", L"*.json"};
+                dlg->SetFileTypes(1, &spec);
+            }
+            dlg->SetOptions(flags);
+            if (FAILED(dlg->Show(hwnd))) return {};
+            ComPtr<IShellItemArray> items;
+            if (FAILED(dlg->GetResults(&items))) return {};
+            DWORD count = 0;
+            items->GetCount(&count);
+            std::vector<std::filesystem::path> result;
+            for (DWORD i = 0; i < count; ++i) {
+                ComPtr<IShellItem> item;
+                PWSTR              file = nullptr;
+                if (SUCCEEDED(items->GetItemAt(i, &item))
+                    && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &file))) {
+                    result.emplace_back(file);
+                    CoTaskMemFree(file);
+                }
+            }
+            return result;
+        }
+        std::string labelFor(const Args& args) {
+            std::string result = "nlk";
+            for (const auto& a : args) result += " " + (a.find(' ') == std::string::npos ? a : "\"" + a + "\"");
+            return result;
+        }
+    } // namespace
+
+    Desktop::Desktop(HWND window, Rml::Context& context, Rml::ElementDocument& doc, Preview& preview, bool demo)
+    : window_(window),
+      context_(context),
+      doc_(doc),
+      preview_(preview),
+      logs_(el("logView")),
+      runs_(el("runView")) {
+        file_     = homeDirectory() / "environments.json";
+        readOnly_ = demo;
+        if (!demo) {
+            try {
+                std::filesystem::create_directories(file_.parent_path());
+                bridge_    = std::make_unique<Bridge>(window_, file_.parent_path());
+                workspace_ = load(file_);
+            } catch (const std::exception& e) {
+                readOnly_ = true;
+                notice(std::string("无法加载工作区，本次修改不会保存：") + e.what());
+            }
+        }
+        choices_ = {
+            {"日志", "tab0"},        {"UI 调试", "tab1"},          {"代码执行", "tab2"},      {"性能调试", "tab3"},
+            {"运行记录", "tab4"},    {"新建测试环境", "new"},      {"编辑测试环境", "edit"},  {"侧栏换边", "swap"},
+            {"还原布局", "reset"},   {"日志搜索", "filterFocus"},  {"主题切换", "theme"},     {"GitHub 仓库", "github"},
+            {"连接设备", "connect"}, {"Python 热更", "op:python"}, {"重进存档", "op:world"},  {"资源重载", "op:addons"},
+            {"游戏截图", "op:shot"}, {"检查差异", "op:check"},     {"启动存档", "op:launch"}, {"同步 Mod", "op:sync"}
+        };
+        layout();
+        theme();
+        environments();
+        switchPage(0);
+        for (auto type : {"click", "change", "scroll"}) context_.AddEventListener(type, this, true);
+    }
+    Desktop::~Desktop() {
+        KillTimer(window_, 1);
+        for (auto type : {"click", "change", "scroll"}) context_.RemoveEventListener(type, this, true);
+    }
+    Rml::Element* Desktop::el(const std::string& id) const {
+        auto* e = doc_.GetElementById(id);
+        if (!e) throw std::runtime_error("Missing UI element: " + id);
+        return e;
+    }
+    void        Desktop::show(const std::string& id, bool visible) { el(id)->SetClass("hidden", !visible); }
+    std::string Desktop::value(const std::string& id) const {
+        return static_cast<Rml::ElementFormControl*>(el(id))->GetValue();
+    }
+    void Desktop::value(const std::string& id, const std::string& v) {
+        const bool previous = setting_;
+        setting_            = true;
+        static_cast<Rml::ElementFormControl*>(el(id))->SetValue(v);
+        setting_ = previous;
+    }
+    void Desktop::text(const std::string& id, const std::string& v) {
+        auto* element = el(id);
+        if (!element->GetFirstChild()) element->AppendChild(doc_.CreateTextNode(v));
+        else static_cast<Rml::ElementText*>(element->GetFirstChild())->SetText(v);
+    }
+    void Desktop::notice(const std::string& message) {
+        text("notice", message.substr(0, 300));
+        show("notice", !message.empty());
+    }
+    void Desktop::output(const std::string& title, const std::string& body) {
+        lastOutput_ = body;
+        text("resultTitle", "  " + title);
+        auto end = std::min<std::size_t>(body.size(), 16384);
+        while (end < body.size() && end && (static_cast<unsigned char>(body[end]) & 192) == 128) --end;
+        value("output", body.substr(0, end) + (end < body.size() ? "\n… 复制可获取完整内容" : ""));
+        show("results", true);
+    }
+    bool Desktop::confirm(const std::string& q) {
+        // The modal loop may deliver a device snapshot while the user decides.
+        const auto previous = target();
+        const auto response = MessageBoxW(
+            window_,
+            RmlWin32::ConvertToUTF16(q).c_str(),
+            L"NetherLink",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2
+        );
+        if (previous != target()) throw std::runtime_error("设备或存档已改变，请重新确认");
+        return response == IDYES;
+    }
+    void Desktop::persist() {
+        if (!readOnly_) save(file_, workspace_);
+    }
+    void Desktop::theme() {
+        DWORD light = 1, size = sizeof(light);
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &light,
+            &size
+        );
+        const auto& t    = workspace_.theme;
+        const BOOL  dark = t == "dark" || (t == "system" && !light);
+        DwmSetWindowAttribute(window_, 20, &dark, sizeof(dark));
+        doc_.SetClass("dark", dark != FALSE);
+        text("theme", t == "dark" ? "深色" : t == "light" ? "浅色" : "跟随系统");
+    }
+    void Desktop::layout() {
+        show("sidebar", !workspace_.collapsed);
+        show("divider", !workspace_.collapsed);
+        el("shell")->SetClass("right", workspace_.right);
+        el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 184, 400)) + "dp");
+        text("collapse", workspace_.right ? "›" : "‹");
+    }
+    void Desktop::environments() {
+        std::string rows;
+        for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
+            const auto& env = workspace_.environments[i];
+            std::string n   = std::to_string(i);
+            rows += "<div id='item" + n + "' class='flex envrow" + (i == workspace_.selected ? " active" : "")
+                  + "'><button class='plain grow' id='env" + n + "'>" + esc(env.name) + "<br/><span class='mono dim'>"
+                  + esc(env.world) + "</span></button><div class='handle' id='grip" + n + "'>⠿</div></div>";
+        }
+        if (rows.empty()) rows = "<div class='dim section'>暂无测试环境</div>";
+        el("environmentList")->SetInnerRML(rows);
+        const auto* env = workspace_.current();
+        show("chosen", env != nullptr);
+        if (env) {
+            std::string paths;
+            int         on = 0;
+            for (const auto& dir : env->dirs) {
+                if (dir.enabled) ++on;
+                paths += "<div class='dir" + std::string(dir.enabled ? "" : " dim") + "'>"
+                       + (dir.enabled ? "" : "[停用] ") + esc(dir.path) + "</div>";
+            }
+            text("dirCount", "Mod 路径 · " + std::to_string(on));
+            el("paths")->SetInnerRML(paths.empty() ? "<div class='dim'>仅启动存档</div>" : paths);
+        }
+    }
+    void Desktop::edit(bool fresh) {
+        if (!fresh && !workspace_.current()) return;
+        editing_   = true;
+        editIndex_ = fresh ? std::nullopt : std::optional(workspace_.selected);
+        draft_     = fresh ? Environment{} : *workspace_.current();
+        text("editTitle", fresh ? "新建测试环境" : "编辑测试环境");
+        text("editError", "");
+        value("envName", draft_.name);
+        value("world", draft_.world);
+        value("reload", draft_.reload);
+        show("removeEnv", !fresh);
+        show("import", fresh);
+        show("editor", true);
+        directories();
+        el("envName")->Focus();
+    }
+    void Desktop::directories() {
+        std::string entries;
+        for (std::size_t i = 0; i < draft_.dirs.size(); ++i) {
+            const auto n = std::to_string(i);
+            entries += "<div class='flex'><button id='enabled" + n + "'>" + (draft_.dirs[i].enabled ? "启用" : "停用")
+                     + "</button><input type='text' class='grow' id='path" + n + "'/><button id='delete" + n
+                     + "'>×</button></div>";
+        }
+        el("directories")->SetInnerRML(entries);
+        for (std::size_t i = 0; i < draft_.dirs.size(); ++i) value("path" + std::to_string(i), draft_.dirs[i].path);
+    }
+    void Desktop::readDraft() {
+        draft_.name   = value("envName");
+        draft_.world  = value("world");
+        draft_.reload = value("reload");
+        for (std::size_t i = 0; i < draft_.dirs.size(); ++i) draft_.dirs[i].path = value("path" + std::to_string(i));
+    }
+    void Desktop::saveDraft() {
+        readDraft();
+        auto next = workspace_;
+        if (editIndex_) next.environments[*editIndex_] = draft_;
+        else {
+            next.selected = next.environments.size();
+            next.environments.push_back(draft_);
+        }
+        next.validate();
+        if (!readOnly_) save(file_, next);
+        workspace_ = std::move(next);
+        editing_   = false;
+        show("editor", false);
+        environments();
+    }
+
+    void Desktop::switchPage(int n) {
+        page_ = n;
+        for (int i = 0; i < 5; ++i) {
+            show("page" + std::to_string(i), i == n);
+            el("tab" + std::to_string(i))->SetClass("active", i == n);
+        }
+        show("results", false);
+        if (n == 3) stats();
+        if (n == 0 && (live_ || pull_)) readLogs();
+        schedule();
+    }
+    void Desktop::renderChoice() {
+        std::string items;
+        for (std::size_t i = 0; i < matches_.size(); i++) {
+            const auto index = std::stoul(matches_[i]);
+            items += "<button class='plain" + std::string(static_cast<int>(i) == match_ ? " active" : "") + "' id='pick"
+                   + std::to_string(i) + "'>" + esc(choices_.at(index).first) + "</button>";
+        }
+        el("choices")->SetInnerRML(items);
+        show("choices", !items.empty());
+    }
+    void Desktop::search() {
+        const auto q = value("query");
+        match_       = 0;
+        while (!choices_.empty()
+               && (choices_.back().second.starts_with("env") || choices_.back().second == "logSearch"))
+            choices_.pop_back();
+        for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
+            const auto& env = workspace_.environments[i];
+            choices_.emplace_back(env.name + " / " + env.world, "env" + std::to_string(i));
+        }
+        if (!q.empty()) choices_.emplace_back("在日志中查找：" + q, "logSearch");
+        matches_.clear();
+        for (std::size_t i = 0; i < choices_.size() && matches_.size() < 9; ++i)
+            if (q.empty() || choices_[i].first.find(q) != std::string::npos) matches_.push_back(std::to_string(i));
+        renderChoice();
+    }
+
+    std::string Desktop::world() const {
+        for (const auto& dev : devices_)
+            if (str(dev, "id") == device_ && dev.value("online", false)) return str(dev.at("game"), "world_id");
+        return {};
+    }
+    std::string Desktop::target() const {
+        for (const auto& dev : devices_)
+            if (str(dev, "id") == device_ && dev.value("online", false))
+                return str(dev, "name") + " (" + device_ + ")  /  " + world();
+        return {};
+    }
+    void Desktop::selectDevice(const std::string& id) {
+        if (device_ != id) {
+            device_ = id;
+            since_  = 0;
+            logs_.clear();
+            unseen_ = 0;
+            live_   = false;
+        }
+        pendingSync_.clear();
+        screen_.clear();
+        selectedPath_.clear();
+        treeArgs_.clear();
+        next_ = -1;
+        replacePreview({});
+        el("controls")->SetInnerRML("");
+        text("nodeInfo", "读取控件树后，点选节点查看位置与路径");
+        if (target().empty()) live_ = false;
+        schedule();
+        show("results", false);
+        if (!target().empty()) {
+            notice("");
+            if (page_ == 0 && visible_) readLogs();
+            else pull_ = true;
+        } else if (!device_.empty()) {
+            notice("设备已离线，显示的是上次读取的日志。");
+        }
+    }
+    void Desktop::setDevices(const Json& devices) {
+        if (devices_ == devices) return;
+        const auto oldTarget = target();
+        devices_             = devices;
+        auto* select         = static_cast<Rml::ElementFormControlSelect*>(el("devices"));
+        setting_             = true;
+        select->RemoveAll();
+        select->Add("选择设备", "");
+        std::string only;
+        int         online = 0;
+        bool        keep   = false;
+        for (const auto& d : devices) {
+            auto id    = str(d, "id");
+            auto label = str(d, "name");
+            if (devices.size() > 1) label += " · " + id.substr(0, 6);
+            if (d.value("online", false)) {
+                ++online;
+                only = id;
+            } else label += " · 离线";
+            select->Add(esc(label), id);
+            keep |= device_ == id;
+        }
+        const auto next = keep ? device_ : online == 1 ? only : "";
+        select->SetValue(next);
+        setting_ = false;
+        if (device_ != next || oldTarget != target()) selectDevice(next);
+    }
+    void Desktop::schedule() {
+        KillTimer(window_, 1);
+        el("live")->SetClass("active", live_);
+        text("live", live_ ? "停止读取" : "实时读取");
+        if (visible_ && live_ && page_ == 0 && !editing_ && bridge_ && !bridge_->busy())
+            SetTimer(window_, 1, 850, nullptr);
+    }
+    void Desktop::visible(bool showWindow) {
+        visible_ = showWindow;
+        if (showWindow && page_ == 0 && pull_) readLogs();
+        schedule();
+    }
+    void Desktop::tick() {
+        KillTimer(window_, 1);
+        if (live_ && page_ == 0 && visible_ && !editing_) readLogs();
+    }
+    void Desktop::readLogs() {
+        if (target().empty()) {
+            live_ = false;
+            schedule();
+            return;
+        }
+        if (!bridge_ || bridge_->busy()) {
+            pull_ = true;
+            return;
+        }
+        Args args{"logs", "--limit", "1000", "--mode", "inline"};
+        if (since_) args.insert(args.end(), {"--since", std::to_string(since_)});
+        pull_ = false;
+        request(std::move(args));
+    }
+    void Desktop::filter() {
+        auto level = value("level");
+        logs_.resetFilter(value("filter"), level == "all" ? "" : level, "");
+        unseen_ = 0;
+        el("errors")->SetClass("active", level == "ERROR");
+    }
+    void Desktop::appendLogs(const Json& data) {
+        const auto last = data.value("last_seq", std::uint64_t{});
+        if (last < since_) {
+            since_ = 0;
+            logs_.clear();
+            pull_ = true;
+            return;
+        }
+        if (since_ && data.value("dropped", 0LL) > 0)
+            logs_.data.append({"", "WARN", "NetherLink", "设备已丢弃部分旧日志，当前记录不完整"});
+        for (auto& line : data.at("lines")) {
+            auto seq = line.value("seq", std::uint64_t{});
+            if (seq && seq <= since_) continue;
+            auto level = str(line, "level");
+            if (level == "warning") level = "WARN";
+            for (auto& ch : level)
+                if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+            auto side = str(line, "side");
+            if (side.empty()) side = "#" + std::to_string(seq);
+            auto count = logs_.data.size() + logs_.data.removed();
+            logs_.data.append({timeOf(line.value("t", std::int64_t{})), level, side, str(line, "text")});
+            if (!logs_.following() && logs_.data.size() + logs_.data.removed() > count) ++unseen_;
+        }
+        const auto next = data.value("next", since_);
+        if (next > since_ && next < last && live_) pull_ = true;
+        since_ = next;
+    }
+    void Desktop::history(const Json& event) {
+        auto        cmd = "nlk " + str(event, "command");
+        const auto  id = str(event, "id"), actor = str(event, "actor"), device = str(event, "device");
+        std::string status = "开始";
+        if (event.contains("exit")) {
+            auto exit  = event.value("exit", 1);
+            status     = exit == 0 ? "完成" : exit == 10 ? "WARN" : "ERROR";
+            cmd       += "    " + std::to_string(event.value("ms", 0LL)) + " ms    exit " + std::to_string(exit);
+            if (activityId_ == id) {
+                activityId_.clear();
+                text("activity", "");
+            }
+        } else {
+            activityId_ = id;
+            text("activity", actor + " · " + cmd);
+        }
+        if (!device.empty()) cmd += "   /   " + device;
+        cmd += "    [" + id.substr(0, 8) + "]";
+        runs_.data.append({timeOf(event.value("time", std::int64_t{})), status, actor, std::move(cmd)});
+    }
+    void Desktop::stats() {
+        std::string html =
+            "<div class='brand'>桌面工作台 · 实际计数</div><div class='dim'>本机视图与命令耗时，不代表手机帧率。</div>";
+        html += "<div class='mono'>Vulkan 提交    " + std::to_string(frames_) + "</div>";
+        for (auto* list : {&logs_, &runs_}) {
+            html += "<div class='mono'>" + std::string(list == &logs_ ? "日志" : "记录") + "   "
+                  + std::to_string(list->data.size()) + " 条    " + std::to_string(list->views()) + " 行视图    "
+                  + std::to_string(list->bindings) + " 次绑定</div>";
+        }
+        double max = 1;
+        for (auto& t : timings_) max = std::max(max, t.second);
+        for (auto& [key, ms] : timings_) {
+            html += "<div class='mono'>" + esc(key) + "    " + std::to_string(int(ms))
+                  + " ms</div><div class='bar' style='width:" + std::to_string(int(ms / max * 100)) + "%'></div>";
+        }
+        el("stats")->SetInnerRML(html);
+    }
+    void Desktop::request(Args args) {
+        if (!bridge_) throw std::runtime_error("当前无法连接 daemon");
+        const bool local = args.front() == "pair" || args.front() == "devices";
+        if (!local && target().empty()) throw std::runtime_error("请先在标题栏选择在线设备");
+        if (!bridge_->submit(std::move(args), local ? "" : device_))
+            throw std::runtime_error("已有命令执行中，请稍后再试");
+        notice("");
+        schedule();
+    }
+    void Desktop::operate(bool preview) {
+        auto op = value("operation");
+        Args args;
+        bool write = false;
+        if (op == "list") args = {"world", "list"};
+        else if (op == "shot" || op == "status" || op == "pair") args = {op};
+        else {
+            auto* env = workspace_.current();
+            if (!env) throw std::runtime_error("请先创建测试环境");
+            args  = plan(*env, op, world(), value("modules"));
+            write = op != "check";
+        }
+        if (preview) {
+            output("操作预览 · 未执行", target() + "\n" + labelFor(args));
+            return;
+        }
+        if (op == "sync") {
+            args.push_back("--dry-run");
+            request(args);
+            args.pop_back();
+            pendingSync_ = args;
+            syncTarget_  = target();
+            return;
+        }
+        if (write && !confirm(target() + "\n\n" + labelFor(args) + "\n\n执行此操作？")) return;
+        request(std::move(args));
+    }
+    void Desktop::code() {
+        auto method = value("method");
+        if (value("code").empty()) throw std::runtime_error("请输入代码");
+        if (target().empty()) throw std::runtime_error("请先选择在线设备");
+        if (!confirm(target() + "\n" + method + " · " + value("side") + "\n\n在此设备执行编辑器中的 Python？")) return;
+        Args args{method, "--side", value("side"), "-c", value("code")};
+        if (method == "test") args.insert(args.end(), {"--repeat", value("repeat")});
+        request(std::move(args));
+    }
+    void Desktop::replacePreview(Preview next) {
+        el("canvas")->SetInnerRML("");
+        Rml::ReleaseTexture("?device");
+        preview_ = std::move(next);
+    }
+    void Desktop::inspect(const Json& data) {
+        controls_ = data.at("controls");
+        screen_   = str(data, "screen");
+        selectedPath_.clear();
+        next_ = data.contains("next") && data["next"].is_number_integer() ? data["next"].get<int>() : -1;
+        std::string list, boxes = preview_.rgba.empty()
+                                    ? ""
+                                    : "<img src='?device' style='position:absolute;width:100%;height:100%;'/>";
+        auto        canvas = data.value("canvas", Json::array());
+        double      w      = canvas.size() == 2 ? canvas[0].get<double>() : 0,
+                    h      = canvas.size() == 2 ? canvas[1].get<double>() : 0;
+        auto        pct    = [](double v) { return std::to_string(std::clamp(v, 0., 100.)) + "%;"; };
+        std::size_t i      = 0;
+        for (auto& c : controls_) {
+            const auto n = std::to_string(i++);
+            auto       t = str(c, "text");
+            list += "<button class='plain' id='node" + n + "'>" + esc(t.empty() ? str(c, "path") : t) + "</button>";
+            if (w > 0 && h > 0 && c.contains("box") && c["box"].size() == 4) {
+                const auto& b = c["box"];
+                boxes += "<div id='box" + n + "' class='node' style='left:" + pct(100 * b[0].get<double>() / w)
+                       + "top:" + pct(100 * b[1].get<double>() / h) + "width:" + pct(100 * b[2].get<double>() / w)
+                       + "height:" + pct(100 * b[3].get<double>() / h) + "'></div>";
+            }
+        }
+        el("controls")->SetInnerRML(list);
+        el("canvas")->SetInnerRML(boxes);
+        text("nodeInfo", screen_ + "  /  " + std::to_string(i) + " 个控件");
+        show("more", next_ >= 0);
+        show("results", false);
+    }
+    void Desktop::result(Reply r) {
+        if (!r.device.empty() && r.device != device_) {
+            pendingSync_.clear();
+            return;
+        }
+        if (r.command != "logs") {
+            timings_.emplace_back(r.command, r.milliseconds);
+            if (timings_.size() > 6) timings_.pop_front();
+            if (page_ == 3) stats();
+        }
+        const auto& data = r.payload["data"];
+        if (r.code != 0) {
+            pendingSync_.clear();
+            if (r.command == "logs") live_ = false;
+            if (r.code == 10) {
+                notice("请在安卓设备上完成配对或确认，再重试。");
+                return;
+            }
+            if (r.payload.contains("error")) notice(str(r.payload["error"], "message"));
+            output(r.command + " · exit " + std::to_string(r.code), dump(r.payload));
+            return;
+        }
+        if (r.command == "logs") {
+            appendLogs(data);
+            return;
+        }
+        if (r.command == "devices") {
+            setDevices(data.at("devices"));
+            return;
+        }
+        if (r.command == "ui" && data.contains("controls")) {
+            replacePreview(std::move(r.preview));
+            inspect(data);
+            return;
+        }
+        if (r.command == "shot" && !r.preview.rgba.empty()) {
+            replacePreview(std::move(r.preview));
+            switchPage(1);
+            inspect(Json{{"controls", Json::array()}, {"screen", "截图"}});
+            text("nodeInfo", str(data, "path"));
+            return;
+        }
+        if (r.command == "sync" && !pendingSync_.empty()) {
+            auto args = std::exchange(pendingSync_, {});
+            output("差异预览", dump(data));
+            if (!editing_ && workspace_.current() && target() == syncTarget_
+                && plan(*workspace_.current(), "sync", world()) == args
+                && confirm(
+                    syncTarget_ + "\n\n" + labelFor(args) + "\n\n" + dump(data).substr(0, 1200)
+                    + "\n\n确认将这些目录作为完整包集合提交？"
+                ))
+                request(std::move(args));
+            return;
+        }
+        output("nlk " + r.command + " · exit 0", dump(data));
+    }
+    void Desktop::receive() {
+        if (!bridge_) return;
+        try {
+            if (auto s = bridge_->snapshot()) {
+                setDevices(s->at("devices"));
+                if (s->value("gap", false)) runs_.data.append({"", "WARN", "", "部分历史已过期"});
+                for (auto& e : s->at("events")) history(e);
+            }
+            if (auto r = bridge_->result()) {
+                result(std::move(*r));
+                if (pull_ && page_ == 0 && visible_ && !bridge_->busy()) readLogs();
+                schedule();
+            }
+        } catch (const std::exception& e) {
+            notice(e.what());
+        }
+    }
+
+    void Desktop::action(const std::string& id) {
+        auto index = [&](std::size_t prefix) { return static_cast<std::size_t>(std::stoul(id.substr(prefix))); };
+        if (editing_) {
+            if (id == "cancel") {
+                editing_ = false;
+                show("editor", false);
+            } else if (id == "save") saveDraft();
+            else if (id == "removeEnv" && editIndex_) {
+                if (confirm("移除本机环境？不会删除目录或手机存档。")) {
+                    auto next = workspace_;
+                    next.environments.erase(next.environments.begin() + *editIndex_);
+                    next.selected = 0;
+                    if (!readOnly_) save(file_, next);
+                    workspace_ = std::move(next);
+                    editing_   = false;
+                    show("editor", false);
+                    environments();
+                }
+            } else if (id == "import") {
+                auto files = pick(window_, false);
+                if (files.empty()) return;
+                host::McdevProjectOptions options;
+                options.config  = files.front();
+                options.project = files.front().parent_path();
+                auto result     = host::loadMcdevProject(options);
+                if (!result) throw std::runtime_error(result.error().message);
+                const auto& project = result.value().value();
+                readDraft();
+                if ((!draft_.name.empty() || !draft_.dirs.empty() || !draft_.world.empty())
+                    && !confirm("用导入的项目替换当前草稿？"))
+                    return;
+                draft_       = {};
+                draft_.name  = pathToUtf8(project.projectDir.filename());
+                draft_.world = project.worldId;
+                for (const auto& dir : project.modDirs) draft_.dirs.push_back({pathToUtf8(dir)});
+                value("envName", draft_.name);
+                value("world", draft_.world);
+                value("reload", "auto");
+                text("editError", "仅导入存档 ID 和已启用目录；其他世界参数与重建选项不迁移。");
+                directories();
+            } else if (id == "addPath" || id == "addDir" || id.starts_with("delete") || id.starts_with("enabled")) {
+                readDraft();
+                if (id == "addPath") draft_.dirs.push_back({});
+                else if (id == "addDir") {
+                    for (auto& dir : pick(window_, true)) draft_.dirs.push_back({pathToUtf8(dir)});
+                } else if (id.starts_with("delete")) {
+                    auto i = index(6);
+                    if (i < draft_.dirs.size()) draft_.dirs.erase(draft_.dirs.begin() + i);
+                } else {
+                    auto& dir   = draft_.dirs.at(index(7));
+                    dir.enabled = !dir.enabled;
+                }
+                directories();
+                if (id == "addPath") el("path" + std::to_string(draft_.dirs.size() - 1))->Focus();
+            }
+            schedule();
+            return;
+        }
+        if (id.starts_with("pick")) {
+            const auto chosen = choices_.at(std::stoul(matches_.at(index(4)))).second;
+            auto       q      = value("query");
+            value("query", "");
+            show("choices", false);
+            el("query")->Blur();
+            if (chosen == "logSearch") {
+                switchPage(0);
+                value("filter", q);
+                filter();
+            } else action(chosen);
+            return;
+        }
+        if (id != "query") show("choices", false);
+        if (id.starts_with("tab") && id.size() == 4 && id.back() >= '0' && id.back() <= '4') switchPage(int(index(3)));
+        else if (id == "new" || id == "edit") edit(id == "new");
+        else if (id.starts_with("env") && id.size() > 3 && isdigit(static_cast<unsigned char>(id[3]))) {
+            auto i = index(3);
+            if (i >= workspace_.environments.size()) return;
+            workspace_.selected  = i;
+            workspace_.collapsed = false;
+            layout();
+            environments();
+            persist();
+        } else if (id == "toggle" || id == "collapse" || id == "swap" || id == "reset") {
+            if (id == "reset") {
+                workspace_.right     = false;
+                workspace_.sidebar   = 222;
+                workspace_.collapsed = false;
+            } else if (id == "swap") workspace_.right = !workspace_.right;
+            else workspace_.collapsed = !workspace_.collapsed;
+            layout();
+            persist();
+        } else if (id == "theme") {
+            auto& t = workspace_.theme;
+            t       = t == "system" ? "light" : t == "light" ? "dark" : "system";
+            theme();
+            persist();
+        } else if (id == "github")
+            ShellExecuteW(
+                window_,
+                L"open",
+                L"https://github.com/GitHub-Zero123/NetherLink",
+                nullptr,
+                nullptr,
+                SW_SHOWNORMAL
+            );
+        else if (id == "close") PostMessageW(window_, WM_CLOSE, 0, 0);
+        else if (id == "min") ShowWindow(window_, SW_MINIMIZE);
+        else if (id == "max") ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE);
+        else if (id == "query") search();
+        else if (id == "filterFocus") {
+            switchPage(0);
+            el("filter")->Focus();
+        } else if (id == "filter" || id == "level") filter();
+        else if (id == "errors") {
+            value("level", value("level") == "ERROR" ? "all" : "ERROR");
+            filter();
+        } else if (id == "latest") {
+            logs_.follow(true);
+            unseen_ = 0;
+        } else if (id == "runsLatest") runs_.follow(true);
+        else if (id == "devices") {
+            selectDevice(value("devices"));
+        } else if (id == "refresh") {
+            if (target().empty()) request({"devices"});
+            else readLogs();
+        } else if (id == "connect") request({devices_.empty() ? "pair" : "devices"});
+        else if (id == "live") {
+            if (target().empty()) throw std::runtime_error("请先连接设备");
+            live_ = !live_;
+            if (live_) readLogs();
+            schedule();
+        } else if (id == "operation" || id.starts_with("op:")) {
+            if (id != "operation") {
+                value("operation", id.substr(3));
+                workspace_.collapsed = false;
+                layout();
+            }
+            show("modules", value("operation") == "python");
+        } else if (id == "preview" || id == "execute") operate(id == "preview");
+        else if (id == "run") code();
+        else if (id == "method") {
+            bool test = value("method") == "test";
+            value("side", test ? "server" : "client");
+            show("repeat", test);
+        } else if (id == "hideResult") show("results", false);
+        else if (id == "copy") Rml::GetSystemInterface()->SetClipboardText(lastOutput_);
+        else if (id == "observe") request({"observe"});
+        else if (id == "inspectTree" || id == "more" || id == "find") {
+            Args args;
+            if (id == "more") {
+                if (next_ < 0 || treeArgs_.empty()) return;
+                args = treeArgs_;
+                args.insert(args.end(), {"--offset", std::to_string(next_)});
+                if (!screen_.empty()) args.insert(args.end(), {"--screen", screen_});
+            } else {
+                args = id == "find" ? Args{"ui", "find", "--text", value("needle"), "--shot"}
+                                    : Args{"ui", "tree", "--all", "--shot"};
+            }
+            request(args);
+            if (id != "more") treeArgs_ = args;
+        } else if (id.starts_with("box") || (id.starts_with("node") && id != "nodeInfo")) {
+            const auto  which = index(id.starts_with("box") ? 3 : 4);
+            const auto& item  = controls_.at(which);
+            selectedPath_     = str(item, "path");
+            for (std::size_t i = 0; i < controls_.size(); ++i) {
+                el("node" + std::to_string(i))->SetClass("active", i == which);
+                if (auto* box = doc_.GetElementById("box" + std::to_string(i))) box->SetClass("picked", i == which);
+            }
+            value("needle", selectedPath_);
+            text("nodeInfo", selectedPath_);
+            output("控件属性", dump(item));
+        } else if (id == "inspect" || id == "wait" || id == "click") {
+            auto path = value("needle");
+            if (path.empty()) throw std::runtime_error("请先选择控件");
+            Args args = {"ui", id, "--path", path};
+            if (!screen_.empty()) args.insert(args.end(), {"--screen", screen_});
+            if (id == "click") {
+                if (screen_.empty() || path != selectedPath_)
+                    throw std::runtime_error("请从当前控件树选择节点后再点击");
+                if (!confirm(target() + "\n点击 " + screen_ + " / " + path + "？")) return;
+            }
+            request(std::move(args));
+        }
+    }
+    void Desktop::ProcessEvent(Rml::Event& event) {
+        if (setting_) return;
+        auto* node = event.GetTargetElement();
+        if (event.GetType() == "scroll") {
+            if (node == el("logView")) logs_.onScroll();
+            if (node == el("runView")) runs_.onScroll();
+            return;
+        }
+        auto id = actionId(node);
+        if (event.GetType() == "change") {
+            if (id == "query" || id == "devices" || id == "operation" || id == "filter" || id == "level"
+                || id == "method") {
+                if (actions_.empty() || actions_.back() != id) actions_.push_back(id);
+            }
+            return;
+        }
+        if (id == "logView" || id == "runView") {
+            if (const auto* row = (id == "logView" ? logs_ : runs_).select(node))
+                output(row->stamp + "   " + row->source, row->text);
+        } else if (id != "devices" && id != "method" && id != "operation" && id != "level" && id != "filter")
+            actions_.push_back(id);
+    }
+    // DOM mutations are deferred until the Win32/RmlUi input dispatch stack has unwound.
+    void Desktop::dispatch() {
+        while (!actions_.empty()) {
+            auto id = std::move(actions_.front());
+            actions_.pop_front();
+            try {
+                action(id);
+            } catch (const std::exception& e) {
+                if (editing_) text("editError", e.what());
+                else notice(e.what());
+            }
+        }
+    }
+
+    bool Desktop::key(WPARAM k) {
+        if (k == VK_ESCAPE) {
+            if (!drag_.empty()) cancelDrag();
+            else if (editing_) actions_.push_back("cancel");
+            else if (!el("choices")->IsClassSet("hidden")) {
+                show("choices", false);
+                el("query")->Blur();
+            } else if (context_.GetFocusElement() == el("filter")) {
+                value("filter", "");
+                filter();
+                el("filter")->Blur();
+            } else show("results", false);
+            return true;
+        }
+        if (editing_) return false;
+        if (!el("choices")->IsClassSet("hidden") && !matches_.empty()) {
+            if (k == VK_UP || k == VK_DOWN) {
+                match_ = (match_ + (k == VK_UP ? -1 : 1) + int(matches_.size())) % int(matches_.size());
+                renderChoice();
+                return true;
+            }
+            if (k == VK_RETURN) {
+                actions_.push_back("pick" + std::to_string(match_));
+                return true;
+            }
+        }
+        const bool ctrl = GetKeyState(VK_CONTROL) < 0, alt = GetKeyState(VK_MENU) < 0;
+        if (ctrl && k == 'K') {
+            el("query")->Focus();
+            search();
+        } else if (ctrl && k == 'F') actions_.push_back("filterFocus");
+        else if (ctrl && k == VK_RETURN && page_ == 2) actions_.push_back("run");
+        else if (ctrl && k == VK_TAB)
+            actions_.push_back("tab" + std::to_string((page_ + (GetKeyState(VK_SHIFT) < 0 ? 4 : 1)) % 5));
+        else if (alt && k >= '1' && k <= '6')
+            actions_.push_back(std::array{"toggle", "tab0", "tab3", "tab4", "tab1", "tab2"}[k - '1']);
+        else if (alt && k == 'D') actions_.push_back("swap");
+        else if (alt && k == 'N') actions_.push_back("new");
+        else if (!alt && k == VK_F4) actions_.push_back("edit");
+        else return false;
+        return true;
+    }
+    int Desktop::hit(int x, int y) {
+        if (editing_ || y > 52 * dpi_) return HTCLIENT;
+        const auto id = actionId(context_.GetElementAtPoint({float(x), float(y)}));
+        if (id == "max") return HTMAXBUTTON;
+        return id == "header" ? HTCAPTION : HTCLIENT;
+    }
+    bool Desktop::mouse(UINT msg, int x, int y) {
+        if (msg == WM_LBUTTONDOWN && !editing_) {
+            const auto id = actionId(context_.GetElementAtPoint({float(x), float(y)}));
+            if (id != "query" && !id.starts_with("pick")) show("choices", false);
+            if (id != "divider" && id != "dock" && !id.starts_with("grip")) return false;
+            drag_     = id;
+            dragX_    = x;
+            dragY_    = y;
+            oldWidth_ = workspace_.sidebar;
+            SetCapture(window_);
+            return true;
+        }
+        if (drag_.empty()) return false;
+        if (msg == WM_MOUSEMOVE && drag_ == "divider") {
+            int maxWidth = std::max(184, std::min(400, int(context_.GetDimensions().x / dpi_) - 510));
+            workspace_.sidebar =
+                std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 184, maxWidth);
+        }
+        if (msg == WM_LBUTTONUP) {
+            auto drag = std::exchange(drag_, {});
+            ReleaseCapture();
+            if (drag == "dock") {
+                if (std::abs(x - dragX_) + std::abs(y - dragY_) < 4 * dpi_) workspace_.right = !workspace_.right;
+                else if (x < context_.GetDimensions().x * .35f) workspace_.right = false;
+                else if (x > context_.GetDimensions().x * .65f) workspace_.right = true;
+            } else if (drag.starts_with("grip")) {
+                auto from = std::stoul(drag.substr(4));
+                for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
+                    auto*      row = el("item" + std::to_string(i));
+                    const auto pos = row->GetAbsoluteOffset();
+                    if (y >= pos.y && y <= pos.y + row->GetOffsetHeight()) {
+                        workspace_.reorder(from, i);
+                        break;
+                    }
+                }
+                environments();
+            }
+            layout();
+            try {
+                persist();
+            } catch (const std::exception& e) {
+                notice(e.what());
+            }
+        }
+        return true;
+    }
+    void Desktop::cancelDrag() {
+        if (drag_.empty()) return;
+        workspace_.sidebar = oldWidth_;
+        drag_.clear();
+        ReleaseCapture();
+        layout();
+    }
+    void Desktop::update(float dpi) {
+        dpi_ = dpi;
+        ++frames_;
+        if (drag_ == "divider") layout();
+        if (page_ == 0) {
+            const bool empty = !logs_.data.size();
+            show("empty", empty);
+            if (empty) {
+                const bool connected = !target().empty();
+                text("emptyTitle", !connected ? "等待设备连接" : "暂无匹配日志");
+                text(
+                    "emptyHint",
+                    !connected ? "可先在左侧创建测试环境，或连接安卓设备。" : "刷新获取最近一次日志，或开启实时读取。"
+                );
+                text("connect", devices_.empty() ? "配对设备" : "刷新设备");
+                show("connect", !connected);
+            }
+            text("errors", std::to_string(logs_.data.errors()) + " 错误");
+            if (logs_.following()) unseen_ = 0;
+            show("latest", !logs_.following());
+            if (!logs_.following()) text("latest", unseen_ ? "回到最新 +" + std::to_string(unseen_) : "回到最新");
+        }
+        if (page_ == 0) logs_.prepare(dpi);
+        if (page_ == 4) runs_.prepare(dpi);
+        context_.Update();
+        if ((page_ == 0 && logs_.sync(dpi)) || (page_ == 4 && runs_.sync(dpi))) context_.Update();
+    }
+    void Desktop::stress() {
+        workspace_.environments = {
+            {"商店联调", "shop_dev", {{"D:/ShopMod/behavior"}, {"D:/ShopMod/resource"}}},
+            {"大厅回归", "lobby_test", {}}
+        };
+        environments();
+        for (int i = 0; i < 100000; i++) {
+            logs_.data.append(
+                {"16:42:31.204",
+                 i % 43 == 0 ? "ERROR" : "INFO",
+                 "Test",
+                 "[" + std::to_string(i) + "]  虚拟列表测试 · pooled rows"}
+            );
+        }
+    }
+} // namespace nl::gui

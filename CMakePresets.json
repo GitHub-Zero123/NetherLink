@@ -44,6 +44,16 @@
             }
         },
         {
+            "name": "x64-msvc-gui-release",
+            "inherits": "x64-msvc-release",
+            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON", "NETHERLINK_BUILD_SPIKES": "OFF", "NETHERLINK_BUILD_DEV_TOOLS": "OFF" }
+        },
+        {
+            "name": "x64-msvc-gui-debug",
+            "inherits": "x64-msvc-debug",
+            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON", "NETHERLINK_BUILD_SPIKES": "OFF", "NETHERLINK_BUILD_DEV_TOOLS": "OFF" }
+        },
+        {
             "name": "windows-clang-base",
             "hidden": true,
             "inherits": "windows-msvc-base",
@@ -119,6 +129,8 @@
         }
     ],
     "buildPresets": [
+        { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release" },
+        { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug" },
         { "name": "macos-release", "configurePreset": "macos-release" },
         { "name": "x64-msvc-debug", "configurePreset": "x64-msvc-debug" },
         { "name": "x64-msvc-release", "configurePreset": "x64-msvc-release" },
@@ -128,6 +140,8 @@
         { "name": "android-arm64-release", "configurePreset": "android-arm64-release" }
     ],
     "testPresets": [
+        { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release", "output": { "outputOnFailure": true } },
+        { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug", "output": { "outputOnFailure": true } },
         {
             "name": "macos-release",
             "configurePreset": "macos-release",
