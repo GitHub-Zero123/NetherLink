@@ -99,7 +99,7 @@ public:
         notifyHandler_ = {};
     }
 
-    [[nodiscard]] std::size_t pending() const noexcept override { return pending_.size(); }
+    [[nodiscard]] std::size_t pending() const noexcept override { return pending_.size() + handling_; }
 
 private:
     struct Pending {
@@ -118,6 +118,7 @@ private:
             return;
         }
         // reply 只生效一次，peer 关闭后调用无效果
+        ++handling_;
         auto answered = std::make_shared<bool>(false);
         RpcReply reply =
             [weak = weak_from_this(), id = request.id, method = request.method, answered](Result<json> outcome) {
@@ -126,6 +127,7 @@ private:
                 }
                 *answered = true;
                 if (auto self = weak.lock(); self && !self->shutdown_) {
+                    --self->handling_;
                     self->respond(id, method, std::move(outcome));
                 }
             };
@@ -173,6 +175,7 @@ private:
     std::shared_ptr<const RpcMethodTable>      methods_;
     RpcNotifyHandler                           notifyHandler_;
     std::unordered_map<std::int64_t, Pending> pending_;
+    std::size_t                                handling_ = 0;
     std::int64_t                               nextId_ = 1;
     std::optional<Error>                       shutdown_;
 };

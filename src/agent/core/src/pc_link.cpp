@@ -460,6 +460,13 @@ private:
     }
 
     void promote(std::size_t candidate) {
+        // 探测期间仍可能开始同步或执行测试，断开前再检查一次，并避开连续命令间的短暂停顿。
+        const auto stats = link_->mux->stats();
+        if (stats.activeChannels || stats.queuedBytes || link_->rpc->pending() ||
+            Clock::now() - stats.lastActivity < options_.probeInterval) {
+            scheduleProbe();
+            return;
+        }
         switching_ = true;
         preferred_ = candidate;
         link_->close(makeError(ErrorCode::device_offline, "Switching to a preferred route"));

@@ -483,6 +483,32 @@ void pairedRouteFailures() {
     CHECK(hellos == 1); // 首次配对后绝不再回退到明文 hello。
 }
 
+void promoteOnlyWhenIdle() {
+    const auto key = nl::link::routeNonce();
+    auto preferred = std::make_unique<PcSide>("", 0, key);
+    const auto endpoint = preferred->endpoint;
+    preferred.reset();
+    PcSide fallback("", 0, key);
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    std::promise<nl::link::RpcReply> pending;
+    (*methods)["hold"] = [&](const json&, const nl::link::RpcReply& reply) { pending.set_value(reply); };
+    DeviceSide phone({endpoint, fallback.endpoint}, key, "phone", methods, 0ms, true);
+    CHECK(waitUntil([&] { return phone.state() == "online"; }));
+    auto task = std::async(std::launch::async, [&] { return fallback.request("hold", json::object(), "", 8s); });
+    auto future = pending.get_future();
+    if (future.wait_for(3s) != std::future_status::ready) {
+        CHECK(false);
+        return;
+    }
+    auto reply = future.get();
+    preferred = std::make_unique<PcSide>("", endpoint.port, key);
+    CHECK(waitUntil([&] { return preferred->status().value("accepted_connections", 0) >= 2; }));
+    CHECK(phone.status()["endpoint"] == nl::link::toUri(fallback.endpoint));
+    phone.io.call([&] { reply(json::object()); });
+    CHECK(task.get().ok());
+    CHECK(waitUntil([&] { return preferred->deviceCount() == 1; }));
+}
+
 void wrongTokenIsRejected() {
     PcSide     pc("right");
     DeviceSide device(pc.endpoint, "wrong");
@@ -735,6 +761,7 @@ int main() {
     oversizedReplyFailsFast();
     pairedRouteSelection();
     pairedRouteFailures();
+    promoteOnlyWhenIdle();
     wrongTokenIsRejected();
     silentClientIsDropped();
     reconnectsAfterPcRestart();

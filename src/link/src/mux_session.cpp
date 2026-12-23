@@ -128,7 +128,12 @@ public:
 
     [[nodiscard]] bool            closed() const noexcept override { return closed_; }
     [[nodiscard]] TransportInfo   info() const override { return stream_->info(); }
-    [[nodiscard]] MuxSessionStats stats() const override { return stats_; }
+    [[nodiscard]] MuxSessionStats stats() const override {
+        auto snapshot = stats_;
+        snapshot.activeChannels = channels_.size();
+        snapshot.queuedBytes = queuedBytes_;
+        return snapshot;
+    }
 
 private:
     Result<void> enqueue(const proto::MuxFrame& frame) {
@@ -148,6 +153,7 @@ private:
         queuedBytes_ += bytes.size();
         writes_.push_back(std::move(bytes));
         ++stats_.framesOut;
+        if (frame.type != proto::MuxType::ping && frame.type != proto::MuxType::pong) stats_.lastActivity = Clock::now();
         if (writes_.size() == 1) {
             doWrite();
         }
@@ -213,6 +219,7 @@ private:
 
     void onFrame(proto::MuxFrame frame) {
         ++stats_.framesIn;
+        if (frame.type != proto::MuxType::ping && frame.type != proto::MuxType::pong) stats_.lastActivity = Clock::now();
         switch (frame.type) {
             case proto::MuxType::ping:
                 (void)enqueue({proto::MuxType::pong, proto::kControlChannel, std::move(frame.payload)});
