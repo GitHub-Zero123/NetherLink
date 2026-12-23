@@ -11,7 +11,8 @@
 
 namespace nl::embedded {
     std::string_view desktopMarkup() noexcept;
-}
+    std::string_view desktopIcons() noexcept;
+} // namespace nl::embedded
 
 namespace {
     using nl::gui::Desktop;
@@ -28,6 +29,12 @@ namespace {
     struct Renderer final : RenderInterface_VK {
         nl::gui::Preview   preview;
         Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String& source) override {
+            if (source == "?icons") {
+                auto icons = nl::gui::decodeIcons(nl::embedded::desktopIcons());
+                if (icons.rgba.empty()) return {};
+                size = {icons.width, icons.height};
+                return GenerateTexture({icons.rgba.data(), icons.rgba.size()}, size);
+            }
             if (source != "?device" || preview.rgba.empty()) return {};
             size = {preview.width, preview.height};
             return GenerateTexture({preview.rgba.data(), preview.rgba.size()}, size);
@@ -102,6 +109,39 @@ namespace {
     };
     Window* app = nullptr;
 
+    // A swapchain capture cannot see a second non-client title bar. Check the
+    // Win32 frame against the rendered header, both before and after resize.
+    void checkFrame(Window& w, Rml::ElementDocument& doc) {
+        RECT  outer{}, client{};
+        POINT origin{};
+        if (!GetWindowRect(w.handle, &outer) || !GetClientRect(w.handle, &client) || !ClientToScreen(w.handle, &origin))
+            throw std::runtime_error("Cannot measure Win32 frame");
+        const auto style   = GetWindowLongPtrW(w.handle, GWL_STYLE);
+        const auto caption = origin.y - outer.top;
+        w.system.trace << "Win32: " << client.right << " x " << client.bottom << ", top inset " << caption
+                       << " px, caption " << ((style & WS_CAPTION) != 0) << std::endl;
+        if ((style & WS_CAPTION) != 0 || caption != 0 || origin.x != outer.left
+            || client.bottom != outer.bottom - outer.top || client.right != outer.right - outer.left)
+            throw std::runtime_error("Unexpected non-client frame");
+        auto*      search = doc.GetElementById("searchBox");
+        const auto box    = search->GetAbsoluteOffset(Rml::BoxArea::Border);
+        if (std::abs(box.x + search->GetOffsetWidth() / 2 - client.right / 2.f)
+            > MulDiv(5, GetDpiForWindow(w.handle), 96))
+            throw std::runtime_error("Header search is not centered");
+        if (SendMessageW(w.handle, WM_NCHITTEST, 0, MAKELPARAM(origin.x + int(box.x) - 20, origin.y + int(box.y) + 16))
+            != HTCAPTION)
+            throw std::runtime_error("No drag area before search");
+        for (auto id : {"query", "min", "max", "close", "github"}) {
+            auto*      button = doc.GetElementById(id);
+            auto       p      = button->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const int  x = int(p.x + button->GetOffsetWidth() / 2), y = int(p.y + button->GetOffsetHeight() / 2);
+            const auto hit      = SendMessageW(w.handle, WM_NCHITTEST, 0, MAKELPARAM(origin.x + x, origin.y + y));
+            const auto expected = std::string_view(id) == "max" ? HTMAXBUTTON : HTCLIENT;
+            if (hit != expected || x >= client.right)
+                throw std::runtime_error(std::string("Invalid header hit target: ") + id);
+        }
+    }
+
     bool surface(VkInstance instance, VkSurfaceKHR* out) {
         VkWin32SurfaceCreateInfoKHR info{};
         info.sType     = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
@@ -115,15 +155,14 @@ namespace {
         auto* ui  = win.desktop.get();
         switch (msg) {
         case WM_NCCALCSIZE:
-            if (wp) {
-                if (IsZoomed(hwnd)) {
-                    MONITORINFO mi{sizeof(MONITORINFO)};
-                    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
-                        reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] = mi.rcWork;
-                }
-                return 0;
+            // WM_CREATE uses the simple RECT form (wp == 0). Letting DefWindowProc
+            // handle it leaves a native caption above the first Vulkan surface.
+            if (wp && IsZoomed(hwnd)) {
+                MONITORINFO mi{sizeof(MONITORINFO)};
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi))
+                    reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] = mi.rcWork;
             }
-            break;
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* info           = reinterpret_cast<MINMAXINFO*>(lp);
             auto  dpi            = GetDpiForWindow(hwnd);
@@ -150,6 +189,12 @@ namespace {
             }
             return ui ? ui->hit(p.x, p.y) : HTCLIENT;
         }
+        case WM_NCLBUTTONDBLCLK:
+            if (wp == HTCAPTION) {
+                ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+            break;
         case WM_NCLBUTTONDOWN:
             if (wp == HTMAXBUTTON) {
                 ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
@@ -242,17 +287,24 @@ namespace {
         wc.lpfnWndProc   = procedure;
         wc.lpszClassName = L"NetherLink.Workbench";
         wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon         = LoadIconW(instance, MAKEINTRESOURCEW(101));
+        wc.style         = CS_DBLCLKS;
         if (!RegisterClassW(&wc)) throw std::runtime_error("Cannot register Win32 window");
         const UINT dpi = GetDpiForSystem();
-        w.handle       = CreateWindowExW(
-            0,
+        RECT       work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const int       width  = std::min<int>(MulDiv(1160, dpi, 96), work.right - work.left);
+        const int       height = std::min<int>(MulDiv(738, dpi, 96), work.bottom - work.top);
+        constexpr DWORD style  = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        w.handle               = CreateWindowExW(
+            WS_EX_APPWINDOW,
             wc.lpszClassName,
             L"NetherLink",
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            MulDiv(1160, dpi, 96),
-            MulDiv(738, dpi, 96),
+            style,
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+            width,
+            height,
             nullptr,
             nullptr,
             instance,
@@ -261,6 +313,15 @@ namespace {
         if (!w.handle) throw std::runtime_error("Cannot create Win32 window");
         MARGINS margins{1, 1, 1, 1};
         DwmExtendFrameIntoClientArea(w.handle, &margins);
+        SetWindowPos(
+            w.handle,
+            nullptr,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        );
         w.corners(false);
         w.system.SetWindow(w.handle);
         auto module = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -302,6 +363,7 @@ namespace {
                 if (corners != 2) throw std::runtime_error("Rounded corners not requested");
             }
             w.draw();
+            checkFrame(w, *doc);
             w.desktop->stress();
             w.draw();
             auto*      view   = doc->GetElementById("logView");
@@ -344,6 +406,11 @@ namespace {
             if (!doc->GetElementById("path0")) throw std::runtime_error("Add path interaction failed");
             click("cancel");
             click("theme");
+            click("localSearch");
+            if (doc->GetElementById("filterBar")->IsClassSet("hidden")) throw std::runtime_error("Log search failed");
+            click("clearFilter");
+            if (!doc->GetElementById("filterBar")->IsClassSet("hidden"))
+                throw std::runtime_error("Log search did not close");
             click("errors");
             if (view->GetScrollHeight() > extent / 2) throw std::runtime_error("Log error filter failed");
             click("errors");
@@ -357,6 +424,7 @@ namespace {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
             );
             w.draw();
+            checkFrame(w, *doc);
             w.context->ProcessMouseLeave();
             w.draw();
             w.system.trace << "idle delay " << w.context->GetNextUpdateDelay() << std::endl;

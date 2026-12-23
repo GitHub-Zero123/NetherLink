@@ -1,0 +1,31 @@
+#include <winver.h>
+
+#define STR_VALUE(value) #value
+#define STR(value) STR_VALUE(value)
+#define NLK_VERSION STR(NLK_MAJOR) "." STR(NLK_MINOR) "." STR(NLK_PATCH)
+
+101 ICON "desktop.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION NLK_MAJOR,NLK_MINOR,NLK_PATCH,0
+ PRODUCTVERSION NLK_MAJOR,NLK_MINOR,NLK_PATCH,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "NetherLink Desktop"
+            VALUE "FileVersion", NLK_VERSION
+            VALUE "InternalName", "nlk-gui"
+            VALUE "OriginalFilename", "nlk-gui.exe"
+            VALUE "ProductName", "NetherLink"
+            VALUE "ProductVersion", NLK_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

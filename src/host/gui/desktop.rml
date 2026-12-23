@@ -2,7 +2,40 @@
 <head>
 <title>NetherLink</title>
 <style>
-* { box-sizing: border-box; }
+@spritesheet icons {
+ src: ?icons;
+ resolution: 3x;
+ brand: 0px 0px 48px 48px;
+ panel: 48px 0px 48px 48px;
+ search: 96px 0px 48px 48px;
+ theme: 144px 0px 48px 48px;
+ github: 192px 0px 48px 48px;
+ minimize: 240px 0px 48px 48px;
+ maximize: 288px 0px 48px 48px;
+ close: 336px 0px 48px 48px;
+ logs: 0px 48px 48px 48px;
+ inspect: 48px 48px 48px 48px;
+ code: 96px 48px 48px 48px;
+ performance: 144px 48px 48px 48px;
+ runs: 192px 48px 48px 48px;
+ down: 240px 48px 48px 48px;
+ left: 288px 48px 48px 48px;
+ right: 336px 48px 48px 48px;
+ add: 0px 96px 48px 48px;
+ edit: 48px 96px 48px 48px;
+ environment: 96px 96px 48px 48px;
+ check: 144px 96px 48px 48px;
+ folder: 192px 96px 48px 48px;
+ grip: 240px 96px 48px 48px;
+ refresh: 288px 96px 48px 48px;
+ phone: 336px 96px 48px 48px;
+ execute: 0px 144px 48px 48px;
+ restore: 48px 144px 48px 48px;
+ latest: 96px 144px 48px 48px;
+ stop: 144px 144px 48px 48px;
+ source: 192px 144px 48px 48px;
+}
+* { box-sizing:border-box; }
 body {
  --paper: #ffffff; --panel: #f5f6f9; --rule: #dedfe6; --fg: #262934; --dim: #616679;
  --pick: #e7e9fc; --hot: #4853be; --green: #147354; --red: #bc3647; --errorbg: #fff1f2; --warn: #956011;
@@ -44,12 +77,28 @@ scrollbarvertical { width:10dp; }
 scrollbarhorizontal { height:10dp; }
 scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#888ea380; border-radius:4dp; min-height:12dp; min-width:6dp; }
 scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#858ba3; }
-#header { height:52dp; padding:0 8dp 0 14dp; background:var(--panel); border-bottom:1dp var(--rule); flex-shrink:0; }
+.glyph { width:16dp; height:16dp; vertical-align:middle; image-color:var(--dim); pointer-events:none; }
+button:hover .glyph { image-color:var(--fg); }
+button.active .glyph { image-color:var(--hot); }
+#header { height:52dp; padding:0 8dp 0 14dp; gap:6dp; background:var(--panel); border-bottom:1dp var(--rule); flex-shrink:0; }
 .brand { font-weight:bold; font-size:15dp; margin-right:6dp; }
-.logo { font-family:code; font-size:24dp; color:var(--hot); font-weight:bold; }
-#query { width:34%; max-width:520dp; height:34dp; border-radius:7dp; padding:6dp 11dp; }
-#devices { width:150dp; }
-#close:hover { background-color:#c93444; color:white; }
+.logo { width:24dp; height:24dp; margin-right:2dp; }
+#header .btn-icon { width:32dp; height:30dp; padding:5dp 0; flex-shrink:0; }
+#header .btn-icon .glyph { image-color:var(--fg); }
+#header #close:hover { background-color:#c93444; }
+#header #close:hover .glyph { image-color:white; }
+#searchBox { width:40%; max-width:560dp; background:var(--paper); height:34dp; padding:0 8dp 0 11dp; border:1dp var(--rule); border-radius:8dp; cursor:text; }
+#searchBox:focus-within { border-color:#777fed; }
+#query { padding:4dp 3dp; background-color:transparent; border:0; }
+.shortcut { font:11dp code; padding:2dp 6dp; background:var(--panel); border:1dp var(--rule); border-radius:4dp; color:var(--dim); pointer-events:none; }
+#actions { justify-content:flex-end; gap:1dp; }
+#devices { width:117dp; border-color:transparent; background:transparent; font-size:12dp; }
+#devices:hover { background:var(--pick); }
+#deviceDot { width:7dp; height:7dp; border-radius:4dp; flex-shrink:0; background-color:var(--dim); }
+#deviceDot.online { background-color:var(--green); }
+#winButtons { margin-left:5dp; padding-left:7dp; border-left:1dp var(--rule); gap:2dp; }
+#themeTip { position:absolute; top:44dp; right:106dp; z-index:30; font-size:12dp; border:1dp var(--rule); padding:4dp 8dp; background:var(--paper); border-radius:4dp; pointer-events:none; }
+#themeTip.hidden { display:none; }
 #shell { display:flex; flex:1 1 0dp; min-height:0; }
 #shell.right { flex-direction:row-reverse; }
 #sidebar { width:222dp; padding:8dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; background:var(--panel); }
@@ -57,24 +106,47 @@ scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { backgro
 #sidebar button { padding:4dp; }
 #sidebar .full, #environmentList, .envrow, #sideActions select, #sideActions input { width:100%; }
 #dock { cursor:move; padding:5dp 1dp; font-weight:bold; }
-#divider { width:5dp; background:var(--panel); border-right:1dp var(--rule); cursor:resize-horizontal; }
+#divider { width:4dp; background:var(--panel); border-right:1dp var(--rule); cursor:resize-horizontal; }
 #divider:hover { background:var(--hot); }
+#new, #edit { color:var(--hot); font-size:12dp; }
+#new .glyph, #edit .glyph { width:14dp; height:14dp; image-color:var(--hot); margin-right:3dp; }
+#dock .glyph { margin-right:4dp; }
 .envrow { border-radius:5dp; height:48dp; margin-top:4dp; }
 .envrow.active, .envrow:hover { background:var(--pick); }
-.envrow button { text-align:left; height:48dp; overflow:hidden; }
-.handle { width:18dp; color:var(--dim); cursor:move; }
+.envrow button { text-align:left; display:flex; align-items:center; gap:7dp; height:48dp; overflow:hidden; }
+.envrow.active .glyph { image-color:var(--hot); }
+.envrow .dim { line-height:1.55; }
+.handle { width:20dp; cursor:move; }
+.handle .glyph { opacity:0.6; }
 .envrow.drop { border-top:2dp var(--hot); }
-.section { margin-top:12dp; padding:10dp 0; border-top:1dp var(--rule); }
+.section { margin-top:10dp; padding:8dp 0; border-top:1dp var(--rule); }
 .dir { font-family:code; font-size:12dp; margin:5dp 1dp; word-break:break-all; }
-#sideActions * { margin-top:6dp; }
+.dir .glyph { margin-right:5dp; width:15dp; height:15dp; }
+.noenv { color:var(--dim); padding:10dp 4dp; font-size:12dp; }
+#sideActions { padding:12dp 4dp; }
+#sideActions select, #sideActions input, #sideActions button { margin-top:8dp; }
+#preview .glyph { margin-right:4dp; }
 #tabs { background:var(--panel); height:37dp; border-bottom:1dp var(--rule); gap:0; flex-shrink:0; }
-#tabs button { height:36dp; border-radius:0; border:0; border-right:1dp var(--rule); padding:8dp 12dp 6dp; background:transparent; }
+#tabs button { height:36dp; font-size:12dp; border-radius:0; border:0; border-right:1dp var(--rule); padding:8dp 13dp 6dp; background:transparent; }
 #tabs button:hover { background:var(--pick); }
-#tabs button.active { background:var(--paper); color:var(--hot); border-bottom:2dp #6973e7; }
+#tabs button.active { background:var(--paper); color:var(--fg); border-bottom:2dp #6973e7; }
+#tabs .glyph { margin-right:7dp; }
+#tabs #pageMenu { border:0; padding:8dp; }
+#tabs #pageMenu .glyph { margin:0; }
 #activity { text-align:right; margin-right:10dp; overflow:hidden; white-space:nowrap; }
 .toolbar { padding:7dp 10dp; border-bottom:1dp var(--rule); flex-shrink:0; }
 .toolbar select { width:102dp; }
+#logTools { height:40dp; padding:4dp 9dp; gap:4dp; }
+#logTools select { width:94dp; border-color:transparent; background-color:transparent; }
+#logTools select:hover { background-color:var(--panel); }
+#logTools select, #logTools button { font-size:12dp; }
+#logTools #localSearch { font-family:code; color:var(--dim); }
+#localSearch .glyph { margin-right:6dp; }
+#live .glyph { margin-right:4dp; }
 #errors { color:var(--red); }
+#errors.none { color:var(--dim); }
+#filterBar { padding:0 10dp 7dp; border-bottom:1dp var(--rule); }
+#filterBar.hidden, #execute.hidden, #latest.hidden { display:none; }
 #page0 { position:relative; }
 .viewport { position:relative; overflow-y:auto; overflow-x:hidden; }
 .track { position:relative; width:100%; height:0; }
@@ -88,16 +160,17 @@ scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { backgro
 .row.bad .level { color:var(--red); }
 .row.warn .level { color:var(--warn); }
 .row:hover, .row.picked { background:var(--pick); }
-.empty { position:absolute; left:0; top:29%; width:100%; text-align:center; color:var(--dim); }
-.empty .lead { font-size:17dp; margin-bottom:10dp; color:var(--fg); }
-.empty button { margin:14dp auto; width:150dp; }
+.empty { position:absolute; left:0; top:33%; width:100%; text-align:center; color:var(--dim); }
+.empty .lead { font-size:16dp; margin:12dp 0 5dp; font-weight:bold; color:var(--fg); }
+.empty .glyph { width:32dp; height:32dp; image-color:var(--hot); }
+.empty button { margin:16dp auto; width:108dp; height:32dp; }
 .panel { padding:14dp; gap:10dp; }
 .panel input, .panel select { width:100%; }
 .label { font-size:12dp; color:var(--dim); }
 #notice { color:var(--red); background:var(--errorbg); padding:5dp 12dp; }
 #results { height:170dp; border-top:1dp var(--rule); }
 #output { border-radius:0; padding:8dp 12dp; }
-#choices { position:absolute; top:45dp; left:21%; width:43%; padding:5dp; background:var(--paper); border:1dp var(--rule); border-radius:6dp; z-index:20; }
+#choices { position:absolute; top:45dp; width:40%; max-width:560dp; padding:5dp; background:var(--paper); border:1dp var(--rule); border-radius:6dp; z-index:20; }
 #choices button { width:100%; text-align:left; }
 #editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#14182355; align-items:center; justify-content:center; z-index:30; }
 .dialog { width:610dp; max-height:90%; padding:18dp; gap:10dp; border:1dp var(--rule); border-radius:9dp; background:var(--paper); }
@@ -118,23 +191,34 @@ scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { backgro
 </head>
 <body id="root">
 <div class="flex" id="header">
-<div class="logo">N</div><div class="brand">NetherLink</div>
-<button class="plain" id="toggle">☰</button>
-<div class="grow"></div>
-<input id="query" type="text" placeholder="搜索环境、日志和操作                       Ctrl K"/>
-<div class="grow"></div>
-<select id="devices"><option value="">选择设备</option></select>
-<button class="plain" id="theme">跟随系统</button>
-<button class="plain" id="github">GitHub</button>
-<button class="plain" id="min">─</button><button class="plain" id="max">□</button><button class="plain" id="close">×</button>
+<div class="flex grow">
+<img class="logo" sprite="brand"/><div class="brand">NetherLink</div>
+<button class="btn-icon plain" id="toggle"><img class="glyph" sprite="panel"/></button>
 </div>
+<div id="searchBox" class="flex">
+<img class="glyph" sprite="search"/>
+<input class="grow" id="query" type="text" placeholder="搜索环境、日志和操作"/>
+<div class="shortcut">Ctrl K</div>
+</div>
+<div class="flex grow" id="actions">
+<div id="deviceDot"></div><select id="devices"><option value="">选择设备</option></select>
+<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/></button>
+<button class="btn-icon plain" id="github"><img class="glyph" sprite="github"/></button>
+<div id="winButtons" class="flex">
+<button class="btn-icon plain" id="min"><img class="glyph" sprite="minimize"/></button>
+<button class="btn-icon plain" id="max"><img class="glyph" id="maxIcon" sprite="maximize"/></button>
+<button class="btn-icon plain" id="close"><img class="glyph" sprite="close"/></button>
+</div>
+</div>
+</div>
+<div id="themeTip" class="hidden"></div>
 <div id="choices" class="hidden"></div>
 <div id="shell">
 <div id="sidebar">
-<div class="flex"><div id="dock" class="grow">⠿ 测试环境</div><button class="plain" id="new">＋ 新建</button><button id="collapse" class="plain">‹</button></div>
+<div class="flex"><div id="dock" class="grow"><img class="glyph" sprite="grip"/>测试环境</div><button class="plain" id="new"><img class="glyph" sprite="add"/>新建</button><button id="collapse" class="plain"><img id="sideIcon" class="glyph" sprite="left"/></button></div>
 <div id="environmentList"></div>
 <div id="chosen" class="section">
-<div class="flex"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit">编辑</button></div>
+<div class="flex"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit"><img class="glyph" sprite="edit"/>编辑</button></div>
 <div id="paths"></div>
 </div>
 <div id="sideActions" class="section">
@@ -143,19 +227,37 @@ scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { backgro
 <option value="python">Python 热更</option><option value="addons">重载资源并重进</option><option value="world">重进当前存档</option>
 <option value="list">存档列表</option><option value="shot">游戏截图</option><option value="status">设备状态</option><option value="stop">停止游戏</option><option value="pair">配对新设备</option></select>
 <input id="modules" class="hidden" type="text" placeholder="模块名，逗号分隔（可选）"/>
-<button class="full" id="preview">预览操作</button><button class="full primary" id="execute">执行操作</button>
+<button class="full" id="preview"><img class="glyph" sprite="right"/>预览操作</button>
 </div>
 </div>
 <div id="divider"></div>
 <div id="main" class="column grow">
-<div class="flex" id="tabs"><button id="tab0">日志</button><button id="tab1">UI 调试</button><button id="tab2">代码执行</button><button id="tab3">性能调试</button><button id="tab4">运行记录</button><div class="dim grow" id="activity"></div></div>
+<div class="flex" id="tabs">
+<button id="tab0"><img class="glyph" sprite="logs"/>日志</button>
+<button id="tab1"><img class="glyph" sprite="inspect"/>UI 调试</button>
+<button id="tab2"><img class="glyph" sprite="code"/>代码执行</button>
+<button id="tab3"><img class="glyph" sprite="performance"/>性能调试</button>
+<button id="tab4"><img class="glyph" sprite="runs"/>运行记录</button>
+<div class="dim grow" id="activity"></div>
+<button id="pageMenu"><img class="glyph" sprite="down"/></button>
+</div>
 <div id="notice" class="hidden"></div>
 <div id="page0" class="column grow">
-<div class="flex toolbar"><select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
-<button id="errors" class="plain">0 错误</button><input type="text" id="filter" class="grow" placeholder="筛选日志   Ctrl F"/>
-<button id="latest" class="hidden">回到最新</button><button id="refresh" class="plain">刷新</button><button id="live">实时读取</button></div>
+<div class="flex toolbar" id="logTools">
+<select id="source"><option value="">全部会话</option></select>
+<select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
+<button id="errors" class="plain">0 错误</button><div class="grow"></div>
+<button id="latest" class="hidden">回到最新</button>
+<button id="localSearch" class="plain"><img class="glyph" sprite="search"/>Ctrl F</button>
+<button id="refresh" class="plain"><img class="glyph" sprite="refresh"/></button>
+<button id="live" class="plain"><img class="glyph" sprite="latest"/><span id="liveLabel">实时读取</span></button>
+</div>
+<div class="flex hidden" id="filterBar">
+<input type="text" id="filter" class="grow" placeholder="在当前日志中查找"/>
+<button class="plain" id="clearFilter"><img class="glyph" sprite="close"/></button>
+</div>
 <div id="logView" class="grow viewport"><div class="track"></div></div>
-<div class="empty" id="empty"><div class="lead" id="emptyTitle">等待设备连接</div><div id="emptyHint">可先在左侧创建测试环境，或配对安卓设备。</div><button id="connect">配对设备</button></div>
+<div class="empty" id="empty"><img class="glyph" sprite="phone"/><div class="lead" id="emptyTitle">等待设备连接</div><div id="emptyHint">配对设备后即可读取日志</div><button class="primary" id="connect">配对设备</button></div>
 </div>
 <div id="page1" class="column grow">
 <div class="flex toolbar"><button id="inspectTree">读取控件树</button><button id="more">下一页</button><input id="needle" class="grow" type="text" placeholder="控件文字 / 路径"/><button id="find">查找</button><button id="observe">观察</button></div>
@@ -173,7 +275,7 @@ scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { backgro
 <div class="flex toolbar"><div class="grow dim">时间　　　　　状态　　　来源　　　　命令 / 耗时</div><button id="runsLatest">回到最新</button></div>
 <div id="runView" class="grow viewport"><div class="track"></div></div>
 </div>
-<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="copy" class="plain">复制</button><button id="hideResult" class="plain">×</button></div><textarea id="output" class="grow"></textarea></div>
+<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="execute" class="primary hidden">执行此操作</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="close"/></button></div><textarea id="output" class="grow"></textarea></div>
 </div>
 </div>
 <div id="editor" class="column hidden"><div class="column dialog">

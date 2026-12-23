@@ -4,7 +4,7 @@
 
 ## 当前版本怎么用
 
-1. 将同一构建的 `NetherLink.exe` 和 `nlk.exe` 放在一起。已配对时打开 GUI，点击「刷新」或在终端启动同版 `nlk daemon start`。未配对时点击「配对设备」。GUI 不自动结束旧 daemon；若无法看到外部操作，先在终端确认使用了同一构建和同一 `NLK_HOME`，再在没有正在执行的任务时手动重启旧 daemon。
+1. 将同一构建的 `nlk-gui.exe` 和 `nlk.exe` 放在一起。已配对时打开 GUI，点击日志工具栏的刷新图标或在终端启动同版 `nlk daemon start`。未配对时点击「配对设备」。GUI 不自动结束旧 daemon；若无法看到外部操作，先在终端确认使用了同一构建和同一 `NLK_HOME`，再在没有正在执行的任务时手动重启旧 daemon。
 2. 侧栏「新建」可独立配置存档、多个目录与重载策略，也能从 MCDevTool 导入副本。保存到 `NLK_HOME/environments.json`，不修改手机或原工程。侧栏可调宽、拖动换边、重排。操作前核对目标，**同步会把选中目录的合集作为完整启用集合**，不同于仅更新手机上已有代码的 Python 热更。
 3. 日志默认只读取一次。开启「实时读取」才会按游标增量拉取，切走日志页或最小化时暂停。滚到历史位置时不自动拉回，点击「回到最新」恢复贴底。点击行查看原文、复制；`Ctrl+K` 搜索，`Ctrl+F` 筛选。运行记录可观察外部同版 CLI 的开始与结束事件，默认来源为 CLI，可用 `NLK_ACTOR` 指定短标签。
 4. 「UI 调试」按需读取控件树、截图和坐标框。点选只查看属性，实际点击另行确认。「代码执行」支持客户端/服务端及 Python 测试。`Ctrl+Enter` 先确认目标，再由进程内 CLI 处理器执行，代码不拼入系统命令行。
@@ -199,7 +199,7 @@ AI / 人 → nlk.exe ── 原控制请求 + 可选操作标识 ──→ nlk d
 
 ## 4. 构建边界与交付顺序
 
-在 [顶层 CMake](../CMakeLists.txt) 的 Windows host 分支增设 `NETHERLINK_BUILD_GUI`，普通构建默认关。新增 `x64-msvc-gui-debug/release` 预设开启 GUI，默认且首版只编译 Vulkan。拟定 `nlk_gui` 目标输出 `NetherLink.exe`，与同版 `nlk.exe` 一起分发。CLI、旧配对窗口、macOS 和 Android 不增加 Vulkan SDK 或 RmlUi 依赖。
+在 [顶层 CMake](../CMakeLists.txt) 的 Windows host 分支增设 `NETHERLINK_BUILD_GUI`，普通构建默认关。`x64-msvc-gui-debug/release` 预设开启 GUI，首版只编译 Vulkan。`nlk_gui` 目标输出 `nlk-gui.exe`，与同版 `nlk.exe` 一起分发。CLI、旧配对窗口、macOS 和 Android 不增加 Vulkan SDK 或 RmlUi 依赖。
 
 - `src/host/core`：活动记录、快照与订阅；`src/host/cli`：关联 ID 和命令摘要；`src/host/gui`：Win32 外壳、视图模型、RML/RCSS、资源管理和 Vulkan 适配。GUI 不链接 CLI 命令处理器，不直接连手机。
 - 使用 [RmlUi 6.3](https://github.com/mikke89/RmlUi/releases/tag/6.3) 的 Win32 平台适配与 [Vulkan 渲染器](https://github.com/mikke89/RmlUi/blob/6.3/Backends/RmlUi_Renderer_VK.cpp)。[构建适配](../src/host/gui/Renderer.cmake) 修正样例后端的实例扩展链、同步和交换链处理。使用内附加载器与预编译着色器，不要求单独安装 Vulkan SDK。

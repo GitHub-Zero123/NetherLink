@@ -39,13 +39,15 @@ chcp 65001
 cmake --preset x64-msvc-gui-release
 cmake --build --preset x64-msvc-gui-release --parallel 8
 ctest --preset x64-msvc-gui-release
-cmake --install build/x64-msvc-gui-release --component desktop --prefix dist/NetherLink-desktop-preview
-& .\build\x64-msvc-gui-release\src\host\cli\NetherLink.exe
+cmake --install build/x64-msvc-gui-release --component desktop --prefix dist/nlk-gui-win64
+& .\dist\nlk-gui-win64\nlk-gui.exe
 ~~~
 
 请在配置和编译时使用相同的控制台编码，以便 Ninja 正确跟踪 MSVC 的头文件依赖。只构建工作台和配套 CLI 时加 `--target nlk_gui`（不会构建测试）。调试预设为 `x64-msvc-gui-debug`。两个程序请放在同一目录，使用同一用户的 `NLK_HOME`。
 
-可在构建目录运行 `src\host\cli\NetherLink.exe --smoke` 验证真实 Vulkan 渲染、十万行虚拟列表、切页、输入、窗口尺寸变化和空闲停帧。使用隐藏窗口与合成数据，不读写个人配置或连接设备，结果写入当前目录的 `gui-smoke.log`。普通 CTest 不要求 GPU。
+可在构建目录运行 `src\host\cli\nlk-gui.exe --smoke` 验证 Win32 窗口边界、标题栏命中、Vulkan 渲染、十万行虚拟列表、切页、搜索、窗口尺寸变化和空闲停帧。使用隐藏窗口与合成数据，不读写个人配置或连接设备，结果写入当前目录的 `gui-smoke.log`。普通 CTest 不要求 GPU。
+
+图标图集和多尺寸程序图标已随源码提供，普通构建无需生成。改动图标时，在装有 Playwright 与 Edge 的 Windows 环境执行 `python tools/dev/gui_icons.py`，同步检查 `desktop.rml` 中的图集坐标。
 
 ## macOS 命令行工具（测试版）
 

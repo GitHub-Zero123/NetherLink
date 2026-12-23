@@ -39,12 +39,17 @@ add_library(nl_gui_bridge STATIC bridge.cpp preview.cpp)
 netherlink_target_defaults(nl_gui_bridge)
 target_link_libraries(nl_gui_bridge PUBLIC nl_gui_model PRIVATE NetherLink::cli windowscodecs ole32)
 
-add_executable(nlk_gui WIN32 main.cpp desktop.cpp virtual_list.cpp)
+enable_language(RC)
+add_executable(nlk_gui WIN32 main.cpp desktop.cpp virtual_list.cpp desktop.rc)
+set_source_files_properties(desktop.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop.ico"
+    COMPILE_DEFINITIONS "NLK_MAJOR=${PROJECT_VERSION_MAJOR};NLK_MINOR=${PROJECT_VERSION_MINOR};NLK_PATCH=${PROJECT_VERSION_PATCH}")
 netherlink_target_defaults(nlk_gui)
 netherlink_embed_text(nlk_gui desktopMarkup "${CMAKE_CURRENT_SOURCE_DIR}/desktop.rml")
+netherlink_embed_text(nlk_gui desktopIcons "${CMAKE_CURRENT_SOURCE_DIR}/icons.png")
 target_link_libraries(nlk_gui PRIVATE nl_gui_backend nl_gui_bridge dwmapi ole32 shell32)
 target_compile_definitions(nlk_gui PRIVATE RMLUI_DISABLE_INCLUDE_WINDOWS UNICODE _UNICODE)
-set_target_properties(nlk_gui PROPERTIES OUTPUT_NAME NetherLink RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src/host/cli")
+set_target_properties(nlk_gui PROPERTIES OUTPUT_NAME nlk-gui RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src/host/cli")
 add_dependencies(nlk_gui nlk)
 
 # Explicit desktop-only staging; never bundle a local APK or the developer's NLK_HOME.

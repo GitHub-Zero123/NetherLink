@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 namespace nl::gui {
@@ -9,4 +10,5 @@ namespace nl::gui {
         std::vector<std::uint8_t> rgba;
     };
     Preview decodePreview(const std::filesystem::path& path);
+    Preview decodeIcons(std::string_view png);
 } // namespace nl::gui

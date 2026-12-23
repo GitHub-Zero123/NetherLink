@@ -133,6 +133,8 @@ namespace nl::gui {
         show("notice", !message.empty());
     }
     void Desktop::output(const std::string& title, const std::string& body) {
+        show("execute", false);
+        previewArgs_.clear();
         lastOutput_ = body;
         text("resultTitle", "  " + title);
         auto end = std::min<std::size_t>(body.size(), 16384);
@@ -170,14 +172,14 @@ namespace nl::gui {
         const BOOL  dark = t == "dark" || (t == "system" && !light);
         DwmSetWindowAttribute(window_, 20, &dark, sizeof(dark));
         doc_.SetClass("dark", dark != FALSE);
-        text("theme", t == "dark" ? "深色" : t == "light" ? "浅色" : "跟随系统");
+        text("themeTip", t == "dark" ? "深色 · 切换主题" : t == "light" ? "浅色 · 切换主题" : "跟随系统 · 切换主题");
     }
     void Desktop::layout() {
         show("sidebar", !workspace_.collapsed);
         show("divider", !workspace_.collapsed);
         el("shell")->SetClass("right", workspace_.right);
         el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 184, 400)) + "dp");
-        text("collapse", workspace_.right ? "›" : "‹");
+        el("sideIcon")->SetAttribute("sprite", workspace_.right ? "right" : "left");
     }
     void Desktop::environments() {
         std::string rows;
@@ -185,10 +187,13 @@ namespace nl::gui {
             const auto& env = workspace_.environments[i];
             std::string n   = std::to_string(i);
             rows += "<div id='item" + n + "' class='flex envrow" + (i == workspace_.selected ? " active" : "")
-                  + "'><button class='plain grow' id='env" + n + "'>" + esc(env.name) + "<br/><span class='mono dim'>"
-                  + esc(env.world) + "</span></button><div class='handle' id='grip" + n + "'>⠿</div></div>";
+                  + "'><button class='plain grow' id='env" + n + "'><img class='glyph' sprite='"
+                  + (i == workspace_.selected ? "check" : "environment") + "'/>" + "<div class='grow'>" + esc(env.name)
+                  + "<br/><span class='mono dim'>" + esc(env.world)
+                  + "</span></div></button><div class='handle' id='grip" + n
+                  + "'><img class='glyph' sprite='grip'/></div></div>";
         }
-        if (rows.empty()) rows = "<div class='dim section'>暂无测试环境</div>";
+        if (rows.empty()) rows = "<div class='noenv'>暂无测试环境</div>";
         el("environmentList")->SetInnerRML(rows);
         const auto* env = workspace_.current();
         show("chosen", env != nullptr);
@@ -197,8 +202,9 @@ namespace nl::gui {
             int         on = 0;
             for (const auto& dir : env->dirs) {
                 if (dir.enabled) ++on;
-                paths += "<div class='dir" + std::string(dir.enabled ? "" : " dim") + "'>"
-                       + (dir.enabled ? "" : "[停用] ") + esc(dir.path) + "</div>";
+                paths += "<div class='dir" + std::string(dir.enabled ? "" : " dim")
+                       + "'><img class='glyph' sprite='folder'/>" + (dir.enabled ? "" : "[停用] ") + esc(dir.path)
+                       + "</div>";
             }
             text("dirCount", "Mod 路径 · " + std::to_string(on));
             el("paths")->SetInnerRML(paths.empty() ? "<div class='dim'>仅启动存档</div>" : paths);
@@ -272,6 +278,9 @@ namespace nl::gui {
                    + std::to_string(i) + "'>" + esc(choices_.at(index).first) + "</button>";
         }
         el("choices")->SetInnerRML(items);
+        auto* box = el("searchBox");
+        el("choices")->SetProperty("left", std::to_string(box->GetAbsoluteOffset(Rml::BoxArea::Border).x) + "px");
+        el("choices")->SetProperty("width", std::to_string(box->GetOffsetWidth()) + "px");
         show("choices", !items.empty());
     }
     void Desktop::search() {
@@ -307,9 +316,18 @@ namespace nl::gui {
             device_ = id;
             since_  = 0;
             logs_.clear();
+            auto* source = static_cast<Rml::ElementFormControlSelect*>(el("source"));
+            sessions_.clear();
+            setting_ = true;
+            source->RemoveAll();
+            source->Add("全部会话", "");
+            source->SetSelection(0);
+            setting_ = false;
+            filter();
             unseen_ = 0;
             live_   = false;
         }
+        el("deviceDot")->SetClass("online", !target().empty());
         pendingSync_.clear();
         screen_.clear();
         selectedPath_.clear();
@@ -359,7 +377,7 @@ namespace nl::gui {
     void Desktop::schedule() {
         KillTimer(window_, 1);
         el("live")->SetClass("active", live_);
-        text("live", live_ ? "停止读取" : "实时读取");
+        text("liveLabel", live_ ? "停止读取" : "实时读取");
         if (visible_ && live_ && page_ == 0 && !editing_ && bridge_ && !bridge_->busy())
             SetTimer(window_, 1, 850, nullptr);
     }
@@ -389,7 +407,7 @@ namespace nl::gui {
     }
     void Desktop::filter() {
         auto level = value("level");
-        logs_.resetFilter(value("filter"), level == "all" ? "" : level, "");
+        logs_.resetFilter(value("filter"), level == "all" ? "" : level, value("source"));
         unseen_ = 0;
         el("errors")->SetClass("active", level == "ERROR");
     }
@@ -411,6 +429,10 @@ namespace nl::gui {
             for (auto& ch : level)
                 if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
             auto side = str(line, "side");
+            if (side.empty() && line.contains("session") && line["session"].is_number_unsigned())
+                side = "S" + std::to_string(line["session"].get<std::uint64_t>());
+            if (!side.empty() && sessions_.size() < 64 && sessions_.insert(side).second)
+                static_cast<Rml::ElementFormControlSelect*>(el("source"))->Add(esc(side), side);
             if (side.empty()) side = "#" + std::to_string(seq);
             auto count = logs_.data.size() + logs_.data.removed();
             logs_.data.append({timeOf(line.value("t", std::int64_t{})), level, side, str(line, "text")});
@@ -479,9 +501,15 @@ namespace nl::gui {
             write = op != "check";
         }
         if (preview) {
-            output("操作预览 · 未执行", target() + "\n" + labelFor(args));
+            output("操作预览 · 未执行", (target().empty() ? "未选择在线设备" : target()) + "\n" + labelFor(args));
+            previewArgs_   = args;
+            previewTarget_ = target();
+            show("execute", op == "pair" || !previewTarget_.empty());
             return;
         }
+        if (previewArgs_ != args || previewTarget_ != target())
+            throw std::runtime_error("目标或参数已经改变，请重新预览。");
+        show("execute", false);
         if (op == "sync") {
             args.push_back("--dry-run");
             request(args);
@@ -677,6 +705,7 @@ namespace nl::gui {
             el("query")->Blur();
             if (chosen == "logSearch") {
                 switchPage(0);
+                show("filterBar", true);
                 value("filter", q);
                 filter();
             } else action(chosen);
@@ -719,11 +748,19 @@ namespace nl::gui {
         else if (id == "close") PostMessageW(window_, WM_CLOSE, 0, 0);
         else if (id == "min") ShowWindow(window_, SW_MINIMIZE);
         else if (id == "max") ShowWindow(window_, IsZoomed(window_) ? SW_RESTORE : SW_MAXIMIZE);
-        else if (id == "query") search();
-        else if (id == "filterFocus") {
+        else if (id == "query" || id == "pageMenu" || id == "searchBox") {
+            el("query")->Focus();
+            search();
+        } else if (id == "filterFocus" || id == "localSearch") {
             switchPage(0);
+            show("filterBar", true);
             el("filter")->Focus();
-        } else if (id == "filter" || id == "level") filter();
+        } else if (id == "clearFilter") {
+            value("filter", "");
+            filter();
+            el("filter")->Blur();
+            show("filterBar", false);
+        } else if (id == "filter" || id == "level" || id == "source") filter();
         else if (id == "errors") {
             value("level", value("level") == "ERROR" ? "all" : "ERROR");
             filter();
@@ -806,7 +843,7 @@ namespace nl::gui {
         auto id = actionId(node);
         if (event.GetType() == "change") {
             if (id == "query" || id == "devices" || id == "operation" || id == "filter" || id == "level"
-                || id == "method") {
+                || id == "source" || id == "method") {
                 if (actions_.empty() || actions_.back() != id) actions_.push_back(id);
             }
             return;
@@ -814,7 +851,9 @@ namespace nl::gui {
         if (id == "logView" || id == "runView") {
             if (const auto* row = (id == "logView" ? logs_ : runs_).select(node))
                 output(row->stamp + "   " + row->source, row->text);
-        } else if (id != "devices" && id != "method" && id != "operation" && id != "level" && id != "filter")
+        } else if (
+            id != "devices" && id != "method" && id != "operation" && id != "level" && id != "filter" && id != "source"
+        )
             actions_.push_back(id);
     }
     // DOM mutations are deferred until the Win32/RmlUi input dispatch stack has unwound.
@@ -838,11 +877,8 @@ namespace nl::gui {
             else if (!el("choices")->IsClassSet("hidden")) {
                 show("choices", false);
                 el("query")->Blur();
-            } else if (context_.GetFocusElement() == el("filter")) {
-                value("filter", "");
-                filter();
-                el("filter")->Blur();
-            } else show("results", false);
+            } else if (page_ == 0 && !el("filterBar")->IsClassSet("hidden")) actions_.push_back("clearFilter");
+            else show("results", false);
             return true;
         }
         if (editing_) return false;
@@ -877,7 +913,7 @@ namespace nl::gui {
         if (editing_ || y > 52 * dpi_) return HTCLIENT;
         const auto id = actionId(context_.GetElementAtPoint({float(x), float(y)}));
         if (id == "max") return HTMAXBUTTON;
-        return id == "header" ? HTCAPTION : HTCLIENT;
+        return id == "header" || id == "actions" || id == "winButtons" ? HTCAPTION : HTCLIENT;
     }
     bool Desktop::mouse(UINT msg, int x, int y) {
         if (msg == WM_LBUTTONDOWN && !editing_) {
@@ -935,6 +971,11 @@ namespace nl::gui {
     void Desktop::update(float dpi) {
         dpi_ = dpi;
         ++frames_;
+        if (maximized_ != (IsZoomed(window_) != FALSE)) {
+            maximized_ = !maximized_;
+            el("maxIcon")->SetAttribute("sprite", maximized_ ? "restore" : "maximize");
+        }
+        show("themeTip", actionId(context_.GetHoverElement()) == "theme" && !editing_);
         if (drag_ == "divider") layout();
         if (page_ == 0) {
             const bool empty = !logs_.data.size();
@@ -950,6 +991,7 @@ namespace nl::gui {
                 show("connect", !connected);
             }
             text("errors", std::to_string(logs_.data.errors()) + " 错误");
+            el("errors")->SetClass("none", !logs_.data.errors());
             if (logs_.following()) unseen_ = 0;
             show("latest", !logs_.following());
             if (!logs_.following()) text("latest", unseen_ ? "回到最新 +" + std::to_string(unseen_) : "回到最新");

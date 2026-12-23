@@ -3,6 +3,7 @@
 #include "virtual_list.hpp"
 #include <deque>
 #include <memory>
+#include <set>
 
 namespace nl::gui {
 
@@ -48,6 +49,10 @@ namespace nl::gui {
         int                                              dragX_ = 0, dragY_ = 0, oldWidth_ = 0;
         Json                                             devices_ = Json::array(), controls_ = Json::array();
         std::string                                      device_, screen_, lastOutput_;
+        std::set<std::string>                            sessions_;
+        Args                                             previewArgs_;
+        std::string                                      previewTarget_;
+        bool                                             maximized_ = false;
         std::string                                      selectedPath_;
         std::uint64_t                                    since_ = 0;
         int                                              next_  = -1;
