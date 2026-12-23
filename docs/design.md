@@ -1,5 +1,7 @@
 # NetherLink 设计方案（草案 v2.2）
 
+[桌面 GUI 提案](gui.md)：RmlUi / Vulkan 工作台、按需渲染，以及如何实时跟随外部 CLI 操作。
+
 > 游戏在安卓手机上运行，PC 上的 AI Agent（Claude Code、Codex 等）通过 `nlk` 命令行驱动它：唤起游戏、同步 Mod、在客户端或服务端执行 Python、拉取日志、截图。
 > NetherLink 是**桥**，不是安卓上的工作台：源码、构建、日志归档和 AI 都在 PC 上。
 
