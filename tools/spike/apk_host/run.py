@@ -63,6 +63,7 @@ def run(
     fs: FileSystem | None = None,
     assets: AssetProvider | None = None,
     native_libc=None,
+    fast=False,
     until_ready=False,
     until_interpreter=False,
     until_python=False,
@@ -89,6 +90,8 @@ def run(
         raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
     if world_config is not None and not until_world:
         raise ValueError("--world-config requires --until-world")
+    if fast and not native_libc:
+        raise ValueError("--fast requires --native-libc")
     if frame and not angle:
         raise ValueError("--frame requires --angle")
     if angle:
@@ -108,6 +111,7 @@ def run(
                 fs=fs,
                 assets=assets,
                 native_libc=native_libc,
+                fast=fast,
                 goal=goals[0] if goals else None,
                 world_config=world_config,
                 progress=progress,
@@ -134,6 +138,7 @@ def bootstrap(
     assets=None,
     native_libc=None,
     until_ready=False,
+    fast=False,
     goal=None,
     world_config=None,
     progress=None,
@@ -145,6 +150,10 @@ def bootstrap(
     if progress:
         host.scheduler.progress = progress
     try:
+        if fast:
+            if not host.native_libc:
+                raise ValueError("--fast requires --native-libc")
+            host.native_libc.enable_block_budget()
         world_id = (
             mount_world_config(host.fs, world_config) if world_config is not None else DEFAULT_WORLD
         )
@@ -157,12 +166,22 @@ def bootstrap(
             host.file_api.close_all()
 
 
+def advance(host):
+    previous = host.scheduler.now
+    graphics = host.angle
+    swaps = graphics.info["swaps"] if graphics else 0
+    host.resume_worker()
+    if graphics and graphics.info["swaps"] > swaps:
+        host.scheduler.finish_frame(previous)
+
+
 def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, world_id=DEFAULT_WORLD):
     host.angle = graphics
     jni = host.jni
     name, owner, methods = PROFILES[profile]
     libraries = load(host, apk, name)
     lib = libraries[-1]
+    host.rpc_entry = lib.exports.get(ENTRY)
     if goal in ("python", "world"):
         jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal == "world", world_id=world_id)
     result = {
@@ -236,11 +255,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
             budget = 4096 if host.until_ready else POLL_BUDGET + (ticks or 0)
             next_inspection = 0
             for _ in range(budget):
-                previous = host.scheduler.now
-                swaps = graphics.info["swaps"] if graphics else 0
-                host.resume_worker()
-                if graphics and graphics.info["swaps"] > swaps:
-                    host.scheduler.finish_frame(previous)
+                advance(host)
                 if jni.launch is not None and jni.launch.done:
                     result["paused"] = "in world" if goal == "world" else "python ready"
                     break
@@ -359,6 +374,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--native-libc", help="trusted Win64 guest libc accelerator DLL")
     parser.add_argument(
+        "--fast", action="store_true", help="schedule at basic block boundaries (requires new Win64 DLL)"
+    )
+    parser.add_argument(
         "--until-ready",
         action="store_true",
         help="run until setRuntimeMsg reports engineIsReady (requires --angle)",
@@ -395,6 +413,7 @@ if __name__ == "__main__":
             args.frame,
             args.ticks,
             native_libc=args.native_libc,
+            fast=args.fast,
             until_ready=args.until_ready,
             until_interpreter=args.until_interpreter,
             until_python=args.until_python,

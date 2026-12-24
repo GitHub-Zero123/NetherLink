@@ -54,6 +54,7 @@ class Scheduler:
         self.pause = False
         self.cursor = None
         self.progress = None
+        self.block_budget = None
 
     def spawn(self, entry, arg):
         tid = len(self.threads) + 1
@@ -240,11 +241,11 @@ class Scheduler:
                 # A long readiness probe is throughput-oriented: give resource
                 # workers a longer CPU turn between renders, never a fake tick.
                 background = self.host.until_ready and t.tid > 2 and self.host.jni.ticks >= 180
-                cpu.emu_start(
-                    cpu.reg_read(UC_ARM64_REG_PC),
-                    self.stop_pc,
-                    count=8_000_000 if background else 500_000,
-                )
+                count = 8_000_000 if background else 500_000
+                if self.block_budget is not None:
+                    self.block_budget.value = count
+                    count = 0
+                cpu.emu_start(cpu.reg_read(UC_ARM64_REG_PC), self.stop_pc, count=count)
                 if self.host.native_libc:
                     self.host.native_libc.check()
                 if cpu.reg_read(UC_ARM64_REG_PC) == self.stop_pc:

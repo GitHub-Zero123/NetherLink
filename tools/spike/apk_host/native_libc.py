@@ -56,11 +56,25 @@ class NativeLibc:
         self.bridge = Bridge(base, count, self.slots, Callback(self.fallback), UnaryCallback(self.unary))
         self.error = None
         self.hook = ct.c_size_t()
+        self.block_hook = ct.c_size_t()
+        self.budget = ct.c_int64()
         # The Python binding doesn't expose a public accessor for uc_engine*.
         self.engine = host.uc._uch
         status = self.lib.nl_libc_attach_v1(self.engine, ct.byref(self.bridge), ct.byref(self.hook))
         if status:
             raise UcError(status)
+
+    def enable_block_budget(self):
+        if self.block_hook.value:
+            return
+        if not hasattr(self.lib, "nl_libc_attach_budget"):
+            raise ValueError("rebuild the Win64 accelerator for --fast")
+        attach = self.lib.nl_libc_attach_budget
+        attach.argtypes = [ct.c_void_p, ct.POINTER(ct.c_int64), ct.POINTER(ct.c_size_t)]
+        status = attach(self.engine, ct.byref(self.budget), ct.byref(self.block_hook))
+        if status:
+            raise UcError(status)
+        self.host.scheduler.block_budget = self.budget
 
     def bind(self, address, name):
         op = OPS.get(name, 0)
@@ -104,6 +118,12 @@ class NativeLibc:
         }
 
     def close(self):
+        if self.block_hook.value:
+            status = self.lib.nl_libc_detach(self.engine, self.block_hook)
+            if status:
+                raise UcError(status)
+            self.block_hook.value = 0
+            self.host.scheduler.block_budget = None
         if self.hook.value:
             status = self.lib.nl_libc_detach(self.engine, self.hook)
             if status:

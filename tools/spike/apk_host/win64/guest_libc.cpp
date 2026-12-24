@@ -37,6 +37,17 @@ namespace {
         uint64_t (*unary)(uint32_t, uint64_t);
     };
 
+    // Optional throughput mode. AArch64 instructions are four bytes; yield
+    // before the next block rather than instrumenting every instruction.
+    void onBlock(uc_engine* cpu, uint64_t, uint32_t size, void* data) {
+        auto& remaining = *static_cast<int64_t*>(data);
+        if (remaining <= 0 || !size || size == UINT32_MAX) {
+            uc_emu_stop(cpu);
+            return;
+        }
+        remaining -= size / 4;
+    }
+
     int order(int n) { return (n > 0) - (n < 0); }
 
     // Only short transfers fit this path. Larger buffers and exceptional cases
@@ -145,6 +156,10 @@ extern "C" __declspec(dllexport) uc_err nl_libc_attach_v1(uc_engine* cpu, Bridge
 }
 
 extern "C" __declspec(dllexport) uc_err nl_libc_detach(uc_engine* cpu, uc_hook hook) { return uc_hook_del(cpu, hook); }
+
+extern "C" __declspec(dllexport) uc_err nl_libc_attach_budget(uc_engine* cpu, int64_t* budget, uc_hook* hook) {
+    return uc_hook_add(cpu, hook, UC_HOOK_BLOCK, reinterpret_cast<void*>(&onBlock), budget, 1, 0);
+}
 
 extern "C" __declspec(dllexport) uint32_t nl_libc_max_operation() {
     return static_cast<uint32_t>(Operation::checked_fill);

@@ -120,6 +120,44 @@ python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs 
 另有 `heap_fast_dispatch` 统计的是单独走原生参数转发的堆操作，不是原生分配器调用。可选桥使用固定版本绑定的
 `_uch` 取得同一引擎实例；升级 Unicorn 要重新验证 ABI。没有 DLL 时不传此选项。
 
+### 日常调试：一次启动，重复测试一小段
+
+在仓库根目录，完成上面的 Python 依赖和 SDK 环境设置后，使用 [warm.ps1](warm.ps1)。
+默认使用本地 3.10.100.301421 APK 和 SDK ANGLE，可设 `NL_ENGINE_APK`、`NL_ANGLE` 覆盖。
+脚本用 MSVC x64 构建或复用 `.tmp/apk-host/rapid` 的加速 DLL，不改变发布包。
+
+```powershell
+# 等到 checkpoint_s 出现。回车：从检查点重跑；r 回车：重载适配层然后跑；q 回车：结束。
+.\tools\spike\apk_host\warm.ps1 --at 25 --steps 7
+# 自动跑两次，输出 JSON Lines，可比较 frame_sha256、draws、assets。
+.\tools\spike\apk_host\warm.ps1 --at 150 --steps 10 --repeat 2
+# 排查 Python 初始化，可选用更晚的检查点；首次仍要等到该 tick。
+.\tools\spike\apk_host\warm.ps1 --at 655 --steps 20 --probe
+```
+
+`--at` 是检查点的 tick 数，`--steps` 是每轮从该点继续执行的 tick 数。此处 `--probe` 在
+**恢复后**启用只读 Python RPC，不会提交启动世界的请求。方法调用失败或未在窗口内取得结果时，
+批量探测返回非零。交互模式可修正后再试。`r` 适用于 runtime、jni、file_api、scheduler、
+angle、offline 的方法修改。改初始化、数据布局、加载器、DLL 或检查点之前的行为需重启。
+
+| 同机实测窗口 | 首次建立检查点 | 每次恢复（已计入重测） | 每轮重测总耗时 |
+|---|---:|---:|---:|
+| 25 → 32 | 约 14 秒起 | 约 1.6–1.8 秒 | 约 2.0–2.3 秒 |
+| 150 → 160 | 42.7 秒 | 2.0–2.1 秒 | 10.1–10.8 秒 |
+
+第二组窗口内仍有 1,302 次资源请求，两轮均为 145 次换帧、2,584 次绘制，帧哈希一致。
+同机独立冷启动至 32 tick，普通调度约 18 秒，启用 `--fast` 约 15 秒；均非完整进游戏耗时。
+`run.py` 也可单独传 `--fast --native-libc ...`。它用原生基本块计数代替逐条指令计数，
+时间片可能跨出一个基本块，线程交错可能不同。复核时序问题时去掉 `--fast`，或直接调用
+`python "$src/warm.py" $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC`。
+
+[checkpoint.py](checkpoint.py) 只在同一进程、同一 APK 内使用，保留一份可写客端内存、
+线程上下文、堆、JNI、内存卷和文件描述符。每轮重建 ANGLE 上下文，回放记录的 GL 输入并核对
+返回值及客端写入，不复用原生句柄。图形记录限 50 万次调用和 512 MiB 字节载荷。
+检查点会增加内存占用；退出即丢弃，不写磁盘，不支持外部业务卷或跨进程恢复。
+真实回归测试可设 `$env:NL_WARM_PROBE='1'`，运行
+`python -m unittest tools.spike.apk_host.test_checkpoint -v`，比较不中断运行和恢复后连续两轮的输出。
+
 ### 等引擎回调，而不是猜进度
 
 ```powershell

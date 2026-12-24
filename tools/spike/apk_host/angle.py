@@ -50,6 +50,7 @@ class Angle:
         self.gl.glReadPixels.restype = None
         self.handles = {0: None}
         self.display = None
+        self.capture = True
         self.frame = None
         self.client_arrays = {}
         self.info = {"swaps": 0}
@@ -62,12 +63,15 @@ class Angle:
             self.display = None
         self.egl.eglReleaseThread()
 
-    def handle(self, h, value):
+    def handle(self, h, value, *, fresh=False):
         if not value:
             return 0
-        for ref, obj in self.handles.items():
-            if value == obj:
-                return ref
+        # ANGLE can reuse the same integer for a surface and a context, and
+        # recycling order can change when a display is initialized again.
+        if not fresh:
+            for ref, obj in self.handles.items():
+                if value == obj:
+                    return ref
         ref = h.alloc(8)
         self.handles[ref] = value
         return ref
@@ -135,10 +139,12 @@ class Angle:
                 write(d, bytes(value))
             return ok
         if name == "eglCreateContext":
-            return self.handle(h, egl.eglCreateContext(obj[a], obj[b], obj[c], self.attributes(h, d)))
+            return self.handle(
+                h, egl.eglCreateContext(obj[a], obj[b], obj[c], self.attributes(h, d)), fresh=True
+            )
         if name == "eglCreateWindowSurface" and c == h.window:
             attrs = (I * 5)(0x3057, WIDTH, 0x3056, HEIGHT, NONE)
-            return self.handle(h, egl.eglCreatePbufferSurface(obj[a], obj[b], attrs))
+            return self.handle(h, egl.eglCreatePbufferSurface(obj[a], obj[b], attrs), fresh=True)
         if name == "eglMakeCurrent":
             ok = egl.eglMakeCurrent(obj[a], obj[b], obj[c], obj[d])
             if ok and d:
@@ -150,6 +156,11 @@ class Angle:
         if name == "eglSwapInterval":
             return egl.eglSwapInterval(obj[a], b)
         if name in ("eglDestroySurface", "eglDestroyContext", "eglSwapBuffers"):
+            if name == "eglSwapBuffers" and not self.capture:
+                error = self.gl.glGetError()
+                if error:
+                    raise RuntimeError(f"GL error at replay: {error:#x}")
+                return egl.eglSwapBuffers(obj[a], obj[b])
             if name == "eglSwapBuffers":
                 pixels = (ct.c_ubyte * (WIDTH * HEIGHT * 4))()
                 # The fixed-size capture requires tightly packed client memory.
