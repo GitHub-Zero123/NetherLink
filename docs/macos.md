@@ -35,6 +35,10 @@ adb devices
 
 ADB 按 `NLK_ADB`、PATH、`ANDROID_HOME` / `ANDROID_SDK_ROOT`、`~/Library/Android/sdk/platform-tools/adb` 的顺序查找。自定义路径请用绝对路径并确认有执行权限。如已安装 Homebrew 版 adb，确保启动 nlk 的终端或 IDE 可以在 PATH 中找到它。不使用 USB 时不需要 Android SDK。
 
+### 桌面工作台（实验性）
+
+源码里有 `NetherLink.app`，构建方法见[从源码构建](build.md#macos-桌面工作台未在真机验证)。它还没有在真正的 Mac 上运行过，发布包里也不包含；遇到问题请改用命令行。
+
 ### 目录和排查
 
 - 默认数据目录 `~/Library/Application Support/NetherLink`，可用 `NLK_HOME` 覆盖。配对凭据和 daemon 控制信息属于当前用户，不要提交到仓库。

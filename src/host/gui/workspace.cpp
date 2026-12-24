@@ -1,8 +1,11 @@
 #include "workspace.hpp"
 #include "netherlink/common/file_tree.hpp"
 #include "netherlink/host/local_machine.hpp"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -18,11 +21,11 @@ namespace nl::gui {
         else if (to <= selected && selected < from) ++selected;
     }
     void Workspace::validate() const {
-        if (version != 1 || (!environments.empty() && !current())) throw std::runtime_error("不兼容的环境配置");
+        if (version != 1 || (!environments.empty() && !current())) throw std::runtime_error("不兼容的项目配置");
         std::set<std::string> names;
         for (const auto& e : environments) {
             if (e.name.empty() || e.name.size() > 200 || !names.insert(e.name).second)
-                throw std::runtime_error("环境名称不能为空或重复");
+                throw std::runtime_error("项目名称不能为空或重复");
             if (e.world.empty() || e.world.size() > 64 || e.world.front() == '.'
                 || e.world.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
                        != std::string::npos)
@@ -38,8 +41,13 @@ namespace nl::gui {
                     throw std::runtime_error("请选择完整的 Mod 目录路径");
                 auto normalized = p.lexically_normal();
                 if (!normalized.has_filename()) normalized = normalized.parent_path();
+                // Both Windows and the default macOS volume ignore case.
                 auto key = normalized.native();
+#ifdef _WIN32
                 CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+#else
+                for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#endif
                 if (!seen.insert(key).second) throw std::runtime_error("启用的路径重复");
             }
         }
@@ -47,7 +55,7 @@ namespace nl::gui {
     Workspace load(const std::filesystem::path& file) {
         if (!std::filesystem::exists(file)) return {};
         auto ws = Json::parse(std::ifstream(file, std::ios::binary)).get<Workspace>();
-        if (ws.sidebar == 222) ws.sidebar = Workspace{}.sidebar; // the old, narrower default
+        if (ws.sidebar == 222 || ws.sidebar == 272) ws.sidebar = Workspace{}.sidebar; // earlier, narrower defaults
         ws.validate();
         return ws;
     }
@@ -62,8 +70,14 @@ namespace nl::gui {
             out.open(tmp, std::ios::binary);
             out << Json(ws).dump(2);
             out.close();
+#ifdef _WIN32
             if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                throw std::runtime_error("无法保存环境配置");
+                throw std::runtime_error("无法保存项目配置");
+#else
+            std::error_code failed; // rename replaces the destination atomically on POSIX
+            std::filesystem::rename(tmp, file, failed);
+            if (failed) throw std::runtime_error("无法保存项目配置");
+#endif
         } catch (...) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);

@@ -1,4 +1,5 @@
 #include "desktop.hpp"
+#include "platform_win32.hpp"
 #include <RmlUi_Platform_Win32.h>
 #include <RmlUi_Renderer_VK.h>
 #include <dwmapi.h>
@@ -16,6 +17,43 @@ namespace nl::embedded {
 
 namespace {
     using nl::gui::Desktop;
+    using nl::gui::Key;
+    using nl::gui::KeyPress;
+    using nl::gui::Pointer;
+
+    KeyPress keyPress(WPARAM k) {
+        KeyPress press;
+        switch (k) {
+        case VK_ESCAPE: press.key = Key::Escape; break;
+        case VK_RETURN: press.key = Key::Enter; break;
+        case VK_SPACE: press.key = Key::Space; break;
+        case VK_TAB: press.key = Key::Tab; break;
+        case VK_UP: press.key = Key::Up; break;
+        case VK_DOWN: press.key = Key::Down; break;
+        case VK_HOME: press.key = Key::Home; break;
+        case VK_END: press.key = Key::End; break;
+        case VK_F4: press.key = Key::F4; break;
+        case VK_F5: press.key = Key::F5; break;
+        case 'C': press.key = Key::C; break;
+        case 'D': press.key = Key::D; break;
+        case 'F': press.key = Key::F; break;
+        case 'K': press.key = Key::K; break;
+        case 'N': press.key = Key::N; break;
+        case 'R': press.key = Key::R; break;
+        default:
+            if (k >= '1' && k <= '6') press.key = static_cast<Key>(int(Key::Digit1) + int(k - '1'));
+        }
+        press.control = press.command = GetKeyState(VK_CONTROL) < 0;
+        press.alt                     = GetKeyState(VK_MENU) < 0;
+        press.shift                   = GetKeyState(VK_SHIFT) < 0;
+        return press;
+    }
+    Pointer pointer(UINT msg) {
+        if (msg == WM_LBUTTONDOWN) return Pointer::Down;
+        if (msg == WM_LBUTTONUP) return Pointer::Up;
+        if (msg == WM_LBUTTONDBLCLK) return Pointer::DoubleClick;
+        return Pointer::Move;
+    }
     struct Platform final : SystemInterface_Win32 {
         HWND hwnd = nullptr;
         void SetMouseCursor(const Rml::String& name) override {
@@ -50,6 +88,7 @@ namespace {
     };
     struct Window {
         HWND                        handle = nullptr;
+        nl::gui::Win32Platform      host{handle};
         Platform                    system;
         TextInputMethodEditor_Win32 ime;
         Renderer                    vk;
@@ -230,7 +269,11 @@ namespace {
                 if (p.y >= rect.bottom - gap) return l ? HTBOTTOMLEFT : r ? HTBOTTOMRIGHT : HTBOTTOM;
                 if (l || r) return l ? HTLEFT : HTRIGHT;
             }
-            return ui ? ui->hit(p.x, p.y) : HTCLIENT;
+            if (!ui) return HTCLIENT;
+            const auto hit = ui->hit(p.x, p.y);
+            return hit == nl::gui::Hit::Caption          ? HTCAPTION
+                 : hit == nl::gui::Hit::MaximizeButton ? HTMAXBUTTON
+                                                       : HTCLIENT;
         }
         case WM_NCLBUTTONDBLCLK:
             if (wp == HTCAPTION) {
@@ -321,18 +364,18 @@ namespace {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             win.dirty = true;
-            if (ui && !win.ime.IsComposing() && ui->key(wp)) return 0;
+            if (ui && !win.ime.IsComposing() && ui->key(keyPress(wp))) return 0;
             break;
         case WM_LBUTTONDBLCLK:
             win.dirty = true;
-            if (ui && ui->mouse(msg, GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
+            if (ui && ui->mouse(pointer(msg), GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
             msg = WM_LBUTTONDOWN;
             break;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
             win.dirty = true;
-            if (ui && ui->mouse(msg, GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
+            if (ui && ui->mouse(pointer(msg), GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
             break;
         case WM_CLOSE:
             win.running = false;
@@ -364,8 +407,8 @@ namespace {
         const UINT dpi = GetDpiForSystem();
         RECT       work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        const int       width  = std::min<int>(MulDiv(1200, dpi, 96), work.right - work.left);
-        const int       height = std::min<int>(MulDiv(760, dpi, 96), work.bottom - work.top);
+        const int       width  = std::min<int>(MulDiv(1280, dpi, 96), work.right - work.left);
+        const int       height = std::min<int>(MulDiv(820, dpi, 96), work.bottom - work.top);
         constexpr DWORD style  = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         w.handle               = CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -431,7 +474,7 @@ namespace {
         if (!w.context) throw std::runtime_error("RmlUi context failed");
         auto* doc = w.context->LoadDocumentFromMemory(std::string(nl::embedded::desktopMarkup()), "desktop.rml");
         if (!doc) throw std::runtime_error("Cannot load desktop document");
-        w.desktop = std::make_unique<Desktop>(w.handle, *w.context, *doc, w.vk.preview, smoke);
+        w.desktop = std::make_unique<Desktop>(w.host, *w.context, *doc, w.vk.preview, smoke);
         doc->Show();
         if (smoke) {
             DWORD corners = 0;
@@ -469,7 +512,7 @@ namespace {
             auto baseline = w.desktop->logBindings();
             auto count    = w.desktop->logViews();
             for (int i = 0; i < 60; ++i) {
-                view->SetScrollTop(view->GetScrollTop() + std::round(28.f * GetDpiForWindow(w.handle) / 96));
+                view->SetScrollTop(view->GetScrollTop() + std::round(32.f * GetDpiForWindow(w.handle) / 96));
                 w.draw();
             }
             const auto changed = w.desktop->logBindings() - baseline;
@@ -495,8 +538,14 @@ namespace {
                 w.desktop->dispatch();
                 w.draw();
             };
+            click("env1");
+            if (doc->GetElementById("mod0")) throw std::runtime_error("The other project kept the previous Mod paths");
+            click("env0");
+            if (!doc->GetElementById("mod0")) throw std::runtime_error("Project paths did not come back");
             click("new");
-            click("addPath");
+            static_cast<Rml::ElementFormControl*>(doc->GetElementById("newPath"))->SetValue("D:/ShopMod/behavior");
+            w.desktop->action("addPath");
+            w.draw();
             if (!doc->GetElementById("path0")) throw std::runtime_error("Add path interaction failed");
             click("cancel");
             const auto beforeTheme = w.rebuilds;
@@ -507,47 +556,52 @@ namespace {
             click("menuItem1");
             if (menuVisible() || doc->IsClassSet("dark")) throw std::runtime_error("Light theme selection failed");
             click("theme");
-            w.desktop->key(VK_END);
-            w.desktop->key(VK_RETURN);
+            w.desktop->key({Key::End});
+            w.desktop->key({Key::Enter});
             w.desktop->dispatch();
             w.draw();
             if (!doc->IsClassSet("dark") || menuVisible()) throw std::runtime_error("Dark theme selection failed");
             click("theme");
-            w.desktop->key(VK_ESCAPE);
+            w.desktop->key({Key::Escape});
             if (menuVisible()) throw std::runtime_error("Menu did not close on Escape");
             click("theme");
             click("menuItem0");
             if (w.rebuilds != beforeTheme) throw std::runtime_error("Theme change recreated the swapchain");
             click("devices");
             if (!menuVisible()) throw std::runtime_error("Device menu did not open");
-            click("tab0");
+            click("pageTitle");
             if (menuVisible()) throw std::runtime_error("Outside click did not close menu");
             click("moreActions");
             if (!menuVisible()) throw std::runtime_error("Actions menu failed");
-            w.desktop->key(VK_ESCAPE);
-            click("localSearch");
+            w.desktop->key({Key::Escape});
+            auto run = [&](const char* id) {
+                w.desktop->action(id);
+                w.draw();
+            };
+            run("filterFocus");
             if (doc->GetElementById("filterBar")->IsClassSet("hidden")) throw std::runtime_error("Log search failed");
             click("clearFilter");
             if (!doc->GetElementById("filterBar")->IsClassSet("hidden"))
                 throw std::runtime_error("Log search did not close");
             click("errors");
             if (view->GetScrollHeight() > extent / 2) throw std::runtime_error("Log error filter failed");
-            click("errors");
+            click("level-all");
             click("logView");
-            auto*      detail   = static_cast<Rml::ElementFormControl*>(doc->GetElementById("output"));
-            const auto selected = detail->GetValue();
-            if (selected.empty() || !w.desktop->key(VK_DOWN) || selected == detail->GetValue())
+            const auto selected = w.desktop->selectedText();
+            if (selected.empty() || doc->GetElementById("detail")->IsClassSet("hidden")
+                || !w.desktop->key({Key::Down}) || selected == w.desktop->selectedText())
                 throw std::runtime_error("Log navigation failed");
-            click("hideResult");
+            w.draw();
+            click("closeDetail");
             w.desktop->action("latest");
             w.draw();
             click("launch");
             if (!menuVisible()) throw std::runtime_error("Missing device selection on offline launch");
-            w.desktop->key(VK_ESCAPE);
+            w.desktop->key({Key::Escape});
             click("tab2");
             if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
             click("tab0");
-            click("localSearch");
+            run("filterFocus");
             static_cast<Rml::ElementFormControl*>(doc->GetElementById("filter"))->SetValue("no matching rows");
             w.desktop->action("filter");
             w.draw();

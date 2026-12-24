@@ -11,6 +11,7 @@ namespace nl::gui {
 
     struct Row {
         std::string stamp, level, source, text;
+        bool        cont = false; // shown as part of the error card opened by an earlier row
         std::size_t bytes() const { return stamp.size() + level.size() + source.size() + text.size(); }
     };
 
@@ -30,7 +31,7 @@ namespace nl::gui {
                     visible_.pop_front();
                     ++removed_;
                 }
-                if (rows_.front().level == "ERROR" && inScope(rows_.front())) --errors_;
+                if (counted(rows_.front()) && inScope(rows_.front())) --errors_;
                 bytes_ -= rows_.front().bytes();
                 ++first_;
                 rows_.pop_front();
@@ -68,10 +69,11 @@ namespace nl::gui {
             return (source_.empty() || row.source == source_)
                 && (text_.empty() || row.text.find(text_) != std::string::npos);
         }
+        static bool counted(const Row& row) { return row.level == "ERROR" && !row.cont; }
         // Error shortcut counts the current session/query independently of severity.
         void include(const Row& row, std::uint64_t id) {
             if (!inScope(row)) return;
-            if (row.level == "ERROR") ++errors_;
+            if (counted(row)) ++errors_;
             if (level_.empty() || row.level == level_) visible_.push_back(id);
         }
         std::deque<Row>           rows_;

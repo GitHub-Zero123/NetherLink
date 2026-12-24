@@ -2,14 +2,13 @@
 
 #include "workspace.hpp"
 #include "preview.hpp"
-#include <windows.h>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
 
 namespace nl::gui {
-    inline constexpr UINT messageData = WM_APP + 44;
     std::filesystem::path homeDirectory();
     struct Reply {
         std::string command, device;
@@ -23,7 +22,8 @@ namespace nl::gui {
     // in a single pass. A stalled renderer therefore cannot build an unbounded queue.
     class Bridge {
     public:
-        Bridge(HWND window, const std::filesystem::path& home);
+        // wake is called from worker threads whenever a mailbox is filled.
+        Bridge(std::function<void()> wake, const std::filesystem::path& home);
         ~Bridge();
         Bridge(const Bridge&)                         = delete;
         Bridge&              operator=(const Bridge&) = delete;
@@ -35,7 +35,7 @@ namespace nl::gui {
     private:
         void                        watch(std::stop_token stop);
         void                        execute(std::stop_token stop);
-        HWND                        window_;
+        std::function<void()>       wake_;
         std::filesystem::path       home_;
         bool                        busy_ = false;
         std::mutex                  mutex_;

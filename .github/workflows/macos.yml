@@ -17,7 +17,7 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,6 +43,32 @@ jobs:
           codesign --verify --strict "$extracted"
           "$extracted" version --json
           python3 tests/posix_cli_tests.py "$extracted"
+      - name: Build and test the desktop preview
+        run: |
+          cmake --preset macos-gui-release
+          cmake --build --preset macos-gui-release --parallel 3
+          ctest --preset macos-gui-release -R gui --timeout 60 --output-on-failure
+      # Hosted runners may not offer an OpenGL context, so this reports without failing the run.
+      - name: Draw the desktop and save screenshots
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          app=$(find build/macos-gui-release -name NetherLink.app -type d | head -1)
+          mkdir -p gui-shots
+          status=0
+          "$app/Contents/MacOS/NetherLink" --smoke "$PWD/gui-shots" || status=$?
+          cat gui-smoke.log || true
+          for shot in gui-shots/*.bmp; do
+            test -f "$shot" && sips -s format png "$shot" --out "${shot%.bmp}.png" >/dev/null && rm "$shot"
+          done
+          exit $status
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: NetherLink-macos-gui-shots-${{ matrix.arch }}
+          path: gui-shots/*.png
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
           name: NetherLink-macos-${{ matrix.arch }}

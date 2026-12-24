@@ -1,4 +1,5 @@
 #include "bridge.hpp"
+#include "platform_win32.hpp"
 #include "daemon_harness.hpp"
 #include "test_support.hpp"
 #include <chrono>
@@ -25,7 +26,7 @@ namespace {
         nl::test::DaemonFixture daemon(NETHERLINK_VERSION);
         SetEnvironmentVariableW(L"NLK_HOME", daemon.home.c_str());
         SetEnvironmentVariableW(L"NLK_ACTOR", L"test-runner");
-        Bridge bridge(hwnd, daemon.home);
+        Bridge bridge([hwnd] { PostMessageW(hwnd, messageData, 0, 0); }, daemon.home);
         auto   next    = [&] { return delivery(hwnd, [&] { return bridge.snapshot(); }); };
         auto   initial = next();
         CHECK(initial && initial->at("devices").size() == 1);

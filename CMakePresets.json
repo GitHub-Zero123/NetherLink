@@ -54,6 +54,12 @@
             "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON", "NETHERLINK_BUILD_SPIKES": "OFF", "NETHERLINK_BUILD_DEV_TOOLS": "OFF" }
         },
         {
+            "name": "x64-msvc-gui-sdl-release",
+            "displayName": "x64 MSVC preview of the macOS desktop host (SDL3 + OpenGL)",
+            "inherits": "x64-msvc-gui-release",
+            "cacheVariables": { "NETHERLINK_GUI_SDL": "ON" }
+        },
+        {
             "name": "windows-clang-base",
             "hidden": true,
             "inherits": "windows-msvc-base",
@@ -98,6 +104,12 @@
             }
         },
         {
+            "name": "macos-gui-release",
+            "displayName": "macOS desktop workbench Release",
+            "inherits": "macos-release",
+            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON" }
+        },
+        {
             "name": "android-arm64-base",
             "hidden": true,
             "generator": "Ninja",
@@ -132,6 +144,8 @@
         { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release" },
         { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug" },
         { "name": "macos-release", "configurePreset": "macos-release" },
+        { "name": "macos-gui-release", "configurePreset": "macos-gui-release" },
+        { "name": "x64-msvc-gui-sdl-release", "configurePreset": "x64-msvc-gui-sdl-release" },
         { "name": "x64-msvc-debug", "configurePreset": "x64-msvc-debug" },
         { "name": "x64-msvc-release", "configurePreset": "x64-msvc-release" },
         { "name": "x64-clang-debug", "configurePreset": "x64-clang-debug" },
@@ -142,6 +156,8 @@
     "testPresets": [
         { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release", "output": { "outputOnFailure": true } },
         { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug", "output": { "outputOnFailure": true } },
+        { "name": "x64-msvc-gui-sdl-release", "configurePreset": "x64-msvc-gui-sdl-release", "output": { "outputOnFailure": true } },
+        { "name": "macos-gui-release", "configurePreset": "macos-gui-release", "output": { "outputOnFailure": true } },
         {
             "name": "macos-release",
             "configurePreset": "macos-release",

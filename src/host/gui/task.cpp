@@ -198,6 +198,15 @@ namespace nl::gui {
         Report      report;
         const auto& data  = child(payload, "data");
         const auto& error = child(payload, "error");
+        if (code == 10 && !str(data, "code").empty()) {
+            report.state   = Report::State::Warn;
+            report.summary = "在手机上输入配对码 " + str(data, "code");
+            line(report.detail, "配对码    " + str(data, "code"));
+            if (!str(data, "address").empty()) line(report.detail, "电脑地址  " + str(data, "address"));
+            line(report.detail, "打开手机上的 NetherLink，选择「输入配对码」。");
+            report.open = true;
+            return report;
+        }
         if (code == 10) {
             report.state   = Report::State::Warn;
             report.summary = "请在安卓设备上完成配对或确认，再重试";

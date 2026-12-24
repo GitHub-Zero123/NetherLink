@@ -204,9 +204,13 @@ static Result<DaemonConnection> connectDaemon(const Context& context, const bool
         }
     }
     auto exe = executablePath();
+    if (context.environment && context.environment->desktop && !exe.empty()) {
 #ifdef _WIN32
-    if (context.environment && context.environment->desktop && !exe.empty()) exe = exe.parent_path() / L"nlk.exe";
+        exe = exe.parent_path() / L"nlk.exe";
+#else
+        exe = exe.parent_path() / "nlk"; // NetherLink.app/Contents/MacOS/nlk
 #endif
+    }
     if (!autostart || !runningAsNlk(exe)) {
         return makeError(ErrorCode::daemon_unavailable, "The nlk daemon is not running", "Run `nlk daemon start`");
     }

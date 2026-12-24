@@ -23,401 +23,493 @@
  right: 336px 48px 48px 48px;
  add: 0px 96px 48px 48px;
  edit: 48px 96px 48px 48px;
- environment: 96px 96px 48px 48px;
+ switch: 96px 96px 48px 48px;
  check: 144px 96px 48px 48px;
  folder: 192px 96px 48px 48px;
- grip: 240px 96px 48px 48px;
+ remove: 240px 96px 48px 48px;
  refresh: 288px 96px 48px 48px;
- phone: 336px 96px 48px 48px;
- execute: 0px 144px 48px 48px;
+ device: 336px 96px 48px 48px;
+ play: 0px 144px 48px 48px;
  restore: 48px 144px 48px 48px;
  latest: 96px 144px 48px 48px;
  stop: 144px 144px 48px 48px;
- source: 192px 144px 48px 48px;
+ lines: 192px 144px 48px 48px;
+ bolt: 240px 144px 48px 48px;
+ camera: 288px 144px 48px 48px;
+ dots: 336px 144px 48px 48px;
 }
 * { box-sizing:border-box; }
 
-/* Cards on a tinted canvas. Type: 14 body, 12 secondary, 13 log. Radius: 14 card, 8 inside it. */
+/* Cards on a tinted canvas, following docs/design/gui-redesign-v4.html.
+   Type: 14 body, 13 secondary, 12 meta. Radius: 22 card, 14 inside it. */
 body {
- --bg:#eeeeee; --card:#ffffff; --sub:#f5f5f5; --float:#ffffff; --rule:#ebebeb; --edge:#dedede;
- --fg:#1c1c1c; --dim:#686868; --faint:#919191; --hover:#eeeeee; --press:#e3e3e3; --pick:#ebebeb;
- --solid:#1f1f1f; --solidhover:#3a3a3a; --onsolid:#ffffff; --focus:#8e8e8e;
- --green:#178255; --red:#c4313b; --errorbg:#fdeeef; --warn:#8a5a0a; --warnbg:#fdf5e4;
- width:100%; height:100%; margin:0; color:var(--fg); background-color:var(--bg);
- font-family:ui; font-size:14dp; line-height:1.4; display:flex; flex-direction:column;
+ --bg:#e8e8eb; --card:#ffffff; --in:#f2f2f4; --up:#ffffff; --hov:#e6e6e9;
+ --t1:#161618; --t2:#46464b; --t3:#65656b; --act:#2a63f0; --acthover:#1f55da;
+ --red:#c2342a; --redb:#fdecea; --amb:#865600; --ambb:#fcf2dd; --grn:#23834a;
+ --sep:#00000014; --edge:#dcdce0; --scrim:#14141859; --track:#d2d2d7;
+ width:100%; height:100%; margin:0; padding:0 12dp 12dp; color:var(--t1); background-color:var(--bg);
+ font-family:ui; font-size:14dp; line-height:20dp; display:flex; flex-direction:column;
 }
 body.dark {
- --bg:#101010; --card:#1a1a1a; --sub:#222222; --float:#252525; --rule:#272727; --edge:#383838;
- --fg:#e4e4e4; --dim:#9d9d9d; --faint:#737373; --hover:#2a2a2a; --press:#353535; --pick:#2e2e2e;
- --solid:#ececec; --solidhover:#ffffff; --onsolid:#141414; --focus:#717171;
- --green:#5fbf8f; --red:#f27d7a; --errorbg:#2e1d1f; --warn:#dba74e; --warnbg:#2a2418;
+ --bg:#0e0e0f; --card:#1b1b1d; --in:#27272a; --up:#3d3d42; --hov:#313135;
+ --t1:#f6f6f7; --t2:#c6c6cb; --t3:#9c9ca3;
+ --red:#ff8f86; --redb:#3a2020; --amb:#f0be62; --ambb:#352b18; --grn:#5ccb84;
+ --sep:#ffffff14; --edge:#343438; --scrim:#00000099; --track:#4a4a50;
 }
 div { display:block; }
+h1, h2, h3 { display:block; font-weight:bold; }
 .flex { display:flex; align-items:center; gap:8dp; }
 .column { display:flex; flex-direction:column; }
 .grow { flex:1 1 0dp; min-width:0; min-height:0; }
 .mono, textarea { font-family:code; }
-.dim { color:var(--dim); font-size:12dp; }
+.dim { color:var(--t3); font-size:13dp; }
+.ellipsis { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
 
 /* controls */
 button, input, textarea, select {
- display:block; height:32dp; color:var(--fg); background-color:var(--sub); border:1dp transparent;
- border-radius:8dp; padding:5dp 12dp; font-size:14dp; tab-index:auto;
+ display:block; height:36dp; color:var(--t1); background-color:var(--in); border:1dp transparent;
+ border-radius:14dp; padding:7dp 14dp; font-size:14dp; tab-index:auto;
 }
-input, textarea { border-color:var(--edge); cursor:text; }
+input, textarea { cursor:text; }
 button { white-space:nowrap; text-align:center; cursor:pointer; }
-button:hover, option:hover { background-color:var(--hover); }
-button:active { background-color:var(--press); }
-button:focus-visible, input:focus, textarea:focus, select:focus { border-color:var(--focus); }
-button.plain { background-color:transparent; color:var(--dim); }
-button.plain:hover { background-color:var(--hover); color:var(--fg); }
-button.plain:active { background-color:var(--press); }
-button.plain.active { background-color:var(--pick); color:var(--fg); }
+button:hover, option:hover { background-color:var(--hov); }
+button:active { background-color:var(--up); }
+button:focus-visible, input:focus, textarea:focus, select:focus { border-color:#6e98ff; }
 body.motion button { transition:background-color 0.1s cubic-out; }
-button.primary { background-color:var(--solid); color:var(--onsolid); font-weight:bold; }
-button.primary:hover, button.primary:active { background-color:var(--solidhover); }
+button.plain { background-color:transparent; color:var(--t2); }
+button.plain:hover { background-color:var(--in); color:var(--t1); }
+button.pill { border-radius:18dp; color:var(--t2); font-size:13dp; }
+button.round { width:36dp; padding:0; border-radius:18dp; color:var(--t2); flex-shrink:0; }
+button.mid { display:flex; align-items:center; justify-content:center; gap:8dp; }
+button.primary { background-color:var(--act); color:#ffffff; font-weight:bold; }
+button.primary:hover, button.primary:active { background-color:var(--acthover); }
 button.off, button.off:hover, button.off:active { opacity:0.4; cursor:arrow; }
-button.primary.off:hover, button.primary.off:active { background-color:var(--solid); }
-textarea { white-space:pre-wrap; overflow:auto; line-height:1.6; }
-selection { background-color:#6e6e6e; color:white; }
-select { padding:0; cursor:pointer; }
-select selectvalue { padding:6dp 12dp; white-space:nowrap; overflow:hidden; }
-select selectarrow { width:6dp; height:6dp; border-right:1dp var(--dim); border-bottom:1dp var(--dim); margin:12dp 12dp 0 0; transform:rotate(45deg); }
-select selectbox { margin-top:6dp; padding:6dp; background:var(--float); border:1dp var(--edge); border-radius:12dp; max-height:320dp; overflow:auto; }
-select option { display:block; padding:6dp 10dp; border-radius:8dp; }
-option:checked { background-color:var(--pick); }
+/* RmlUi only centres text horizontally; icon-only buttons centre their picture here. */
+button.round, #winButtons button, #closeDetail, .dirrow button, #dismiss, #hideResult, #taskClose {
+ display:flex; align-items:center; justify-content:center; padding:0;
+}
+input:placeholder-shown, textarea:placeholder-shown { color:var(--t3); }
+textarea { white-space:pre-wrap; overflow:auto; line-height:22dp; }
+selection { background-color:#2a63f0; color:#ffffff; }
+select { padding:0; cursor:pointer; border-radius:18dp; font-size:13dp; }
+select selectvalue { padding:7dp 14dp; white-space:nowrap; overflow:hidden; }
+select selectarrow { width:6dp; height:6dp; border-right:1dp var(--t2); border-bottom:1dp var(--t2); margin:13dp 14dp 0 0; transform:rotate(45deg); }
+select selectbox { margin-top:6dp; padding:6dp; background:var(--up); border:1dp var(--edge); border-radius:18dp; max-height:320dp; overflow:auto; }
+select option { display:block; padding:8dp 12dp; border-radius:12dp; }
+option:checked { background-color:var(--in); }
 scrollbarvertical { width:8dp; }
 scrollbarhorizontal { height:8dp; }
-scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#80808045; border-radius:4dp; min-height:28dp; min-width:6dp; }
+scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#80808050; border-radius:4dp; min-height:28dp; min-width:6dp; }
 scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#80808090; }
-.glyph { width:16dp; height:16dp; vertical-align:middle; image-color:var(--dim); pointer-events:none; }
-button:hover .glyph { image-color:var(--fg); }
+.glyph { width:16dp; height:16dp; flex-shrink:0; vertical-align:middle; image-color:var(--t2); pointer-events:none; }
+button:hover .glyph { image-color:var(--t1); }
+button div, button img { pointer-events:none; }
 
-/* title bar */
-#header { height:52dp; padding:0 8dp; gap:8dp; flex-shrink:0; }
-.brand { font-weight:bold; font-size:15dp; margin-right:6dp; }
-#header .brand { margin-left:16dp; }
-#header .btn-icon { width:34dp; height:34dp; padding:7dp 0; flex-shrink:0; }
-#header #close:hover { background-color:#c93444; }
-#header #close:hover .glyph { image-color:white; }
-#searchBox { width:30%; max-width:480dp; height:34dp; padding:0 10dp 0 14dp; gap:8dp; background:var(--card); border:1dp var(--rule); border-radius:10dp; cursor:text; }
-#searchBox:focus-within { border-color:var(--focus); }
-#query { height:30dp; padding:4dp 2dp; background-color:transparent; border:0; }
-.shortcut { font:11dp code; color:var(--faint); background:var(--sub); border-radius:6dp; padding:2dp 7dp; pointer-events:none; }
-#actions { justify-content:flex-end; gap:2dp; }
-#header .caret { width:12dp; height:12dp; }
-#devices { display:flex; align-items:center; height:34dp; padding:0 12dp; gap:8dp; max-width:180dp; }
-#deviceName { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; pointer-events:none; }
-#deviceDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--faint); pointer-events:none; }
-#deviceDot.online { background-color:var(--green); }
-#winButtons { margin-left:8dp; gap:2dp; }
+/* title bar: the search stays centred because both sides carry the same padding */
+#header { height:56dp; gap:0; flex-shrink:0; }
+#headLeft { padding-left:8dp; }
+.brand { font-weight:bold; font-size:16dp; }
+.logo { width:22dp; height:22dp; flex-shrink:0; }
+#searchBox { flex:0 1 380dp; min-width:200dp; height:36dp; padding:0 14dp; gap:10dp; background:var(--card); border:1dp transparent; border-radius:18dp; cursor:text; }
+#searchBox:focus-within { border-color:#6e98ff; }
+#searchBox .glyph { image-color:var(--t3); }
+#query { height:30dp; padding:4dp 0; background-color:transparent; border:0; font-size:13dp; }
+.shortcut { font-size:12dp; color:var(--t3); pointer-events:none; }
+#actions { padding-left:8dp; justify-content:flex-end; gap:0; }
+#header .round { width:36dp; }
+#header .round .glyph { width:17dp; height:17dp; }
+#github { margin-right:12dp; }
+#winButtons { gap:0; }
+#winButtons button { width:40dp; border-radius:10dp; }
+#winButtons .glyph { width:11dp; height:11dp; }
+#winButtons #close:hover { background-color:#c93444; }
+#winButtons #close:hover .glyph { image-color:#ffffff; }
+/* macOS keeps its own traffic lights on the left. */
+body.mac #winButtons { display:none; }
+body.mac #headLeft { padding-left:68dp; }
+body.mac #actions { padding-left:68dp; }
+body.mac #github { margin-right:0; }
+body.mac.fullscreen #headLeft { padding-left:8dp; }
+body.mac.fullscreen #actions { padding-left:8dp; }
 
 /* floating layers; the Vulkan backend has no box-shadow, so they rely on the edge colour */
-#popup, #choices { position:absolute; z-index:25; padding:6dp; border-radius:12dp; border:1dp var(--edge); background:var(--float); }
+#popup, #choices { position:absolute; z-index:25; padding:6dp; border-radius:18dp; border:1dp var(--edge); background:var(--in); }
 #popup { max-height:440dp; overflow-y:auto; }
-#popup .menu-title { font-size:12dp; padding:4dp 10dp; color:var(--faint); }
-#popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:34dp; width:100%; background:transparent; border:0; padding:0 10dp; }
-#popup .menu-item div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
-#popup .menu-item:hover, #popup .highlight { background:var(--hover); }
-#popup .tick { image-color:var(--fg); }
-#popup .menu-hint { font-size:12dp; color:var(--faint); max-width:110dp; }
-#choices { top:46dp; }
-#choices button { width:100%; height:34dp; text-align:left; background:transparent; }
-#choices button:hover, #choices button.active { background:var(--hover); color:var(--fg); }
-#tooltip { position:absolute; padding:5dp 10dp; background:var(--float); border:1dp var(--edge); border-radius:8dp; font-size:12dp; z-index:50; pointer-events:none; }
+#popup .menu-title { font-size:12dp; padding:4dp 12dp; color:var(--t3); }
+#popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:40dp; width:100%; background:transparent; padding:0 12dp; border-radius:12dp; }
+#popup .menu-item div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#popup .menu-item:hover, #popup .highlight { background:var(--hov); }
+#popup .tick { image-color:var(--t1); }
+#popup .menu-hint { font-size:13dp; color:var(--t3); max-width:130dp; }
+#choices { top:50dp; }
+#choices button { width:100%; text-align:left; background:transparent; border-radius:12dp; }
+#choices button:hover, #choices button.active { background:var(--hov); }
+#tooltip { position:absolute; padding:5dp 10dp; background:var(--up); border:1dp var(--edge); border-radius:10dp; font-size:12dp; z-index:50; pointer-events:none; }
 
-/* shell and sidebar */
-#shell { display:flex; flex:1 1 0dp; min-height:0; padding:0 8dp 8dp; }
+/* shell: the divider is the gap between the sidebar and the main card */
+#shell { display:flex; flex:1 1 0dp; min-height:0; position:relative; }
 #shell.right { flex-direction:row-reverse; }
-#sidebar { width:272dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; }
-.card { background:var(--card); border:1dp var(--rule); border-radius:14dp; padding:6dp; margin-bottom:8dp; }
-.head { height:32dp; padding-left:10dp; }
-#dock { cursor:move; font-size:12dp; color:var(--dim); font-weight:bold; }
-#dock.marker { color:var(--fg); }
-#new, #edit { height:26dp; padding:3dp 10dp; font-size:12dp; }
-#environmentList, .envrow, #moduleBox input { width:100%; }
-.envrow { height:56dp; border-radius:8dp; margin-top:2dp; gap:0; }
-.envrow:hover { background:var(--hover); }
-.envrow.active { background:var(--pick); }
-.envrow.dragging { opacity:0.55; }
-#sidebar .envrow button { display:flex; flex-direction:column; justify-content:center; align-items:stretch; gap:1dp; height:56dp; padding:0 0 0 10dp; background:transparent; text-align:left; overflow:hidden; color:var(--fg); }
-.envrow .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
-.envrow.active .name { font-weight:bold; }
-.envrow .world { font-size:12dp; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
-.handle { width:28dp; height:56dp; padding-top:19dp; cursor:move; visibility:hidden; text-align:center; }
-.envrow:hover .handle { visibility:visible; }
-.envrow.before { border-top:2dp var(--fg); }
-.envrow.after { border-bottom:2dp var(--fg); }
-#dirCount { font-size:12dp; font-weight:bold; }
-.dir { display:flex; gap:10dp; padding:6dp 10dp; }
-.dir .glyph { flex-shrink:0; margin-top:2dp; }
-.dir .text { flex:1 1 0dp; min-width:0; }
-.dir .leaf, .dir .parent { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.dir .parent { font-size:12dp; color:var(--faint); }
-.dir.disabled { opacity:0.45; }
-#paths .dim { padding:4dp 10dp 8dp; }
-#setup { padding:2dp 0 0; }
-#setup button { width:100%; height:36dp; margin-bottom:4dp; }
-
-/* actions: one primary button and a grid of tiles */
-#quickActions, .tiles { display:flex; flex-wrap:wrap; gap:6dp; width:100%; }
-#quickActions { margin-bottom:6dp; }
-#sidebar button.primary { display:flex; align-items:center; justify-content:center; gap:10dp; width:100%; height:42dp; }
-#sidebar button.primary div { pointer-events:none; }
-#sidebar button.primary .glyph, #sidebar button.primary:hover .glyph { image-color:var(--onsolid); }
-.keyhint { font:11dp code; opacity:0.55; }
-#sidebar button.quick { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5dp; flex:1 1 0dp; height:60dp; padding:0; font-size:12dp; background:var(--sub); }
-#sidebar button.quick:hover { background-color:var(--hover); }
-#sidebar button.quick:active { background-color:var(--press); }
-#sidebar button.quick.off:hover, #sidebar button.quick.off:active { background-color:var(--sub); }
-#sidebar .quick div { pointer-events:none; }
-#sidebar .quick .glyph { image-color:var(--fg); }
-#sidebar #launch .glyph { image-color:var(--green); }
-#moduleBox { padding:0 0 6dp; }
-#moduleBox .flex { margin-top:6dp; }
-#divider { width:8dp; position:relative; z-index:5; cursor:resize-horizontal; }
+#sidebar { width:304dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; gap:12dp; }
+#sidebar > div { flex-shrink:0; background:var(--card); border-radius:22dp; }
+#divider { width:12dp; flex-shrink:0; position:relative; z-index:5; cursor:resize-horizontal; }
 #divider div { margin:40dp auto; background:transparent; width:2dp; height:80%; border-radius:1dp; pointer-events:none; }
-#divider:hover div, #divider.dragging div { background:var(--focus); }
-#dropHint { position:absolute; top:52dp; bottom:8dp; z-index:18; background:#80808022; border:1dp var(--focus); border-radius:14dp; pointer-events:none; }
+#divider:hover div, #divider.dragging div { background:var(--up); }
 
-/* main card: pill tabs on the left, the current page's tools on the right; wraps when narrow */
-#main { background:var(--card); border:1dp var(--rule); border-radius:14dp; }
-#tabs { display:flex; flex-wrap:wrap; align-items:center; gap:2dp; padding:4dp 8dp; border-bottom:1dp var(--rule); flex-shrink:0; }
-#tabs .tab { height:32dp; margin:4dp 0; padding:5dp 12dp; background:transparent; color:var(--dim); }
-#tabs .tab:hover { background:var(--hover); color:var(--fg); }
-#tabs .tab.active { background:var(--pick); color:var(--fg); font-weight:bold; }
-#activity { flex:1 1 0dp; min-width:0; text-align:right; padding:0 8dp; overflow:hidden; white-space:nowrap; font-size:12dp; color:var(--faint); }
-.tools { display:flex; align-items:center; justify-content:flex-end; gap:6dp; height:40dp; flex:0 0 auto; margin-left:auto; }
-#source, #level { width:108dp; }
-#errors { color:var(--red); background:var(--errorbg); }
-#errors.none { color:var(--faint); background:var(--sub); }
-#refresh, #localSearch { width:32dp; padding:5dp 0; background:var(--sub); }
-#live { background:var(--sub); }
-#live.active { background:var(--solid); color:var(--onsolid); }
-#needle { width:200dp; }
+/* Each project keeps its own Mod paths, so picking one swaps all of them at once.
+   The list takes the height the actions and the navigation leave over. */
+#sidebar > div#projectCard { flex:1 0 190dp; display:flex; flex-direction:column; min-height:190dp; padding:10dp 8dp 8dp; }
+#projectCard .head { height:32dp; padding:0 4dp 0 12dp; flex-shrink:0; }
+#projectCard h2 { font-size:14dp; }
+#new, #edit { height:32dp; padding:5dp 10dp; border-radius:16dp; font-size:13dp; flex-shrink:0; }
+#projects { flex:1 1 0dp; min-height:0; overflow-y:auto; }
+.project { margin-top:4dp; border-radius:14dp; }
+.project .line { display:flex; align-items:center; padding-right:4dp; }
+.project button.pick { display:flex; align-items:center; gap:10dp; flex:1 1 0dp; min-width:0; height:40dp; padding:0 8dp 0 12dp; background:transparent; color:var(--t2); text-align:left; }
+.project button.pick:hover { background:var(--in); color:var(--t1); }
+.project .name { flex:1 1 0dp; min-width:0; }
+.project .world { max-width:110dp; font-size:12dp; color:var(--t3); }
+.project.active { background:var(--in); padding-bottom:4dp; }
+.project.active button.pick { color:var(--t1); font-weight:bold; }
+.project.active button.pick:hover { background:transparent; }
+.project.active .world { font-weight:normal; }
+.project #edit:hover { background:var(--hov); }
+#setup { padding:4dp 4dp 0; }
+#setup button { width:100%; height:48dp; margin-bottom:8dp; padding:0; line-height:46dp; }
+#actionCard { padding:12dp; }
+#devices { display:flex; align-items:center; gap:10dp; width:100%; height:44dp; color:var(--t2); text-align:left; }
+#devices .caret { width:12dp; height:12dp; }
+#devices .glyph { width:17dp; height:17dp; }
+#devices.online { color:var(--t1); }
+#devices.online #deviceIcon { image-color:var(--grn); }
+#sync { display:flex; align-items:center; width:100%; height:48dp; margin-top:8dp; padding:0 16dp; font-size:15dp; }
+#syncLabel { flex:1 1 0dp; text-align:left; }
+#syncKey { font-size:13dp; font-weight:normal; }
+.tilerow { display:flex; gap:8dp; margin-top:8dp; }
+.tilerow button { display:flex; align-items:center; gap:9dp; flex:1 1 0dp; min-width:0; height:44dp; padding:0 12dp; font-size:13dp; }
+.tilerow button.off:hover, .tilerow button.off:active { background:var(--in); }
+#moduleBox input { width:100%; margin-top:8dp; }
+#moduleBox .flex { margin-top:8dp; }
+
+#nav { padding:8dp; }
+#nav button { display:flex; align-items:center; gap:12dp; width:100%; height:42dp; padding:0 14dp; background:transparent; color:var(--t2); text-align:left; }
+#nav button:hover { background:var(--in); color:var(--t1); }
+#nav button.active { background:var(--in); color:var(--t1); font-weight:bold; }
+#nav .glyph { width:18dp; height:18dp; }
+#nav button.active .glyph { image-color:var(--t1); }
+
+.mod { display:flex; align-items:center; gap:12dp; min-height:44dp; padding:3dp 0 3dp 12dp; }
+.mod .text { flex:1 1 0dp; min-width:0; }
+.mod .leaf { font-size:13dp; }
+.mod .full { font-size:12dp; line-height:16dp; color:var(--t3); word-break:break-all; }
+.mod button.switch { width:40dp; height:24dp; flex-shrink:0; margin-right:12dp; padding:2dp; border-radius:12dp; background:var(--track); }
+.mod button.switch div { width:18dp; height:18dp; border-radius:9dp; background:#ffffff; }
+.mod button.switch.on { background:var(--act); }
+.mod button.switch.on div { margin-left:16dp; }
+.project .dim { padding:2dp 12dp 8dp; }
+
+/* main card: page title and the current page's tools; wraps when narrow */
+#main { background:var(--card); border-radius:22dp; overflow:hidden; }
+#toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10dp; padding:14dp 14dp 12dp 22dp; flex-shrink:0; }
+#pageTitle { font-size:20dp; line-height:28dp; margin-right:6dp; flex-shrink:0; }
+#levels { display:flex; flex-shrink:0; padding:2dp; border-radius:18dp; background:var(--in); }
+#levels button { height:32dp; padding:5dp 12dp; border-radius:16dp; background:transparent; color:var(--t2); font-size:13dp; }
+#levels button:hover { color:var(--t1); }
+#levels button.active { background:var(--up); color:var(--t1); }
+#levels button#errors { color:var(--red); }
+#levels button#errors.none { color:var(--t3); }
+#activity { flex:1 1 0dp; min-width:0; text-align:right; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:12dp; color:var(--t3); }
+.tools { display:flex; align-items:center; justify-content:flex-end; gap:10dp; flex:0 0 auto; margin-left:auto; }
+#source { width:112dp; }
+#live { display:flex; align-items:center; gap:8dp; }
+#liveDot { width:8dp; height:8dp; border-radius:4dp; background:var(--t3); }
+#live.active #liveDot { background:var(--grn); }
+#needle { width:200dp; border-radius:18dp; }
 #method { width:122dp; }
-#side { width:94dp; }
-#repeat { width:48dp; }
-#runTarget { max-width:180dp; padding:0 4dp; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#side { width:100dp; }
+#repeat { width:52dp; border-radius:18dp; }
+#run { border-radius:18dp; }
+#runTarget { max-width:180dp; }
 
 /* logs and run history */
-#notice { color:var(--red); background:var(--errorbg); border-radius:8dp; margin:6dp 8dp 0; padding:3dp 6dp 3dp 12dp; }
+#notice { color:var(--red); background:var(--redb); border-radius:14dp; margin:0 14dp 8dp; padding:4dp 6dp 4dp 14dp; flex-shrink:0; }
 #noticeText { word-break:break-all; }
-#notice button { height:26dp; padding:2dp 6dp; }
-#filterBar { padding:6dp 8dp 0; }
+#notice button { height:28dp; padding:4dp 8dp; }
+#filterBar { padding:0 14dp 8dp; flex-shrink:0; }
+#filter { border-radius:18dp; }
 #page0 { position:relative; }
-.viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; }
-#logView, #runView { margin:6dp 8dp 8dp; }
+.viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; margin:0 6dp 12dp 12dp; padding-right:2dp; }
 .track { position:relative; width:100%; height:0; }
-.row { display:flex; align-items:center; position:absolute; left:0; width:100%; padding:0 10dp; font:13dp code; white-space:pre; overflow:hidden; cursor:pointer; border-top:1dp transparent; border-bottom:1dp transparent; border-radius:7dp; }
-.row div { white-space:pre; overflow:hidden; }
-.row .stamp, .columns .stamp { width:108dp; flex-shrink:0; color:var(--faint); }
-.row .level, .columns .level { width:52dp; flex-shrink:0; color:var(--faint); }
-.row .source, .columns .source { width:66dp; flex-shrink:0; color:var(--dim); }
-.row .message { flex:1 1 0dp; }
-.row:hover { background:var(--hover); }
-.row.warn { background:var(--warnbg); }
-.row.warn .level { color:var(--warn); }
-.row.bad { background:var(--errorbg); color:var(--red); }
-.row.bad .level, .row.bad .source { color:var(--red); }
-.row.picked { background:var(--pick); }
-.columns { display:flex; margin:8dp 8dp 0; padding:6dp 10dp; font-size:12dp; background:var(--sub); border-radius:8dp; color:var(--faint); }
-#latest { position:absolute; right:24dp; bottom:18dp; background:var(--float); border-color:var(--edge); }
-.empty { position:absolute; left:0; top:34%; width:100%; text-align:center; color:var(--dim); }
-.empty .badge { display:none; }
-.empty .lead { font-size:16dp; font-weight:bold; margin-bottom:6dp; color:var(--fg); }
+.row { display:flex; align-items:center; gap:14dp; position:absolute; left:0; width:100%; padding:0 10dp; white-space:pre; overflow:hidden; cursor:pointer; border:1dp transparent; border-left-width:2dp; border-right-width:2dp; border-radius:14dp; }
+.row div { white-space:pre; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+.row .stamp { width:66dp; flex-shrink:0; font-family:code; font-size:12dp; color:var(--t3); text-overflow:clip; }
+.row .msg { display:flex; flex:1 1 0dp; min-width:0; }
+.row .head { flex:0 1 auto; min-width:0; }
+.row .tail { flex:1 1 0dp; min-width:0; font-size:13dp; color:var(--t3); }
+.row .tag { max-width:140dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
+.row .source { width:44dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
+.row:hover { background:var(--in); }
+.row.warn .head { color:var(--amb); }
+.row.picked { background:var(--in); }
+/* An error and the indented lines below it read as one card. */
+.row.bad { background:var(--redb); border-top-width:2dp; border-bottom-width:2dp; }
+.row.bad .head { color:var(--red); }
+.row.bad.open { border-bottom-width:0; border-radius:14dp 14dp 0 0; padding-top:6dp; }
+.row.bad.cont { border-top-width:0; border-radius:0 0 14dp 14dp; padding-top:0; padding-bottom:6dp; }
+.row.bad.cont.open { border-radius:0; padding-bottom:0; }
+.row.bad.trace .head { font-family:code; font-size:12dp; color:var(--t2); }
+.row.bad.picked { border-color:var(--red); }
+#latest { position:absolute; right:24dp; bottom:24dp; background:var(--up); border-color:var(--edge); border-radius:18dp; }
+.empty { position:absolute; left:0; top:34%; width:100%; text-align:center; color:var(--t3); }
+.empty .lead { font-size:16dp; font-weight:bold; margin-bottom:6dp; color:var(--t1); }
 .empty .actions { margin-top:18dp; justify-content:center; }
+#resetFilters { width:110dp; margin:14dp auto; }
+
+/* record details */
+#detail { width:288dp; flex-shrink:0; margin-left:12dp; padding:14dp; overflow-y:auto; overflow-x:hidden; background:var(--card); border-radius:22dp; }
+#shell.right #detail { margin:0 12dp 0 0; }
+body.narrow #detail { position:absolute; right:0; top:0; bottom:0; z-index:12; border:1dp var(--edge); margin:0; }
+body.narrow #shell.right #detail { right:auto; left:0; }
+#badge { height:28dp; padding:4dp 12dp; border-radius:14dp; background:var(--in); font-size:13dp; }
+#detail.bad #badge { background:var(--redb); color:var(--red); }
+#detail.warn #badge { background:var(--ambb); color:var(--amb); }
+#closeDetail { width:32dp; height:32dp; border-radius:16dp; }
+#closeDetail .glyph { width:14dp; height:14dp; }
+#recordTitle { margin:14dp 6dp 16dp; font-size:19dp; line-height:27dp; font-weight:bold; word-break:break-word; }
+.table { background:var(--in); border-radius:16dp; padding:4dp 14dp; }
+.table .line { display:flex; gap:12dp; padding:10dp 0; border-top:1dp var(--sep); }
+.table .line.first { border-top-width:0; }
+.table .k { color:var(--t3); flex-shrink:0; }
+.table .v { flex:1 1 0dp; min-width:0; text-align:right; word-break:break-all; }
+#recordActions { gap:8dp; margin-top:8dp; }
+#recordActions button { flex:1 1 0dp; height:44dp; padding:0; line-height:42dp; }
+#before h3 { font-size:14dp; margin:24dp 6dp 6dp; }
+#before .prev { padding:7dp 6dp; }
+#before .prev .m { font-size:13dp; word-break:break-word; }
+#before .prev .t { font-size:12dp; line-height:16dp; color:var(--t3); }
 
 /* UI inspector, editor, stats */
-#controls { width:30%; overflow:auto; padding:6dp; margin:8dp 0 0 8dp; background:var(--sub); border-radius:10dp; }
-#controls button { width:100%; text-align:left; overflow:hidden; color:var(--fg); }
-#canvas { position:relative; background:var(--sub); overflow:hidden; margin:8dp 8dp 0; border-radius:10dp; }
-#canvas .hint { position:absolute; left:0; top:45%; width:100%; text-align:center; color:var(--faint); }
+#controls { width:30%; overflow:auto; padding:6dp; margin:0 0 0 14dp; background:var(--in); border-radius:14dp; }
+#controls button { width:100%; text-align:left; overflow:hidden; background:transparent; }
+#controls button:hover, #controls button.active { background:var(--hov); }
+#canvas { position:relative; background:var(--in); overflow:hidden; margin:0 14dp 0 12dp; border-radius:14dp; }
+#canvas .hint { position:absolute; left:0; top:45%; width:100%; text-align:center; color:var(--t3); }
 #stage { position:absolute; left:0; top:0; width:100%; height:100%; }
 .node { position:absolute; border:1dp #4a9eff; background:#4a9eff14; border-radius:3dp; cursor:pointer; }
 .node:hover, .node.picked { border:2dp #ffb13d; background:#ffb13d24; }
-#nodeBar { padding:8dp 8dp 8dp 16dp; flex-shrink:0; gap:6dp; }
-#nodeInfo { font:12dp code; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#code { margin:8dp; padding:14dp 16dp; border-color:transparent; border-radius:10dp; }
-#code:focus { border-color:var(--edge); }
-#stats { padding:16dp; }
-.stat-title { font-weight:bold; font-size:16dp; margin:0 4dp 2dp; }
-#stats > .dim { margin:0 4dp; }
-.stat-group { width:440dp; margin-top:12dp; padding:2dp 16dp; background:var(--sub); border-radius:10dp; }
-.stat { display:flex; padding:9dp 0; }
-.stat .k { flex:1 1 0dp; color:var(--dim); }
+#nodeBar { padding:12dp 14dp 14dp 22dp; flex-shrink:0; gap:8dp; }
+#nodeInfo { font-family:code; font-size:12dp; color:var(--t3); }
+#code { margin:0 14dp 14dp; padding:14dp 16dp; }
+#stats { padding:0 14dp 14dp; overflow:auto; }
+.stat-title { font-weight:bold; font-size:16dp; margin:0 8dp 2dp; }
+#stats > .dim { margin:0 8dp; }
+.stat-group { width:440dp; margin-top:12dp; padding:2dp 16dp; background:var(--in); border-radius:16dp; }
+.stat { display:flex; padding:10dp 0; border-top:1dp var(--sep); }
+.stat.first { border-top-width:0; }
+.stat .k { flex:1 1 0dp; color:var(--t3); }
 .stat .v { font-family:code; }
 
-/* detail pane and task bar */
-#results { height:200dp; margin:0 8dp 8dp; background:var(--sub); border-radius:10dp; }
-#results .flex { height:36dp; padding:0 6dp 0 14dp; gap:2dp; flex-shrink:0; }
-#resultTitle { font-size:12dp; font-weight:bold; color:var(--dim); }
-#results button { height:28dp; padding:3dp 10dp; font-size:12dp; }
+/* command output and the task bar */
+#results { height:220dp; margin:0 12dp 12dp; background:var(--in); border-radius:14dp; flex-shrink:0; }
+#results .flex { height:40dp; padding:0 6dp 0 14dp; gap:4dp; flex-shrink:0; }
+#resultTitle { font-size:13dp; font-weight:bold; }
+#results button { height:30dp; padding:4dp 10dp; font-size:13dp; }
+#results button.plain:hover { background:var(--hov); }
 #output { border:0; background:transparent; padding:2dp 14dp 10dp; font-size:13dp; }
-#task { flex-shrink:0; margin:0 8dp 8dp; background:var(--sub); border-radius:10dp; }
-#taskTrack { position:relative; height:2dp; margin:0 12dp -2dp; overflow:hidden; }
-#taskBar { position:absolute; top:0; height:2dp; width:28%; background:var(--fg); border-radius:1dp; }
-#taskRow { height:40dp; padding:0 6dp 0 14dp; gap:10dp; }
-#taskDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--fg); }
-#task.done #taskDot { background-color:var(--green); }
-#task.warn #taskDot { background-color:var(--warn); }
+#task { flex-shrink:0; margin:0 12dp 12dp; background:var(--in); border-radius:14dp; }
+#taskTrack { position:relative; height:2dp; margin:0 14dp -2dp; overflow:hidden; }
+#taskBar { position:absolute; top:0; height:2dp; width:28%; background:var(--act); border-radius:1dp; }
+#taskRow { height:44dp; padding:0 8dp 0 16dp; gap:10dp; }
+#taskDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--act); }
+#task.done #taskDot { background-color:var(--grn); }
+#task.warn #taskDot { background-color:var(--amb); }
 #task.failed #taskDot { background-color:var(--red); }
 #task.failed #taskSummary { color:var(--red); }
 #taskTitle { font-weight:bold; white-space:nowrap; flex-shrink:0; }
-#taskSummary { color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#taskTime { font-size:12dp; color:var(--faint); white-space:nowrap; flex-shrink:0; }
-#taskRow button { height:28dp; padding:3dp 9dp; font-size:12dp; flex-shrink:0; }
+#taskSummary { color:var(--t2); }
+#taskTime { font-size:12dp; color:var(--t3); white-space:nowrap; flex-shrink:0; }
+#taskRow button { height:30dp; padding:4dp 10dp; font-size:13dp; flex-shrink:0; }
+#taskRow button.plain:hover { background:var(--hov); }
 #taskClose .glyph { width:12dp; height:12dp; }
 
 /* environment dialog */
-#editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#00000066; align-items:center; justify-content:center; z-index:30; }
-.dialog { width:600dp; max-height:92%; padding:22dp 24dp; gap:14dp; border:1dp var(--edge); border-radius:16dp; background:var(--card); }
-.dialog input, .dialog select, .dialog input.grow { height:34dp; }
-.dialog .brand { font-size:17dp; }
-.label { font-size:12dp; color:var(--dim); margin-bottom:5dp; }
-#directories { max-height:200dp; overflow-y:auto; }
-#directories .flex { margin-bottom:6dp; }
-#editError { color:var(--red); }
+#editor { position:absolute; left:0; top:0; width:100%; height:100%; background:var(--scrim); align-items:center; justify-content:center; z-index:30; }
+.dialog { width:480dp; max-height:94%; padding:20dp; border:1dp var(--edge); border-radius:28dp; background:var(--card); overflow-y:auto; }
+.dialog > div { flex-shrink:0; }
+.dialog .title { padding-left:6dp; }
+#editTitle { font-size:20dp; line-height:28dp; font-weight:bold; }
+.group { background:var(--in); border-radius:18dp; padding:0 16dp; margin-top:16dp; }
+.field { display:flex; align-items:center; border-top:1dp var(--sep); }
+.field.first { border-top-width:0; }
+.field .label { width:100dp; flex-shrink:0; color:var(--t2); }
+.field input, .field select { flex:1 1 0dp; min-width:0; height:50dp; border-radius:10dp; background:transparent; }
+.field input { padding:14dp 4dp; }
+.field select selectvalue { padding:14dp 4dp; }
+.field select selectarrow { margin:20dp 6dp 0 0; }
+#editError { margin:4dp 6dp 0; font-size:13dp; color:var(--red); }
+.section { margin:14dp 0 6dp 6dp; }
+.section .grow { font-weight:bold; }
+#addDir { height:32dp; padding:5dp 10dp; border-radius:16dp; font-size:13dp; }
+#pathBox { padding:0 8dp; margin-top:0; }
+#directories { max-height:196dp; overflow-y:auto; }
+.dirrow { display:flex; align-items:center; gap:8dp; height:49dp; border-bottom:1dp var(--sep); }
+.dirrow input { flex:1 1 0dp; min-width:0; height:40dp; padding:9dp 8dp; background:transparent; border-radius:10dp; }
+.dirrow button { width:32dp; height:32dp; border-radius:16dp; background:transparent; }
+.dirrow button:hover { background:var(--hov); }
+.dirrow .glyph { width:13dp; height:13dp; image-color:var(--t3); }
+#newPath { width:100%; height:48dp; padding:13dp 8dp; background:transparent; border-radius:10dp; }
+#save { width:100%; height:48dp; margin-top:20dp; padding:0; line-height:46dp; border-radius:16dp; font-size:15dp; }
+.dialog button.quiet { width:100%; height:40dp; margin-top:6dp; padding:0; line-height:38dp; font-size:13dp; }
 
 .hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #sidebar.hidden, #divider.hidden, #popup.hidden, #choices.hidden,
-#tooltip.hidden, #dropHint.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #quickActions.hidden, #chosen.hidden, #filterBar.hidden,
-#execute.hidden, #latest.hidden, #results.hidden, #editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden,
-#taskDetail.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden, .tools.hidden, .empty .actions.hidden { display:none; }
+#tooltip.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #projects.hidden, #new.hidden, #filterBar.hidden,
+#sync.hidden, .tilerow.hidden, #levels.hidden, #detail.hidden, #execute.hidden, #latest.hidden, #results.hidden,
+#editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden,
+.tools.hidden, .empty .actions.hidden, #locate.hidden, .table .line.hidden, #removeEnv.hidden, #import.hidden { display:none; }
 </style>
 </head>
 <body id="root">
 <div class="flex" id="header">
-<div class="flex grow">
-<div class="brand">NetherLink</div>
-<button class="btn-icon plain" id="toggle"><img class="glyph" sprite="panel"/></button>
-</div>
+<div class="flex grow" id="headLeft"><img class="logo" sprite="brand"/><div class="brand">NetherLink</div></div>
 <div id="searchBox" class="flex">
 <img class="glyph" sprite="search"/>
-<input class="grow" id="query" type="text" placeholder="搜索环境、日志和操作"/>
-<div class="shortcut">Ctrl K</div>
+<input class="grow" id="query" type="text" placeholder="搜索项目、日志和操作"/>
+<div class="shortcut" id="searchKey">Ctrl K</div>
 </div>
 <div class="flex grow" id="actions">
-<button class="plain" id="devices"><div id="deviceDot"></div><div id="deviceName">选择设备</div><img class="glyph caret" sprite="down"/></button>
-<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/></button>
-<button class="btn-icon plain" id="github"><img class="glyph" sprite="github"/></button>
+<button class="plain round" id="theme"><img class="glyph" sprite="theme"/></button>
+<button class="plain round" id="github"><img class="glyph" sprite="github"/></button>
 <div id="winButtons" class="flex">
-<button class="btn-icon plain" id="min"><img class="glyph" sprite="minimize"/></button>
-<button class="btn-icon plain" id="max"><img class="glyph" id="maxIcon" sprite="maximize"/></button>
-<button class="btn-icon plain" id="close"><img class="glyph" sprite="close"/></button>
+<button class="plain" id="min"><img class="glyph" sprite="minimize"/></button>
+<button class="plain" id="max"><img class="glyph" id="maxIcon" sprite="maximize"/></button>
+<button class="plain" id="close"><img class="glyph" sprite="close"/></button>
 </div>
 </div>
 </div>
 <div id="popup" class="hidden"></div>
 <div id="tooltip" class="hidden"></div>
-<div id="dropHint" class="hidden"></div>
 <div id="choices" class="hidden"></div>
 <div id="shell">
-<div id="sidebar">
-<div class="card">
-<div class="flex head"><div id="dock" class="grow">测试环境</div><button class="plain" id="new">新建</button></div>
-<div id="environmentList"></div>
+<div id="sidebar" class="column">
+<div id="projectCard">
+<div class="flex head"><h2 class="grow">项目</h2><button class="plain" id="new">新建</button></div>
+<div id="projects"></div>
 <div id="setup">
-<button id="createFirst">新建测试环境</button>
-<button class="plain" id="importFirst">从 MCDevTool 导入</button>
+<button class="primary" id="createFirst">新建项目</button>
+<button id="importFirst">从 MCDevTool 导入</button>
 </div>
 </div>
-<div class="card" id="chosen">
-<div class="flex head"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit">编辑</button></div>
-<div id="paths"></div>
-</div>
-<div class="card" id="sideActions">
-<div id="quickActions">
-<button class="primary" id="sync"><img class="glyph" sprite="refresh"/><div id="syncLabel">同步并重载</div><div class="keyhint">F5</div></button>
-<button class="quick" id="launch"><img class="glyph" sprite="execute"/><div>启动存档</div></button>
-<button class="quick" id="python"><img class="glyph" sprite="code"/><div>Python 热更</div></button>
-</div>
+<div id="actionCard">
+<button id="devices"><img class="glyph" id="deviceIcon" sprite="device"/><div class="grow ellipsis" id="deviceName">选择设备</div><img class="glyph caret" sprite="down"/></button>
+<button class="primary" id="sync"><div id="syncLabel">同步并重载</div><div id="syncKey">F5</div></button>
 <div id="moduleBox" class="hidden">
 <input id="modules" type="text" placeholder="模块名，逗号分隔"/>
 <div class="flex"><button class="grow" id="applyModules">热更模块</button><button id="cancelModules">取消</button></div>
 </div>
-<div class="tiles">
-<button class="quick" id="shot"><img class="glyph" sprite="inspect"/><div>游戏截图</div></button>
-<button class="quick" id="moreActions"><img class="glyph" sprite="source"/><div>更多操作</div></button>
+<div class="tilerow" id="envTiles">
+<button id="launch"><img class="glyph" sprite="play"/><div>启动存档</div></button>
+<button id="python"><img class="glyph" sprite="bolt"/><div>Python 热更</div></button>
 </div>
+<div class="tilerow">
+<button id="shot"><img class="glyph" sprite="camera"/><div>游戏截图</div></button>
+<button id="moreActions"><img class="glyph" sprite="dots"/><div>更多操作</div></button>
+</div>
+</div>
+<div id="nav">
+<button id="tab0"><img class="glyph" sprite="logs"/><div>日志</div></button>
+<button id="tab1"><img class="glyph" sprite="inspect"/><div>UI 调试</div></button>
+<button id="tab2"><img class="glyph" sprite="code"/><div>代码执行</div></button>
+<button id="tab3"><img class="glyph" sprite="performance"/><div>性能调试</div></button>
+<button id="tab4"><img class="glyph" sprite="runs"/><div>运行记录</div></button>
 </div>
 </div>
 <div id="divider"><div/></div>
 <div id="main" class="column grow">
-<div id="tabs">
-<button class="tab" id="tab0">日志</button>
-<button class="tab" id="tab1">UI 调试</button>
-<button class="tab" id="tab2">代码执行</button>
-<button class="tab" id="tab3">性能调试</button>
-<button class="tab" id="tab4">运行记录</button>
+<div id="toolbar">
+<h1 id="pageTitle">日志</h1>
+<div id="levels"><button id="level-all" class="active">全部</button><button id="errors">错误</button><button id="level-WARN">警告</button><button id="level-INFO">信息</button></div>
 <div id="activity"></div>
 <div class="tools" id="tools0">
 <select id="source"><option value="">全部会话</option></select>
-<select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
-<button id="errors" class="plain">0 错误</button>
-<button id="localSearch" class="plain"><img class="glyph" sprite="search"/></button>
-<button id="refresh" class="plain"><img class="glyph" sprite="refresh"/></button>
-<button id="live" class="plain"><span id="liveLabel">实时读取</span></button>
+<button class="pill" id="live"><div id="liveDot"></div><div id="liveLabel">已暂停</div></button>
+<button class="round" id="refresh"><img class="glyph" sprite="refresh"/></button>
 </div>
 <div class="tools hidden" id="tools1">
 <input id="needle" type="text" placeholder="控件文字 / 路径"/>
-<button id="find" class="plain">查找</button>
-<button id="more" class="plain hidden">下一页</button>
-<button id="observe" class="plain">观察</button>
-<button id="inspectTree">读取控件树</button>
+<button class="pill" id="find">查找</button>
+<button class="pill hidden" id="more">下一页</button>
+<button class="pill" id="observe">观察</button>
+<button class="pill" id="inspectTree">读取控件树</button>
 </div>
 <div class="tools hidden" id="tools2">
-<div class="dim" id="runTarget"></div>
+<div class="dim ellipsis" id="runTarget"></div>
 <select id="method"><option value="exec">Python 执行</option><option value="test">运行测试</option></select>
 <select id="side"><option value="client">客户端</option><option value="server">服务端</option></select>
 <input id="repeat" type="text" value="1" size="4" class="hidden"/>
 <button id="run" class="primary">执行  Ctrl Enter</button>
 </div>
 <div class="tools hidden" id="tools4">
-<button id="runsLatest" class="plain">回到最新</button>
+<button class="pill" id="runsLatest">回到最新</button>
 </div>
 </div>
-<div id="notice" class="flex hidden"><div id="noticeText" class="grow"></div><button id="dismiss" class="plain"><img class="glyph" sprite="close"/></button></div>
+<div id="notice" class="flex hidden"><div id="noticeText" class="grow"></div><button id="dismiss" class="plain"><img class="glyph" sprite="remove"/></button></div>
 <div id="page0" class="column grow">
 <div class="flex hidden" id="filterBar">
 <input type="text" id="filter" class="grow" placeholder="在当前日志中查找"/>
-<button class="plain" id="clearFilter"><img class="glyph" sprite="close"/></button>
+<button class="plain round" id="clearFilter"><img class="glyph" sprite="remove"/></button>
 </div>
 <div id="logView" class="grow viewport"><div class="track"></div></div>
 <button id="latest" class="hidden">回到最新</button>
 <div class="empty" id="empty">
-<div class="badge"><img class="glyph" id="emptyIcon" sprite="phone"/></div>
 <div class="lead" id="emptyTitle">连接安卓设备</div><div id="emptyHint">首次连接需要在手机端确认。</div>
-<div class="flex actions" id="emptyActions"><button id="connect">配对设备</button><button class="plain" id="reloadDevices">刷新列表</button></div>
-<button id="resetFilters" class="hidden" style="width:96dp;margin:12dp auto">清除筛选</button>
+<div class="flex actions" id="emptyActions"><button class="primary" id="connect">配对设备</button><button id="reloadDevices">刷新列表</button></div>
+<button id="resetFilters" class="hidden">清除筛选</button>
 </div>
 </div>
 <div id="page1" class="column grow">
 <div class="flex grow" style="align-items:stretch; gap:0"><div id="controls" class="column"></div><div id="canvas" class="grow"><div class="hint">读取控件树或截图后显示画面</div></div></div>
-<div class="flex" id="nodeBar"><div class="grow" id="nodeInfo">未读取</div><button id="inspect" class="plain">检查</button><button id="wait" class="plain">等待</button><button id="click" class="plain">点击控件</button></div>
+<div class="flex" id="nodeBar"><div class="grow ellipsis" id="nodeInfo">未读取</div><button id="inspect">检查</button><button id="wait">等待</button><button id="click">点击控件</button></div>
 </div>
 <div id="page2" class="column grow">
 <textarea id="code" class="grow" placeholder="输入 Python 代码"></textarea>
 </div>
-<div id="page3" class="column grow"><div id="stats"></div></div>
+<div id="page3" class="column grow"><div id="stats" class="grow"></div></div>
 <div id="page4" class="column grow">
-<div class="columns"><div class="stamp">时间</div><div class="level">状态</div><div class="source">来源</div><div>命令 / 耗时</div></div>
 <div id="runView" class="grow viewport"><div class="track"></div></div>
 </div>
-<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="execute" class="primary hidden">执行此操作</button><button id="raw" class="plain hidden">原始 JSON</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="close"/></button></div><textarea id="output" class="grow"></textarea></div>
+<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow ellipsis"></div><button id="execute" class="primary hidden">执行此操作</button><button id="raw" class="plain hidden">原始 JSON</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="remove"/></button></div><textarea id="output" class="grow"></textarea></div>
 <div id="task" class="hidden">
 <div id="taskTrack"><div id="taskBar"></div></div>
-<div class="flex" id="taskRow"><div id="taskDot"></div><div id="taskTitle"></div><div id="taskSummary" class="grow"></div><div id="taskTime" class="mono"></div><button id="taskDetail" class="plain">详情</button><button id="taskClose" class="plain"><img class="glyph" sprite="close"/></button></div>
+<div class="flex" id="taskRow"><div id="taskDot"></div><div id="taskTitle"></div><div id="taskSummary" class="grow ellipsis"></div><div id="taskTime" class="mono"></div><button id="taskDetail" class="plain">详情</button><button id="taskClose" class="plain"><img class="glyph" sprite="remove"/></button></div>
 </div>
+</div>
+<div id="detail" class="hidden">
+<div class="flex"><div id="badge"></div><div class="grow"></div><button id="closeDetail"><img class="glyph" sprite="remove"/></button></div>
+<div id="recordTitle"></div>
+<div class="table">
+<div class="line first"><div class="k">时间</div><div class="v" id="recordTime"></div></div>
+<div class="line"><div class="k">来源</div><div class="v" id="recordSource"></div></div>
+<div class="line" id="rowFunction"><div class="k">函数</div><div class="v" id="recordFunction"></div></div>
+<div class="line" id="rowLocation"><div class="k">位置</div><div class="v" id="recordLocation"></div></div>
+</div>
+<div class="flex" id="recordActions"><button id="locate">定位文件</button><button id="copyRecord">复制内容</button></div>
+<div id="before"></div>
 </div>
 </div>
 <div id="editor" class="column hidden"><div class="column dialog">
-<div class="flex"><div id="editTitle" class="brand grow">新建测试环境</div><button id="cancel" class="plain">×</button></div>
-<div class="flex" style="gap:10dp"><div class="grow"><div class="label">环境名称</div><input style="width:100%" type="text" id="envName" maxlength="64"/></div>
-<div class="grow"><div class="label">目标存档 ID</div><input style="width:100%" type="text" id="world" maxlength="64"/></div></div>
-<div class="flex"><div class="grow">Mod 路径</div><button id="addDir" class="plain">添加目录</button><button id="addPath" class="plain">手动输入</button></div>
-<div id="directories"></div>
-<div class="flex"><div class="grow">同步后</div><select id="reload" style="width:200dp"><option value="auto">自动选择重载方式</option><option value="none">不重载</option><option value="python">Python 热更</option><option value="addons">重载资源</option><option value="world">重进存档</option></select></div>
+<div class="flex title"><div id="editTitle" class="grow">新建项目</div><button id="cancel" class="round"><img class="glyph" sprite="remove"/></button></div>
+<div class="group">
+<div class="field first"><div class="label">项目名称</div><input type="text" id="envName" maxlength="64" placeholder="例如 商店联调"/></div>
+<div class="field"><div class="label">目标存档 ID</div><input type="text" id="world" maxlength="64" placeholder="例如 shop_dev"/></div>
+<div class="field"><div class="label">同步后</div><select id="reload"><option value="auto">自动选择重载方式</option><option value="none">不重载</option><option value="python">Python 热更</option><option value="addons">重载资源</option><option value="world">重进存档</option></select></div>
+</div>
 <div id="editError"></div>
-<div class="flex"><button id="import" class="plain">导入 MCDevTool 配置</button><div class="grow"></div><button id="removeEnv" class="plain">移除环境</button><button id="save" class="primary">保存并选用</button></div>
+<div class="flex section"><div class="grow">Mod 路径</div><button id="addDir" class="plain">选择目录</button></div>
+<div class="group" id="pathBox">
+<div id="directories"></div>
+<input type="text" id="newPath" placeholder="粘贴路径，按回车添加"/>
+</div>
+<button id="save" class="primary">保存并选用</button>
+<button id="import" class="plain quiet">导入 MCDevTool 配置</button>
+<button id="removeEnv" class="plain quiet">移除项目</button>
 </div></div>
 </body></rml>

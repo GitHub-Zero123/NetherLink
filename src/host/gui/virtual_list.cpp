@@ -1,12 +1,28 @@
 #include "virtual_list.hpp"
+#include "log_text.hpp"
 #include <cmath>
 
 namespace nl::gui {
     namespace {
         std::string pixels(std::size_t px) { return std::to_string(px) + "px"; }
+        // Cut on a UTF-8 boundary; only the detail pane needs the unabridged text.
+        std::string clip(const std::string& text) {
+            auto part = text.substr(0, 1024);
+            if (part.size() < text.size())
+                while (!part.empty() && (static_cast<unsigned char>(text[part.size()]) & 192) == 128) part.pop_back();
+            return part;
+        }
+        bool toggle(Rml::Element* element, const char* name, bool on) {
+            if (element->IsClassSet(name) == on) return false;
+            element->SetClass(name, on);
+            return true;
+        }
     } // namespace
 
-    VirtualList::VirtualList(Rml::Element* viewport) : viewport_(viewport), track_(viewport->GetFirstChild()) {}
+    VirtualList::VirtualList(Rml::Element* viewport, Kind kind)
+    : kind_(kind),
+      viewport_(viewport),
+      track_(viewport->GetFirstChild()) {}
 
     void VirtualList::grow() {
         auto* doc = track_->GetOwnerDocument();
@@ -16,17 +32,54 @@ namespace nl::gui {
         row->SetClass("row", true);
         row->SetClass("hidden", true);
         row->SetAttribute("slot", int(views_.size()));
-        int i = 0;
-        for (auto name : {"stamp", "level", "source", "message"}) {
-            auto cell = doc->CreateElement("div");
-            cell->SetClass(name, true);
-            auto text       = doc->CreateTextNode("");
-            item.cells[i++] = static_cast<Rml::ElementText*>(text.get());
-            cell->AppendChild(std::move(text));
-            row->AppendChild(std::move(cell));
-        }
+        std::size_t filled = 0;
+        auto        cell   = [&](Rml::Element* parent, const char* name) {
+            auto element = doc->CreateElement("div");
+            element->SetClass(name, true);
+            auto text            = doc->CreateTextNode("");
+            item.cells[filled++] = static_cast<Rml::ElementText*>(text.get());
+            element->AppendChild(std::move(text));
+            parent->AppendChild(std::move(element));
+        };
+        cell(row.get(), "stamp");
+        auto message = doc->CreateElement("div");
+        message->SetClass("msg", true);
+        cell(message.get(), "head");
+        cell(message.get(), "tail");
+        row->AppendChild(std::move(message));
+        cell(row.get(), "tag");
+        cell(row.get(), "source");
         track_->AppendChild(std::move(row));
         views_.push_back(item);
+    }
+
+    void VirtualList::bind(View& view, const Row& row) {
+        std::array<std::string, cellCount> text;
+        bool                               trace = false;
+        if (kind_ == Kind::Runs) {
+            text = {row.stamp.substr(0, 8), clip(row.text), "", row.level, row.source};
+        } else if (row.cont) {
+            const auto first = row.text.find_first_not_of(" \t");
+            trace            = first != 0;
+            if (const auto frame = traceFrame(row.text))
+                text[1] = clip(frame->path + ":" + std::to_string(frame->line) + "  " + frame->function);
+            else text[1] = clip(first == std::string::npos ? row.text : row.text.substr(first));
+        } else {
+            const auto parts = splitLog(clip(row.text), row.level == "ERROR");
+            // The list is narrow, so the hour is left to the detail pane, and a bare
+            // sequence number (a line without a session) says nothing to the reader.
+            text = {
+                row.stamp.size() >= 12 ? row.stamp.substr(3) : row.stamp,
+                parts.head,
+                parts.tail,
+                parts.tag,
+                row.source.starts_with('#') ? "" : row.source
+            };
+        }
+        view.row->SetClass("bad", row.level == "ERROR");
+        view.row->SetClass("warn", row.level == "WARN");
+        view.row->SetClass("trace", trace);
+        for (std::size_t i = 0; i < cellCount; ++i) view.cells[i]->SetText(text[i]);
     }
 
     void VirtualList::onScroll() {
@@ -46,6 +99,14 @@ namespace nl::gui {
         selected_ = removed_ = 0;
         follow(true);
     }
+    bool VirtualList::continued(std::size_t index) const {
+        // A filter or the retention limit may have taken the row above away.
+        return index > 0 && index < data.size() && data.at(index).cont && data.id(index - 1) + 1 == data.id(index);
+    }
+    std::size_t VirtualList::headOf(std::size_t index) const {
+        while (continued(index)) --index;
+        return index;
+    }
     const Row* VirtualList::select(Rml::Element* target) {
         for (auto* e = target; e && e != viewport_; e = e->GetParentNode()) {
             if (e->GetParentNode() != track_) continue;
@@ -53,25 +114,31 @@ namespace nl::gui {
             if (n >= pool_.capacity()) break;
             auto slot = pool_.slot(n);
             if (!slot.id || slot.index >= data.size() || data.id(slot.index) != slot.id) break;
-            selected_ = slot.id;
+            selected_ = data.id(headOf(slot.index));
             viewport_->Focus();
             return navigate(0);
         }
         return nullptr;
     }
-    const Row* VirtualList::selected() const {
+    std::optional<std::size_t> VirtualList::selectedIndex() const {
         const auto index = data.indexOf(selected_);
-        return index == data.size() ? nullptr : &data.at(index);
+        if (index == data.size()) return std::nullopt;
+        return index;
+    }
+    const Row* VirtualList::selected() const {
+        const auto index = selectedIndex();
+        return index ? &data.at(*index) : nullptr;
     }
     const Row* VirtualList::navigate(int delta) {
         if (!pitch_ || data.size() == 0) return nullptr;
         auto i = data.indexOf(selected_);
-        if (i == data.size()) i = std::min(data.size() - 1, static_cast<std::size_t>(anchored_));
-        else
-            i = static_cast<std::size_t>(std::clamp(static_cast<int>(i) + delta, 0, static_cast<int>(data.size() - 1)));
+        if (i == data.size()) i = headOf(std::min(data.size() - 1, static_cast<std::size_t>(anchored_)));
+        else if (delta > 0) {
+            auto next = i + 1;
+            while (continued(next)) ++next;
+            if (next < data.size()) i = next;
+        } else if (delta < 0 && i > 0) i = headOf(i - 1);
         selected_ = data.id(i);
-        for (std::size_t j = 0; j < views_.size(); ++j)
-            views_[j].row->SetClass("picked", pool_.slot(j).id == selected_);
         follow(false);
         // The detail pane can shrink the viewport after the click.
         // Wait until sync() knows the new height before revealing the selection.
@@ -79,7 +146,7 @@ namespace nl::gui {
         return &data.at(i);
     }
     void VirtualList::prepare(float dpi) {
-        const int pitch = std::max(1, int(std::round(28 * dpi)));
+        const int pitch = std::max(1, int(std::round(32 * dpi)));
         if (pitch_ != pitch || heightRows_ != data.size()) {
             if (pitch_ != pitch) pool_.invalidate();
             pitch_      = pitch;
@@ -138,20 +205,18 @@ namespace nl::gui {
                 v.row->SetProperty("height", pixels(pitch_));
                 if (!changed) return;
                 ++bindings;
-                v.row->SetClass("picked", data.id(index) == selected_);
-                v.row->SetClass("bad", row->level == "ERROR");
-                v.row->SetClass("warn", row->level == "WARN");
-                v.cells[0]->SetText(row->stamp);
-                v.cells[1]->SetText(row->level);
-                v.cells[2]->SetText(row->source);
-                // Only the selected row needs its unabridged text in the detail pane.
-                auto text = row->text.substr(0, 1024);
-                if (text.size() < row->text.size())
-                    while (!text.empty() && (static_cast<unsigned char>(row->text[text.size()]) & 192) == 128)
-                        text.pop_back();
-                v.cells[3]->SetText(text);
+                bind(v, *row);
             }
         );
+        // Card shape and selection depend on neighbouring rows, which can arrive or leave later.
+        for (std::size_t i = 0; i < views_.size() && i < pool_.capacity(); ++i) {
+            const auto slot = pool_.slot(i);
+            if (!slot.id || slot.index >= data.size()) continue;
+            auto*      row = views_[i].row;
+            dirty |= toggle(row, "cont", continued(slot.index));
+            dirty |= toggle(row, "open", continued(slot.index + 1));
+            dirty |= toggle(row, "picked", selected_ && data.id(headOf(slot.index)) == selected_);
+        }
         return dirty;
     }
 } // namespace nl::gui

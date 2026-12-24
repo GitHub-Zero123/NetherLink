@@ -27,18 +27,18 @@ namespace nl::gui {
         button->Focus();
         button->SetClass("active", true);
         menuAnchor_       = anchor;
-        int         width = 240;
+        float       width = 240;
         std::string title;
         if (anchor == "theme") {
             title      = "外观";
             menuItems_ = {
-                {"跟随系统", "theme:system", "system", "", workspace_.theme == "system"},
-                {"浅色", "theme:light", "light", "", workspace_.theme == "light"},
-                {"深色", "theme:dark", "dark", "", workspace_.theme == "dark"}
+                {"跟随系统", "theme:system", "", workspace_.theme == "system"},
+                {"浅色", "theme:light", "", workspace_.theme == "light"},
+                {"深色", "theme:dark", "", workspace_.theme == "dark"}
             };
         } else if (anchor == "devices") {
             title = devices_.empty() ? "没有已配对的设备" : "调试设备";
-            width = 320;
+            width = std::max(300.f, button->GetOffsetWidth() / dpi_);
             for (const auto& d : devices_) {
                 auto id   = d.at("id").get<std::string>();
                 auto name = d.value("name", id);
@@ -49,20 +49,19 @@ namespace nl::gui {
                     if (game.contains("world_id") && game["world_id"].is_string())
                         detail = game["world_id"].get<std::string>();
                 }
-                menuItems_.push_back({name, "target:" + id, "phone", detail, id == device_});
+                menuItems_.push_back({name, "target:" + id, detail, id == device_});
             }
-            menuItems_.push_back({"刷新设备", "reloadDevices", "refresh", ""});
-            menuItems_.push_back({"配对新设备", "pair", "add", ""});
+            menuItems_.push_back({"刷新设备", "reloadDevices", ""});
+            menuItems_.push_back({"配对新设备", "pair", ""});
         } else {
             title      = "设备操作";
-            width      = 240;
-            menuItems_ = {{"设备状态", "do:status", "phone", ""}, {"存档列表", "do:list", "folder", ""}};
+            menuItems_ = {{"设备状态", "do:status", ""}, {"存档列表", "do:list", ""}};
             if (workspace_.current()) {
-                menuItems_.push_back({"检查同步差异", "do:check", "search", ""});
-                menuItems_.push_back({"指定模块热更…", "specifyModules", "code", ""});
-                menuItems_.push_back({"重载资源并重进", "do:addons", "environment", ""});
-                menuItems_.push_back({"重进当前存档", "do:world", "refresh", ""});
-                menuItems_.push_back({"停止游戏", "do:stop", "stop", ""});
+                menuItems_.push_back({"检查同步差异", "do:check", ""});
+                menuItems_.push_back({"指定模块热更…", "specifyModules", ""});
+                menuItems_.push_back({"重载资源并重进", "do:addons", ""});
+                menuItems_.push_back({"重进当前存档", "do:world", ""});
+                menuItems_.push_back({"停止游戏", "do:stop", ""});
             }
         }
 
@@ -81,10 +80,11 @@ namespace nl::gui {
         auto*       popup = el("popup");
         const auto  pos   = button->GetAbsoluteOffset(Rml::BoxArea::Border);
         const auto  size  = context_.GetDimensions();
-        const float w = width * dpi_, h = std::min(440.f, 40.f + 34.f * menuItems_.size()) * dpi_;
+        const float w = width * dpi_, h = std::min(440.f, 42.f + 40.f * menuItems_.size()) * dpi_;
         const bool  toSide = anchor == "moreActions";
         const float x = toSide ? (workspace_.right ? pos.x - w - 6 * dpi_ : pos.x + button->GetOffsetWidth() + 6 * dpi_)
-                               : pos.x + button->GetOffsetWidth() - w;
+                        : anchor == "theme" ? pos.x + button->GetOffsetWidth() - w
+                                            : pos.x;
         const float y = toSide ? pos.y : pos.y + button->GetOffsetHeight() + 6 * dpi_;
         auto        px = [](float n) { return std::to_string(std::lround(n)) + "px"; };
         popup->SetProperty("left", px(std::clamp(x, 6 * dpi_, std::max(6 * dpi_, size.x - w - 6 * dpi_))));
@@ -95,27 +95,27 @@ namespace nl::gui {
         show("popup", true);
     }
 
-    bool Desktop::menuKey(WPARAM key) {
+    bool Desktop::menuKey(Key key) {
         if (menuAnchor_.empty()) return false;
-        if (key == VK_ESCAPE || key == VK_TAB) {
+        if (key == Key::Escape || key == Key::Tab) {
             closeMenu();
-            return key == VK_ESCAPE;
+            return key == Key::Escape;
         }
-        if (key == VK_RETURN || key == VK_SPACE) {
+        if (key == Key::Enter || key == Key::Space) {
             if (menuCursor_ >= 0) actions_.push_back("menuItem" + std::to_string(menuCursor_));
             else closeMenu();
             return true;
         }
         const int count = static_cast<int>(menuItems_.size());
-        if (key != VK_UP && key != VK_DOWN && key != VK_HOME && key != VK_END) {
+        if (key != Key::Up && key != Key::Down && key != Key::Home && key != Key::End) {
             closeMenu();
             return false;
         }
         if (menuCursor_ >= 0) el("menuItem" + std::to_string(menuCursor_))->SetClass("highlight", false);
-        if (key == VK_HOME) menuCursor_ = 0;
-        else if (key == VK_END) menuCursor_ = count - 1;
-        else if (menuCursor_ < 0) menuCursor_ = key == VK_UP ? count - 1 : 0;
-        else menuCursor_ = (menuCursor_ + (key == VK_UP ? -1 : 1) + count) % count;
+        if (key == Key::Home) menuCursor_ = 0;
+        else if (key == Key::End) menuCursor_ = count - 1;
+        else if (menuCursor_ < 0) menuCursor_ = key == Key::Up ? count - 1 : 0;
+        else menuCursor_ = (menuCursor_ + (key == Key::Up ? -1 : 1) + count) % count;
         auto* item = el("menuItem" + std::to_string(menuCursor_));
         item->SetClass("highlight", true);
         item->ScrollIntoView(false);

@@ -1,5 +1,7 @@
 #pragma once
 #include "bridge.hpp"
+#include "log_text.hpp"
+#include "platform.hpp"
 #include "task.hpp"
 #include "virtual_list.hpp"
 #include <deque>
@@ -10,18 +12,17 @@ namespace nl::gui {
 
     class Desktop final : public Rml::EventListener {
     public:
-        Desktop(HWND window, Rml::Context& context, Rml::ElementDocument& doc, Preview& preview, bool demo);
+        Desktop(Platform& platform, Rml::Context& context, Rml::ElementDocument& doc, Preview& preview, bool demo);
         ~Desktop() override;
         void ProcessEvent(Rml::Event& e) override;
         void action(const std::string& id);
         void dispatch();
         void receive();
         void update(float dpi);
-        bool key(WPARAM key);
-        bool mouse(UINT msg, int x, int y);
-        int  hit(int x, int y);
+        bool key(const KeyPress& press);
+        bool mouse(Pointer event, int x, int y); // pixels
+        Hit  hit(int x, int y);
         void cancelDrag();
-        void clearDropHint();
         void theme();
         void dismissPopups();
         void visible(bool show);
@@ -33,9 +34,10 @@ namespace nl::gui {
         bool        taskRunning() const { return task_.running; }
         std::size_t logBindings() const { return logs_.bindings; }
         std::size_t logViews() const { return logs_.views(); }
+        std::string selectedText() const { return logs_.selected() ? logs_.selected()->text : std::string(); }
 
     private:
-        HWND                    window_;
+        Platform&               platform_;
         Rml::Context&           context_;
         Rml::ElementDocument&   doc_;
         Preview&                preview_;
@@ -77,11 +79,15 @@ namespace nl::gui {
         };
         Task        task_;
         std::string submitted_, rawOutput_;
+        // Severity filter of the log page (empty shows everything) and the record in the side panel.
+        std::string           level_, recordCopy_;
+        std::filesystem::path recordFile_;
+        ErrorGroups           groups_;
         Args        queued_;
         bool        showRaw_ = false;
         double      aspect_  = 0;
         struct MenuItem {
-            std::string label, action, icon, hint;
+            std::string label, action, hint;
             bool        checked = false;
         };
         std::string           menuAnchor_, previewOperation_;
@@ -92,7 +98,7 @@ namespace nl::gui {
         std::optional<bool>   dark_;
         void                  toggleMenu(const std::string& anchor);
         void                  closeMenu();
-        bool                  menuKey(WPARAM key);
+        bool                  menuKey(Key key);
         void                  hint();
         Rml::Element*         el(const std::string& id) const;
         std::string           value(const std::string& id) const;
@@ -102,6 +108,10 @@ namespace nl::gui {
         bool                  confirm(const std::string& question);
         void                  output(const std::string& title, const std::string& body, const std::string& raw = {});
         void                  renderOutput();
+        void                  showRecord(const VirtualList& list);
+        void                  closeRecord();
+        // A file named by a log line, only if it lies inside an enabled Mod directory.
+        std::filesystem::path modFile(const std::string& name) const;
         void                  finishTask(const Report& report, const std::string& raw = {});
         void                  taskBusy(bool busy);
         void                  send(Args args);

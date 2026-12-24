@@ -1,4 +1,23 @@
-include(FetchContent)
+# Windows uses a Win32 window with the Vulkan renderer. macOS uses an SDL3 window with the
+# OpenGL 3.3 renderer; that host also builds elsewhere to preview and test it.
+option(NETHERLINK_GUI_SDL "Use the SDL3/OpenGL desktop host (always used on macOS)" OFF)
+set(sdl_host ${NETHERLINK_GUI_SDL})
+if(APPLE)
+    set(sdl_host ON)
+    enable_language(OBJCXX)
+endif()
+
+set(third_party "${PROJECT_SOURCE_DIR}/third_party")
+set(submodules freetype RmlUi)
+if(sdl_host)
+    list(APPEND submodules SDL)
+endif()
+foreach(name IN LISTS submodules)
+    if(NOT EXISTS "${third_party}/${name}/CMakeLists.txt")
+        message(FATAL_ERROR "third_party/${name} is empty. Run: git submodule update --init --depth 1 third_party/${name}")
+    endif()
+endforeach()
+
 enable_language(C)
 set(BUILD_SHARED_LIBS OFF)
 set(FT_DISABLE_ZLIB ON)
@@ -6,65 +25,107 @@ set(FT_DISABLE_BZIP2 ON)
 set(FT_DISABLE_PNG ON)
 set(FT_DISABLE_HARFBUZZ ON)
 set(FT_DISABLE_BROTLI ON)
-FetchContent_Declare(freetype
-    URL https://codeload.github.com/freetype/freetype/tar.gz/refs/tags/VER-2-14-1
-    URL_HASH SHA256=44bd69d1f0750603410cfd4f26f1c5523c5a3a087a2dfa8639b757dc7c6677be
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE OVERRIDE_FIND_PACKAGE)
-FetchContent_MakeAvailable(freetype)
+add_subdirectory("${third_party}/freetype" "${CMAKE_BINARY_DIR}/third_party/freetype" EXCLUDE_FROM_ALL)
 if(MSVC)
     target_compile_options(freetype PRIVATE /utf-8)
 endif()
 if(NOT TARGET Freetype::Freetype)
     add_library(Freetype::Freetype ALIAS freetype)
 endif()
-FetchContent_Declare(rmlui
-    URL https://codeload.github.com/mikke89/RmlUi/tar.gz/refs/tags/6.3
-    URL_HASH SHA256=d977298bb6147610e5984d5db85ddf284020d655a8713913f6982074f1dbdede
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-FetchContent_MakeAvailable(rmlui)
+# RmlUi must use the target above, never a system FreeType.
+set(CMAKE_DISABLE_FIND_PACKAGE_Freetype ON)
+add_subdirectory("${third_party}/RmlUi" "${CMAKE_BINARY_DIR}/third_party/RmlUi" EXCLUDE_FROM_ALL)
+set(backends "${third_party}/RmlUi/Backends")
 
-# RmlUi ships the Vulkan loader, allocator and compiled SPIR-V with this backend.
-set(backends "${rmlui_SOURCE_DIR}/Backends")
-include(Renderer.cmake)
-add_library(nl_gui_backend STATIC "${backends}/RmlUi_Platform_Win32.cpp" "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp")
+if(sdl_host)
+    set(SDL_SHARED OFF)
+    set(SDL_STATIC ON)
+    set(SDL_TEST_LIBRARY OFF)
+    add_subdirectory("${third_party}/SDL" "${CMAKE_BINARY_DIR}/third_party/SDL" EXCLUDE_FROM_ALL)
+    add_library(nl_gui_backend STATIC "${backends}/RmlUi_Platform_SDL.cpp" "${backends}/RmlUi_Renderer_GL3.cpp")
+    target_compile_definitions(nl_gui_backend PUBLIC RMLUI_SDL_VERSION_MAJOR=3 PRIVATE RMLUI_NUM_MSAA_SAMPLES=4)
+    target_link_libraries(nl_gui_backend PUBLIC RmlUi::Core SDL3::SDL3-static)
+else()
+    # RmlUi ships the Vulkan loader, allocator and compiled SPIR-V with this backend.
+    include(Renderer.cmake)
+    add_library(nl_gui_backend STATIC "${backends}/RmlUi_Platform_Win32.cpp" "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp")
+    target_include_directories(nl_gui_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(nl_gui_backend PUBLIC RmlUi::Core imm32)
+endif()
 target_include_directories(nl_gui_backend SYSTEM PUBLIC "${backends}")
-target_include_directories(nl_gui_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(nl_gui_backend PUBLIC RmlUi::Core imm32)
 
-add_library(nl_gui_model STATIC workspace.cpp task.cpp)
+add_library(nl_gui_model STATIC workspace.cpp task.cpp log_text.cpp watch.cpp)
 netherlink_target_defaults(nl_gui_model)
 target_include_directories(nl_gui_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nl_gui_model PUBLIC NetherLink::host_core)
 
-add_library(nl_gui_bridge STATIC bridge.cpp preview.cpp)
+add_library(nl_gui_bridge STATIC bridge.cpp)
 netherlink_target_defaults(nl_gui_bridge)
-target_link_libraries(nl_gui_bridge PUBLIC nl_gui_model PRIVATE NetherLink::cli windowscodecs ole32)
+target_link_libraries(nl_gui_bridge PUBLIC nl_gui_model PRIVATE NetherLink::cli)
+if(APPLE)
+    target_sources(nl_gui_bridge PRIVATE preview_apple.cpp)
+    target_link_libraries(nl_gui_bridge PRIVATE "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO")
+else()
+    target_sources(nl_gui_bridge PRIVATE preview.cpp)
+    target_link_libraries(nl_gui_bridge PRIVATE windowscodecs ole32)
+endif()
 
-enable_language(RC)
-add_executable(nlk_gui WIN32 main.cpp desktop.cpp menus.cpp virtual_list.cpp desktop.rc)
-set_source_files_properties(desktop.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop.ico"
-    COMPILE_DEFINITIONS "NLK_MAJOR=${PROJECT_VERSION_MAJOR};NLK_MINOR=${PROJECT_VERSION_MINOR};NLK_PATCH=${PROJECT_VERSION_PATCH}")
+add_executable(nlk_gui desktop.cpp menus.cpp virtual_list.cpp)
 netherlink_target_defaults(nlk_gui)
 netherlink_embed_text(nlk_gui desktopMarkup "${CMAKE_CURRENT_SOURCE_DIR}/desktop.rml")
 netherlink_embed_text(nlk_gui desktopIcons "${CMAKE_CURRENT_SOURCE_DIR}/icons.png")
-target_link_libraries(nlk_gui PRIVATE nl_gui_backend nl_gui_bridge dwmapi ole32 shell32)
-target_compile_definitions(nlk_gui PRIVATE RMLUI_DISABLE_INCLUDE_WINDOWS UNICODE _UNICODE)
+target_link_libraries(nlk_gui PRIVATE nl_gui_backend nl_gui_bridge)
 set_target_properties(nlk_gui PROPERTIES OUTPUT_NAME nlk-gui RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src/host/cli")
 add_dependencies(nlk_gui nlk)
+if(sdl_host)
+    target_sources(nlk_gui PRIVATE main_sdl.cpp)
+else()
+    target_sources(nlk_gui PRIVATE main.cpp platform_win32.cpp)
+    target_link_libraries(nlk_gui PRIVATE dwmapi ole32 shell32)
+    target_compile_definitions(nlk_gui PRIVATE RMLUI_DISABLE_INCLUDE_WINDOWS)
+endif()
+if(WIN32)
+    enable_language(RC)
+    target_sources(nlk_gui PRIVATE desktop.rc)
+    set_source_files_properties(desktop.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/desktop.ico"
+        COMPILE_DEFINITIONS "NLK_MAJOR=${PROJECT_VERSION_MAJOR};NLK_MINOR=${PROJECT_VERSION_MINOR};NLK_PATCH=${PROJECT_VERSION_PATCH}")
+    target_compile_definitions(nlk_gui PRIVATE UNICODE _UNICODE)
+    if(NOT sdl_host) # the preview host has a console main()
+        set_target_properties(nlk_gui PROPERTIES WIN32_EXECUTABLE ON)
+    endif()
+endif()
+if(APPLE)
+    # NetherLink.app carries its own nlk, which the workbench starts as the daemon.
+    target_sources(nlk_gui PRIVATE chrome_mac.mm)
+    set_source_files_properties(chrome_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(nlk_gui PRIVATE "-framework Cocoa")
+    set_target_properties(nlk_gui PROPERTIES
+        MACOSX_BUNDLE ON
+        OUTPUT_NAME NetherLink
+        OBJCXX_STANDARD 20
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in")
+    add_custom_command(TARGET nlk_gui POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:nlk>" "$<TARGET_FILE_DIR:nlk_gui>/nlk"
+        VERBATIM)
+endif()
 
 # Explicit desktop-only staging; never bundle a local APK or the developer's NLK_HOME.
-install(TARGETS nlk nlk_gui RUNTIME DESTINATION . COMPONENT desktop)
+install(TARGETS nlk nlk_gui RUNTIME DESTINATION . BUNDLE DESTINATION . COMPONENT desktop)
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
     "${PROJECT_SOURCE_DIR}/docs/agents.md" "${PROJECT_SOURCE_DIR}/docs/automation.md"
     DESTINATION . COMPONENT desktop)
 function(desktop_license name path)
     install(FILES "${path}" DESTINATION licenses RENAME "${name}.txt" COMPONENT desktop)
 endfunction()
-desktop_license(RmlUi "${rmlui_SOURCE_DIR}/LICENSE.txt")
-desktop_license(RmlUi-containers "${rmlui_SOURCE_DIR}/Include/RmlUi/Core/Containers/LICENSE.txt")
-desktop_license(VulkanMemoryAllocator "${backends}/RmlUi_Vulkan/LICENSE.txt")
-desktop_license(FreeType "${freetype_SOURCE_DIR}/docs/FTL.TXT")
+desktop_license(RmlUi "${third_party}/RmlUi/LICENSE.txt")
+desktop_license(RmlUi-containers "${third_party}/RmlUi/Include/RmlUi/Core/Containers/LICENSE.txt")
+desktop_license(FreeType "${third_party}/freetype/docs/FTL.TXT")
+if(sdl_host)
+    desktop_license(SDL "${third_party}/SDL/LICENSE.txt")
+else()
+    desktop_license(VulkanMemoryAllocator "${backends}/RmlUi_Vulkan/LICENSE.txt")
+endif()
 desktop_license(zstd "${PROJECT_SOURCE_DIR}/third_party/zstd/LICENSE")
 desktop_license(asio "${NETHERLINK_MCDEVLINK_THIRD_PARTY}/asio/LICENSE_1_0.txt")
 desktop_license(nlohmann-json "${NETHERLINK_MCDEVLINK_THIRD_PARTY}/nlohmann/LICENSE.MIT")

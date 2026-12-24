@@ -1,3 +1,15 @@
 [submodule "external/MCDevLink"]
 	path = external/MCDevLink
 	url = https://github.com/GitHub-Zero123/MCDevLink.git
+[submodule "third_party/SDL"]
+	path = third_party/SDL
+	url = https://github.com/libsdl-org/SDL.git
+	shallow = true
+[submodule "third_party/RmlUi"]
+	path = third_party/RmlUi
+	url = https://github.com/mikke89/RmlUi.git
+	shallow = true
+[submodule "third_party/freetype"]
+	path = third_party/freetype
+	url = https://github.com/freetype/freetype.git
+	shallow = true

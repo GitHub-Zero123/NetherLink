@@ -8,7 +8,7 @@ project(
 )
 
 option(NETHERLINK_BUILD_TESTS "Build NetherLink unit tests" ${PROJECT_IS_TOP_LEVEL})
-option(NETHERLINK_BUILD_GUI "Build the Windows RmlUi/Vulkan desktop workbench" OFF)
+option(NETHERLINK_BUILD_GUI "Build the desktop workbench (Windows and macOS)" OFF)
 option(NETHERLINK_BUILD_SPIKES "Build M0 spike tools" ${PROJECT_IS_TOP_LEVEL})
 option(NETHERLINK_BUILD_DEV_TOOLS "Build tools for developing NetherLink itself" ${PROJECT_IS_TOP_LEVEL})
 option(NETHERLINK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in NetherLink targets" OFF)
@@ -16,6 +16,12 @@ option(NETHERLINK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in Nethe
 # 与 MCDevTool 一致：顶层构建时使用静态 CRT。MCDevLink 不设置 CRT，会继承这里的选择。
 if(PROJECT_IS_TOP_LEVEL AND MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+if(APPLE)
+    # std::stop_token and std::jthread are still behind this flag in Apple's libc++.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-fexperimental-library>")
+    add_link_options(-fexperimental-library)
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -70,8 +76,8 @@ if(NETHERLINK_SIDE STREQUAL "host")
     add_subdirectory(src/host/ui)
     add_subdirectory(src/host/cli)
     if(NETHERLINK_BUILD_GUI)
-        if(NOT WIN32)
-            message(FATAL_ERROR "The NetherLink desktop workbench currently requires Windows")
+        if(NOT WIN32 AND NOT APPLE)
+            message(FATAL_ERROR "The NetherLink desktop workbench supports Windows and macOS")
         endif()
         add_subdirectory(src/host/gui)
     endif()
