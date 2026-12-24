@@ -5,7 +5,7 @@
     python3 tools/release/package.py [--macos-binary <nlk>] [--output-dir dist]
 
 macOS 上默认使用 macos-release 预设；只打包 nlk、文档与许可证，无需 Android SDK。
-Windows 包内：nlk.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
+Windows 包内：nlk.exe 和桌面工作台 nlk-gui.exe（Release，静态 CRT，不需要 VC 运行库）、NetherLink-<版本>.apk（release：R8 压缩、发布密钥签名）、
 使用教程.md、AI使用说明.md（与 nlk guide 相同）、更新日志.md、游戏自动化文档、licenses/（第三方许可证）。
 旁边生成 SHA256SUMS.txt。
 
@@ -62,8 +62,8 @@ def android_sdk():
     return sdk
 
 
-def build_nlk(vcvars):
-    steps = 'cmake --preset x64-msvc-release && cmake --build --preset x64-msvc-release --target nlk'
+def build_host(vcvars):
+    steps = 'cmake --preset x64-msvc-release && cmake --build --preset x64-msvc-release --target nlk nlk_gui'
     if vcvars:
         run('call "%s" >nul && %s' % (vcvars, steps), shell=True)
     elif shutil.which('cl'):
@@ -76,7 +76,9 @@ def build_apk(java_home):
     env = dict(os.environ)
     if java_home:
         env['JAVA_HOME'] = java_home
-    run(['cmd', '/c', 'gradlew.bat', ':app:assembleRelease'], cwd=os.path.join(ROOT, 'android'), env=env)
+    android = os.path.join(ROOT, 'android')
+    # 用完整路径：有的环境不从当前目录查找可执行文件（NoDefaultCurrentDirectoryInExePath）。
+    run(['cmd', '/c', os.path.join(android, 'gradlew.bat'), ':app:assembleRelease'], cwd=android, env=env)
 
 
 def signer_of(apk):
@@ -112,7 +114,7 @@ def macos_arch(binary):
     fail('expected a single-architecture arm64 or x86_64 Mach-O executable: ' + str(binary))
 
 
-def release_files(ver, nlk, apk=None):
+def release_files(ver, nlk, apk=None, gui=None):
     # 包内路径是白名单，不遍历构建目录、文档目录或上次解压留下的文件。
     files = {
         '使用教程.md': os.path.join(ROOT, 'docs', '使用教程.md' if apk else 'macos.md'),
@@ -128,6 +130,12 @@ def release_files(ver, nlk, apk=None):
         files['nlk.exe'] = nlk
         files['NetherLink-%s.apk' % ver] = apk
         files['licenses/zxing-Apache-2.0.txt'] = os.path.join(ROOT, 'third_party', 'licenses', 'Apache-2.0.txt')
+        files['nlk-gui.exe'] = gui
+        rmlui = os.path.join(ROOT, 'third_party', 'RmlUi')
+        files['licenses/RmlUi.txt'] = os.path.join(rmlui, 'LICENSE.txt')
+        files['licenses/RmlUi-containers.txt'] = os.path.join(rmlui, 'Include', 'RmlUi', 'Core', 'Containers', 'LICENSE.txt')
+        files['licenses/VulkanMemoryAllocator.txt'] = os.path.join(rmlui, 'Backends', 'RmlUi_Vulkan', 'LICENSE.txt')
+        files['licenses/FreeType.txt'] = os.path.join(ROOT, 'third_party', 'freetype', 'docs', 'FTL.TXT')
     else:
         files['nlk'] = nlk
     return files
@@ -170,7 +178,7 @@ def main():
 
     ver = version()
     dist = os.path.join(ROOT, 'dist')
-    apk = None
+    apk = gui = None
     debug_signed = False
     if sys.platform == 'darwin' or args.macos_binary:
         if not args.macos_binary and not args.skip_build:
@@ -184,11 +192,12 @@ def main():
         products = ['nlk']
     else:
         if not args.skip_build:
-            build_nlk(args.vcvars)
+            build_host(args.vcvars)
             build_apk(args.java_home)
-        nlk = os.path.join(ROOT, 'build', 'x64-msvc-release', 'src', 'host', 'cli', 'nlk.exe')
+        built = os.path.join(ROOT, 'build', 'x64-msvc-release', 'src', 'host', 'cli')
+        nlk, gui = os.path.join(built, 'nlk.exe'), os.path.join(built, 'nlk-gui.exe')
         apk = os.path.join(ROOT, 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
-        for path in (nlk, apk):
+        for path in (nlk, gui, apk):
             if not os.path.isfile(path):
                 fail('missing build output: ' + path)
         dn, cert = signer_of(apk)
@@ -197,12 +206,12 @@ def main():
             fail('the release APK is signed with the debug key (%s). Configure android/keystore.properties '
                  '(see android/app/build.gradle.kts), or pass --allow-debug-signing for a test build' % dn)
         target = 'win64-debugsigned' if debug_signed else 'win64'
-        products = ['nlk.exe', 'NetherLink-%s.apk' % ver]
+        products = ['nlk.exe', 'nlk-gui.exe', 'NetherLink-%s.apk' % ver]
 
     name = 'NetherLink-%s-%s' % (ver, target)
     dist = os.path.abspath(args.output_dir or dist)
     stage = os.path.join(dist, name)
-    archive = package_files(dist, name, release_files(ver, nlk, apk))
+    archive = package_files(dist, name, release_files(ver, nlk, apk, gui))
 
     sums = os.path.join(dist, 'SHA256SUMS.txt')
     with open(sums, 'w', encoding='utf-8') as f:

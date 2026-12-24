@@ -100,7 +100,7 @@ cd ..
 python tools/release/package.py --output-dir dist/optimized
 ```
 
-省略 `--output-dir` 时输出到 `dist`。发布密钥在本机的 `android/keystore.properties` 或环境变量中配置，不能进入仓库或压缩包。打包脚本只构建 `nlk` 和 `:app:assembleRelease`，按清单收录程序、APK、文档、选关示例和许可证，不递归收录输出目录。
+省略 `--output-dir` 时输出到 `dist`。发布密钥在本机的 `android/keystore.properties` 或环境变量中配置，不能进入仓库或压缩包。Windows 上打包脚本只构建 `nlk`、`nlk_gui` 和 `:app:assembleRelease`（需要上面的子模块），按清单收录命令行、桌面工作台、APK、文档、选关示例和许可证，不递归收录输出目录。
 
 - Windows 的 `x64-msvc-release` 预设对 C++ 使用 `/O1 /Ob1 /Gw`，保留静态 CRT。zstd 的 C 代码仍使用 `/O2`。PC 只链接 fast/dfast 压缩端，Android 只链接解压端；调整同步压缩等级或升级 zstd 时需复核策略表。
 - 扫码 dex 由 R8 独立裁剪，只保留二维码解码路径。修改时应验证实际发布 dex，而非只测试未裁剪的 Java 类。用 JDK 17 将 `tests/ScannerDexSmoke.java` 编译到空目录并用 Android Build Tools 的 D8 转为 `smoke.jar`。从 APK 提取 `assets/scanner/classes.dex` 为 `scanner.dex`，将两者放到测试模拟器的 `/data/local/tmp/nlqr/` 并设为只读，运行：

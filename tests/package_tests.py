@@ -25,16 +25,18 @@ class ReleasePackageTests(unittest.TestCase):
                     self.assertEqual((info.external_attr >> 16) & 0o777, 0o755)
                     self.assertEqual(z.read(info), binary.read_bytes())
                     self.assertFalse(any(p.endswith(('.exe', '.apk')) for p in z.namelist()))
+                    self.assertFalse(any('RmlUi' in p or 'FreeType' in p for p in z.namelist()))
                     self.assertEqual(z.read('使用教程.md'),
                                      (Path(package.ROOT) / 'docs/macos.md').read_bytes())
 
     def test_only_declared_files_ship(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            exe, apk = root / 'nlk.exe', root / 'app-release.apk'
+            exe, gui, apk = root / 'nlk.exe', root / 'nlk-gui.exe', root / 'app-release.apk'
             exe.write_bytes(b'cli')
+            gui.write_bytes(b'gui')
             apk.write_bytes(b'apk')
-            files = package.release_files('0.0.0', exe, apk)
+            files = package.release_files('0.0.0', exe, apk, gui)
             name = 'NetherLink-0.0.0-win64'
             stage = root / name
             stage.mkdir()
@@ -47,6 +49,8 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertCountEqual(z.namelist(), list(files))
                 self.assertFalse(any(p.startswith(name + '/') for p in z.namelist()))
                 self.assertEqual(z.read('nlk.exe'), b'cli')
+                self.assertEqual(z.read('nlk-gui.exe'), b'gui')
+                self.assertIn('licenses/RmlUi.txt', z.namelist())
                 self.assertEqual(z.read('NetherLink-0.0.0.apk'), b'apk')
                 self.assertIn('licenses/zstd-LICENSE.txt', z.namelist())
                 self.assertIn('licenses/zxing-Apache-2.0.txt', z.namelist())
