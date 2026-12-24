@@ -76,7 +76,8 @@ namespace nl::gui {
             "wait",
             "click",
             "execute",
-            "worldsRemove"
+            "worldsRemove",
+            "sample"
         };
         constexpr std::int64_t kWeek = 7LL * 24 * 60 * 60 * 1000;
         std::int64_t           nowMillis() {
@@ -242,11 +243,12 @@ namespace nl::gui {
             dismissAt_ = Rml::GetSystemInterface()->GetElapsedTime() + 6;
             if (visible_) platform_.startTimer(Timer::Progress, 500);
         }
+        if (sampling_ && visible_) platform_.startTimer(Timer::Progress, 250);
     }
     void Desktop::dismissTask() {
         if (dismissAt_ <= 0 || task_.running || Rml::GetSystemInterface()->GetElapsedTime() < dismissAt_) return;
         dismissAt_ = 0;
-        platform_.stopTimer(Timer::Progress);
+        if (!sampling_) platform_.stopTimer(Timer::Progress);
         // Someone reading the detail keeps the bar.
         if (!(taskShown_ && !el("results")->IsClassSet("hidden"))) show("task", false);
     }
@@ -377,7 +379,7 @@ namespace nl::gui {
         page_ = n;
         for (int i = 0; i < 6; ++i) {
             show("page" + std::to_string(i), i == n);
-            if (i != 3) show("tools" + std::to_string(i), i == n);
+            show("tools" + std::to_string(i), i == n);
             el("tab" + std::to_string(i))->SetClass("active", i == n);
         }
         static constexpr const char* titles[] = {"日志", "UI 调试", "代码执行", "性能调试", "运行记录", "存档"};
@@ -387,7 +389,7 @@ namespace nl::gui {
         show("results", false);
         closeRecord();
         if (n == 1) treeDirty_ = propsDirty_ = true;
-        if (n == 3) stats();
+        if (n == 3) perfDirty_ = fpsDirty_ = true;
         if (n == 5) {
             renderWorlds();
             loadWorlds();
@@ -467,6 +469,7 @@ namespace nl::gui {
         picked_.clear();
         renderWorlds();
         resetInspector();
+        resetPerf();
         live_ = wantLive_ && !target().empty();
         schedule();
         show("results", false);
@@ -504,11 +507,13 @@ namespace nl::gui {
         text("liveLabel", live_ ? "实时读取" : "已暂停");
         if (visible_ && live_ && page_ == 0 && !editing_ && bridge_ && !bridge_->busy())
             platform_.startTimer(Timer::Live, 850);
+        if (watchingFps()) platform_.startTimer(Timer::Live, 1000);
     }
     void Desktop::visible(bool showWindow) {
         visible_ = showWindow;
         if (!showWindow) platform_.stopTimer(Timer::Progress);
         else if (task_.running) platform_.startTimer(Timer::Progress, 40);
+        else if (sampling_) platform_.startTimer(Timer::Progress, 250);
         else if (dismissAt_ > 0) platform_.startTimer(Timer::Progress, 500);
         if (showWindow && page_ == 0 && pull_) readLogs();
         schedule();
@@ -516,6 +521,11 @@ namespace nl::gui {
     void Desktop::tick() {
         platform_.stopTimer(Timer::Live);
         if (live_ && page_ == 0 && visible_ && !editing_) readLogs();
+        if (watchingFps()) request({"fps"});
+    }
+    // Frame rate is read only while someone is looking at it.
+    bool Desktop::watchingFps() const {
+        return visible_ && page_ == 3 && !editing_ && bridge_ && !bridge_->busy() && !world().empty();
     }
     void Desktop::readLogs() {
         if (target().empty()) {
@@ -597,31 +607,6 @@ namespace nl::gui {
         cmd += "    [" + id.substr(0, 8) + "]";
         runs_.data.append({timeOf(event.value("time", std::int64_t{})), status, actor, std::move(cmd)});
     }
-    void Desktop::stats() {
-        bool first = true;
-        auto row   = [&](const std::string& key, const std::string& value) {
-            const std::string kind = std::exchange(first, false) ? "stat first" : "stat";
-            return "<div class='" + kind + "'><div class='k'>" + esc(key) + "</div><div class='v'>" + value
-                 + "</div></div>";
-        };
-        std::string html = "<div class='stat-title'>尚无游戏性能采样</div><div "
-                           "class='dim'>以下是桌面端自身的计数，不代表手机帧率。</div>"
-                           "<div class='stat-group'>";
-        html += row("界面帧数", std::to_string(frames_));
-        for (auto* list : {&logs_, &runs_}) {
-            html +=
-                row(list == &logs_ ? "日志" : "运行记录",
-                    std::to_string(list->data.size()) + " 条 / " + std::to_string(list->views()) + " 行视图");
-        }
-        html += "</div>";
-        if (!timings_.empty()) {
-            html  += "<div class='stat-group'>";
-            first  = true;
-            for (auto& [key, ms] : timings_) html += row(key, std::to_string(int(ms)) + " ms");
-            html += "</div>";
-        }
-        el("stats")->SetInnerRML(html);
-    }
     void Desktop::request(Args args) {
         if (!bridge_) throw std::runtime_error("当前无法连接 daemon");
         const bool local = args.front() == "pair" || args.front() == "devices";
@@ -631,11 +616,12 @@ namespace nl::gui {
             if (!bridge_->submit(args, local ? "" : device_)) throw std::runtime_error("已有命令执行中，请稍后再试");
             quietInFlight_ = true;
             listingWorlds_ = listing;
-            notice("");
+            if (args.front() != "fps") notice(""); // a poll must not wipe a message every second
         } else {
             if (task_.running) throw std::runtime_error("上一个操作还在执行");
             const bool tree = args.front() == "ui";
-            beginTask(taskTitle(args), "执行中…", tree);
+            // Both pages show their own progress.
+            beginTask(taskTitle(args), "执行中…", tree || args.front() == "profile");
             if (tree) text("nodeInfo", "读取中…");
             send(std::move(args));
         }
@@ -729,17 +715,17 @@ namespace nl::gui {
             }
             return;
         }
-        if (r.command != "logs") {
-            timings_.emplace_back(r.command, r.milliseconds);
-            if (timings_.size() > 6) timings_.pop_front();
-            if (page_ == 3) stats();
-        }
         if (listing) {
             if (r.code == 0) showWorlds(r.payload.at("data"));
             else notice(describe(r.command, r.code, r.payload).summary);
             return;
         }
         if (quiet) {
+            // A reading that fails (the game is loading, or gone) just leaves a gap.
+            if (r.command == "fps") {
+                if (r.code == 0) addFps(r.payload.at("data").value("fps", 0.0));
+                return;
+            }
             if (r.code != 0) {
                 if (r.command == "logs") live_ = false;
                 notice(describe(r.command, r.code, r.payload).summary);
@@ -793,6 +779,7 @@ namespace nl::gui {
             }
         }
         finishTask(describe(r.command, r.code, r.payload), dump(r.payload));
+        if (r.command == "profile") profileResult(r);
         // Show what the game printed while handling the operation.
         const bool ran = r.command == "sync" || r.command == "launch" || r.command == "reload" || r.command == "exec"
                       || r.command == "test";
@@ -836,11 +823,21 @@ namespace nl::gui {
             std::error_code failed;
             const auto      root = std::filesystem::weakly_canonical(pathFromUtf8(dir.path), failed);
             if (failed || root.empty()) continue;
-            const auto file = std::filesystem::weakly_canonical(root / pathFromUtf8(name), failed);
-            if (failed || !std::filesystem::is_regular_file(file, failed)) continue;
-            // The name comes from the device: ".." or an absolute path must not leave the Mod directory.
-            const auto inside = file.lexically_relative(root);
-            if (!inside.empty() && *inside.begin() != "..") return file;
+            // The name starts at a script folder, which usually sits in a pack folder below the
+            // directory the user added (mods/BP/<ScriptFolder>/...).
+            std::vector<std::filesystem::path> bases{root};
+            for (std::size_t i = 0; i < bases.size() && bases.size() < 64; ++i) {
+                if (std::distance(bases[i].begin(), bases[i].end()) - std::distance(root.begin(), root.end()) >= 2) continue;
+                for (std::filesystem::directory_iterator it(bases[i], failed), end; !failed && it != end; it.increment(failed))
+                    if (it->is_directory(failed) && bases.size() < 64) bases.push_back(it->path());
+            }
+            for (const auto& base : bases) {
+                const auto file = std::filesystem::weakly_canonical(base / pathFromUtf8(name), failed);
+                if (failed || !std::filesystem::is_regular_file(file, failed)) continue;
+                // The name comes from the device: ".." or an absolute path must not leave the Mod directory.
+                const auto inside = file.lexically_relative(root);
+                if (!inside.empty() && *inside.begin() != "..") return file;
+            }
         }
         return {};
     }
@@ -1100,6 +1097,7 @@ namespace nl::gui {
         if (task_.running
             && std::find(std::begin(kCommandButtons), std::end(kCommandButtons), id) != std::end(kCommandButtons))
             return;
+        if (perfAction(id)) return;
         if (id.starts_with("menuItem")) {
             const auto i = index(8);
             if (i >= menuItems_.size()) return;
@@ -1357,6 +1355,7 @@ namespace nl::gui {
         if (page_ == 1 && (click || event.GetType() == "mousemove")
             && pointAt(node, event.GetParameter<float>("mouse_x", 0), event.GetParameter<float>("mouse_y", 0), click))
             return;
+        if (page_ == 3 && click && pickProfileRow(node)) return;
         if (event.GetType() == "mousemove") return;
         if (event.GetType() == "mousescroll") {
             // Shift turns the wheel sideways in the control tree.
@@ -1582,7 +1581,6 @@ namespace nl::gui {
     }
     void Desktop::update(float dpi) {
         dpi_ = dpi;
-        ++frames_;
         if (maximized_ != platform_.maximized()) {
             maximized_ = !maximized_;
             el("maxIcon")->SetAttribute("sprite", maximized_ ? "restore" : "maximize");
@@ -1635,6 +1633,19 @@ namespace nl::gui {
         context_.Update();
         if ((page_ == 0 && logs_.sync(dpi)) || (page_ == 4 && runs_.sync(dpi))) context_.Update();
         if (page_ == 1) syncInspector();
+        if (sampling_ && Rml::GetSystemInterface()->GetElapsedTime() >= sampleEnd_) {
+            try {
+                stopSample();
+            } catch (const std::exception& e) {
+                sampling_ = false;
+                notice(e.what());
+            }
+        }
+        if (page_ == 3) {
+            syncFps();
+            syncProfile();
+            context_.Update();
+        }
         dismissTask();
         hint();
     }

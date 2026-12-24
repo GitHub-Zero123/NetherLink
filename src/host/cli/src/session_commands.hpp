@@ -23,6 +23,8 @@ struct SessionHandlers {
     CommandHandler world;
     CommandHandler shot;
     CommandHandler test;
+    CommandHandler profile;
+    CommandHandler fps;
     HumanFormatter humanStatus;
     HumanFormatter humanExec;
     HumanFormatter humanLogs;
@@ -33,6 +35,8 @@ struct SessionHandlers {
     HumanFormatter humanTest;
     HumanFormatter humanUsb;
     HumanFormatter humanPair;
+    HumanFormatter humanProfile;
+    HumanFormatter humanFps;
 };
 
 [[nodiscard]] SessionHandlers sessionHandlers();

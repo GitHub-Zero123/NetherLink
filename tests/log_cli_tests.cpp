@@ -196,10 +196,69 @@ void testEchoedResults() {
     io.call([&] { link->stop(); return 0; });
     io.stop();
 }
+// The profile commands are two script executions; the phone's answers are what gets reported.
+void testProfile() {
+    nl::test::DaemonFixture daemon(NETHERLINK_VERSION);
+    nl::test::IoThread io;
+    auto registry = nl::link::makeDefaultTransportRegistry(io.io());
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    std::vector<std::string> ran;
+    bool running = false;
+    (*methods)["agent.status"] = [](const json&, const nl::link::RpcReply& reply) { reply(json::object()); };
+    (*methods)["game.exec"] = [&](const json& params, const nl::link::RpcReply& reply) {
+        const auto code = params.value("code", "");
+        ran.push_back(params.value("side", "") + (code.find("_nl_profile_start(") != std::string::npos ? " start"
+                                                  : code.find("_nl_profile_stop(") != std::string::npos ? " stop" : " other"));
+        json value = 58.5;
+        if (ran.back().ends_with("start")) {
+            running = true;
+            value   = {{"started", true}};
+        } else if (ran.back().ends_with("stop")) {
+            value = running ? json{{"side", "server"}, {"seconds", 1.0}, {"calls", 3},
+                                   {"rows", json::array({{{"file", "Mod/a.py"}, {"line", 4}, {"name", "onTick"}, {"calls", 3},
+                                                          {"own_ms", 1.5}, {"total_ms", 2.0}}})}}
+                            : json();
+            running = false;
+        }
+        reply(json{{"value", value}, {"exception", nullptr}});
+    };
+    nl::agent::PcLinkOptions options;
+    options.endpoints = {daemon.endpoint};
+    options.token = "phone-token";
+    options.deviceId = "phone0000000000001";
+    options.deviceName = "Test Phone";
+    auto link = nl::agent::PcLink::create(io.io(), registry, options, methods);
+    io.call([&] { link->start(); return 0; });
+    CHECK(daemon.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}).ok);
+    const nl::cli::Environment env{[&](std::string_view name) -> std::optional<std::string> {
+        const auto path = daemon.home.u8string();
+        return name == "NLK_HOME" ? std::optional(std::string(path.begin(), path.end())) : std::nullopt;
+    }};
+    const auto run = [&](std::vector<std::string> args, json& out) {
+        std::ostringstream stdoutText, err;
+        const auto         code = nl::cli::run(args, stdoutText, err, env);
+        out = json::parse(stdoutText.str());
+        return code;
+    };
+    json out;
+    CHECK(run({"profile", "--side", "server", "--seconds", "1", "--json"}, out) == 0);
+    CHECK(out["data"]["rows"][0]["name"] == "onTick");
+    CHECK(ran == std::vector<std::string>({"server start", "server stop"}));
+    // Nothing is running any more: say how to start instead of returning nothing.
+    CHECK(run({"profile", "stop", "--json"}, out) == 2);
+    CHECK(run({"fps", "--json"}, out) == 0);
+    CHECK(out["data"]["fps"] == 58.5 && !out["data"].contains("samples"));
+    CHECK(run({"fps", "--seconds", "1", "--json"}, out) == 0);
+    CHECK(out["data"]["samples"].size() == 2 && out["data"]["average"] == 58.5 && out["data"]["min"] == 58.5);
+    CHECK(run({"profile", "--seconds", "0", "--json"}, out) == 2);
+    io.call([&] { link->stop(); return 0; });
+    io.stop();
+}
 } // namespace
 
 int main() {
     testEchoedResults();
+    testProfile();
     testRemoveWorlds();
     testLogs();
     return nl::test::finish("log_cli_tests");

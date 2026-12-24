@@ -254,6 +254,29 @@ std::vector<CommandSpec> buildCommands() {
          session.exec,
          session.humanExec}
     );
+    list.push_back(
+        {"profile",
+         "Time the Python functions the game runs: sample for a while and list the costliest (only your mods by default)",
+         {valued("side", "side", "Which thread to sample (default client)", {"client", "server"}),
+          valued("seconds", "n", "How long to sample (default 10); with start, when to give up (default 60)"),
+          valued("top", "n", "Functions to report, 1-500 (default 20)"),
+          valued("sort", "order", "own time (default), total time including callees, or call count", {"own", "total", "calls"}),
+          flag("all", "Include the game's own scripts, not just your mods")},
+         {positional("action", "run (default) samples and reports; start and stop bracket what you do yourself", false,
+                     {"run", "start", "stop"})},
+         "M2",
+         session.profile,
+         session.humanProfile}
+    );
+    list.push_back(
+        {"fps",
+         "Read the frame rate of the running game, once or every second for a while",
+         {valued("seconds", "n", "Keep reading this long and report the average and lowest (default 0: once)")},
+         {},
+         "M2",
+         session.fps,
+         session.humanFps}
+    );
     {
         auto module       = valued("module", "name", "python only: reload just this module (repeatable); default: every loaded module whose file changed");
         module.repeatable = true;

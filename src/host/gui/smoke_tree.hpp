@@ -161,4 +161,79 @@ namespace nl::gui::smoke {
         click(row(1));
     }
 
+    // A sample as the CLI reports it: starting, then the rows.
+    template <class Frame>
+    void checkPerf(Desktop& desktop, Rml::Context& context, Rml::ElementDocument& doc, float scale, Frame frame) {
+        auto element = [&](const char* id) { return doc.GetElementById(id); };
+        auto require = [](bool ok, const char* what) {
+            if (!ok) throw std::runtime_error(what);
+        };
+        auto click = [&](Rml::Element* target) {
+            const auto at = target->GetAbsoluteOffset(Rml::BoxArea::Border);
+            context.ProcessMouseMove(
+                static_cast<int>(at.x + target->GetOffsetWidth() / 2), static_cast<int>(at.y + target->GetOffsetHeight() / 2), 0
+            );
+            context.ProcessMouseButtonDown(0, 0);
+            context.ProcessMouseButtonUp(0, 0);
+            desktop.dispatch();
+            frame();
+        };
+        desktop.action("tab3");
+        frame();
+        for (int i = 0; i < 90; ++i) {
+            Reply reading;
+            reading.command = "fps";
+            reading.payload = {{"data", {{"fps", i % 17 == 0 ? 18.0 : 58.0}}}};
+            desktop.result(std::move(reading));
+        }
+        Reply started;
+        started.command = "profile";
+        started.payload = {{"data", {{"started", true}, {"side", "client"}}}};
+        desktop.beginTask("开始性能采样", "执行中…", true);
+        desktop.result(std::move(started));
+        frame();
+        require(element("sample")->GetInnerRML() != "开始采样", "Sampling does not show a way to stop");
+
+        Json rows = Json::array();
+        for (int i = 0; i < 300; ++i)
+            rows.push_back(
+                {{"file", i % 3 ? "ShopMod/features/shop/Client.py" : "mod/common/system/eventBus.py"},
+                 {"line", 10 + i},
+                 {"name", "function_" + std::to_string(i)},
+                 {"calls", 1000 - i},
+                 {"own_ms", 90.0 / (i + 1)},
+                 {"total_ms", 120.0 / (i + 1)},
+                 {"mod", i % 3 != 0},
+                 {"callers", Json::array({{{"file", "ShopMod/main.py"}, {"line", 3}, {"name", "onTick"}, {"calls", 7}}})}}
+            );
+        Reply done;
+        done.command = "profile";
+        done.payload = {
+            {"data",
+             {{"side", "client"}, {"seconds", 10.0}, {"calls", 240000}, {"python_ms", 3200.0}, {"mod_ms", 1200.0},
+              {"mods", {"ShopMod"}}, {"rows", rows}}}
+        };
+        desktop.beginTask("读取采样结果", "执行中…", true);
+        desktop.result(std::move(done));
+        frame();
+        frame();
+        require(
+            !element("task")->IsVisible(true) && !element("results")->IsVisible(true),
+            "A finished sample opened a panel over the table"
+        );
+        auto* track = element("perfList")->GetFirstChild();
+        require(track->GetNumChildren() < 80, "The function table is not pooled");
+        auto* first = track->GetChild(0);
+        require(first->GetClientHeight() >= 18 * scale, "Function rows are squeezed");
+        require(
+            first->GetChild(4)->GetInnerRML() == "function_1", "Only the user's mods should show, costliest first"
+        );
+        click(first);
+        require(!element("perfDetail")->IsClassSet("hidden"), "Picking a function shows nothing");
+        click(element("sort:calls"));
+        click(element("modOnly"));
+        require(track->GetChild(0)->GetChild(4)->GetInnerRML() == "function_0", "Showing everything did not add the engine");
+        click(element("modOnly"));
+    }
+
 } // namespace nl::gui::smoke

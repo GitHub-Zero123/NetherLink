@@ -2,6 +2,7 @@
 // 每个命令都是一次性的：经本机控制通道问 daemon，阻塞到完成或超时，输出一个 JSON。
 
 #include "session_commands.hpp"
+#include "profile.hpp"
 #include "automation.hpp"
 
 #include "daemon_client.hpp"
@@ -27,6 +28,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace nl::cli {
 
@@ -1849,6 +1851,96 @@ void humanExec(const json& data, std::ostream& out) {
     }
 }
 
+// Runs one of the profiling scripts and hands back the value it left.
+Result<CommandOutcome> runScript(const ParsedArgs& args, DaemonConnection& daemon, const std::string& side, const std::string& code) {
+    const auto response = deviceCall(daemon, deviceArg(args), "game.exec",
+                                     {{"side", side}, {"code", code}, {"timeout_ms", 30'000}}, 35s);
+    if (!response.ok) {
+        if (wantsPairing(response)) {
+            return needsPairing(daemon, "nlk " + args.command);
+        }
+        auto failure = failed(response);
+        if (failure.failure->code == ErrorCode::game_not_running) {
+            failure.details.then = "nlk launch --reuse";
+        }
+        return failure;
+    }
+    if (const auto exception = response.result.value("exception", json()); !exception.is_null()) {
+        return makeError(ErrorCode::internal_error, "The script failed in the game: " + exception.value("traceback", ""));
+    }
+    CommandOutcome outcome;
+    outcome.data = response.result.value("value", json());
+    return outcome;
+}
+
+Result<CommandOutcome> runProfile(const ParsedArgs& args, Context& context) {
+    const auto action = args.positionals.empty() ? std::string("run") : args.positionals.front();
+    const auto side   = args.value("side").value_or("client");
+    const auto order  = args.value("sort").value_or("own");
+    auto       seconds = integerArg(args, "seconds", action == "start" ? 60 : 10);
+    auto       top     = integerArg(args, "top", 20);
+    if (!seconds || seconds.value() < 1 || seconds.value() > 600) {
+        return makeError(ErrorCode::invalid_argument, "--seconds must be between 1 and 600");
+    }
+    if (!top || top.value() < 1 || top.value() > 500) {
+        return makeError(ErrorCode::invalid_argument, "--top must be between 1 and 500");
+    }
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    if (action != "stop") {
+        // The script's own timer is only the guard for a caller that never comes back.
+        const auto guard   = static_cast<int>(seconds.value()) + (action == "run" ? 15 : 0);
+        auto       started = runScript(args, daemon.value(), side, profileStartScript(side, guard));
+        if (!started || started.value().failure || action == "start") {
+            return started;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(seconds.value()));
+    }
+    auto stopped = runScript(args, daemon.value(), side,
+                             profileStopScript(side, static_cast<int>(top.value()), args.has("all"), order));
+    if (stopped && !stopped.value().failure && stopped.value().data.is_null()) {
+        return makeError(ErrorCode::invalid_argument,
+                         "No profile is running on the " + side + "; start one with `nlk profile start`");
+    }
+    return stopped;
+}
+
+Result<CommandOutcome> runFps(const ParsedArgs& args, Context& context) {
+    auto seconds = integerArg(args, "seconds", 0);
+    if (!seconds || seconds.value() < 0 || seconds.value() > 600) {
+        return makeError(ErrorCode::invalid_argument, "--seconds must be between 0 and 600");
+    }
+    auto daemon = ensureDaemon(context);
+    if (!daemon) {
+        return std::move(daemon).error();
+    }
+    // One reading now; with --seconds, one more every second.
+    json   samples = json::array();
+    double sum = 0, lowest = 0;
+    for (std::int64_t i = 0;; ++i) {
+        auto outcome = runScript(args, daemon.value(), "client", fpsScript());
+        if (!outcome || outcome.value().failure) {
+            return outcome;
+        }
+        const auto fps = outcome.value().data.is_number() ? outcome.value().data.get<double>() : 0.0;
+        samples.push_back(fps);
+        sum    += fps;
+        lowest  = i == 0 ? fps : std::min(lowest, fps);
+        if (i >= seconds.value()) {
+            outcome.value().data = json{{"fps", fps}};
+            if (seconds.value() > 0) {
+                outcome.value().data["average"] = sum / static_cast<double>(samples.size());
+                outcome.value().data["min"]     = lowest;
+                outcome.value().data["samples"] = std::move(samples);
+            }
+            return outcome;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+}
+
 Result<CommandOutcome> runLogs(const ParsedArgs& args, Context& context) {
     auto timeout = timeoutArg(args, 30);
     if (!timeout) {
@@ -1988,6 +2080,10 @@ SessionHandlers sessionHandlers() {
     handlers.wait    = runWait;
     handlers.status  = runStatus;
     handlers.exec    = runExec;
+    handlers.profile = runProfile;
+    handlers.fps     = runFps;
+    handlers.humanProfile = humanProfile;
+    handlers.humanFps     = humanFps;
     handlers.automation = runAutomation;
     handlers.logs    = runLogs;
     handlers.call    = runCall;

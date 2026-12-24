@@ -562,6 +562,10 @@ namespace {
                     shoot("inspector");
                 }
                 if (tab == 2) shoot("code");
+                if (tab == 3) {
+                    nl::gui::smoke::checkPerf(*desktop, *context, *document, scale, [&] { frame(); });
+                    shoot("perf");
+                }
             }
             {
                 // The worlds page, filled by a reply as the phone would send it.

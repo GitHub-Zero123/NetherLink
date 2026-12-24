@@ -724,6 +724,9 @@ namespace {
                     [&] { w.draw(); }
                 );
             }
+            nl::gui::smoke::checkPerf(
+                *w.desktop, *w.context, *doc, GetDpiForWindow(w.handle) / 96.f, [&] { w.draw(); }
+            );
             click("tab2");
             if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
             click("tab0");

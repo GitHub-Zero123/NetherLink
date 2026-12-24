@@ -68,10 +68,21 @@ namespace nl::gui {
         bool                                             pull_  = false;
         Args                                             treeArgs_, pendingSync_;
         std::string                                      syncTarget_;
-        std::deque<std::pair<std::string, double>>       timings_;
-        std::size_t                                      frames_ = 0;
         std::size_t                                      unseen_ = 0;
         std::string                                      activityId_;
+        // The performance page: frame rate readings and one sample of the game's Python functions.
+        struct PerfRow {
+            Rml::Element* element = nullptr;
+            std::size_t   row     = static_cast<std::size_t>(-1);
+        };
+        Json                     profile_;
+        std::vector<std::size_t> perfRows_;
+        std::vector<PerfRow>     perfViews_;
+        std::deque<std::pair<float, bool>> fps_; // reading, taken while sampling
+        std::string              perfSort_ = "own", sampleSide_;
+        int                      perfPicked_ = -1, sampleSeconds_ = 10;
+        double                   sampleEnd_ = 0, perfMost_ = 0;
+        bool sampling_ = false, stopping_ = false, modOnly_ = true, perfDirty_ = true, fpsDirty_ = true;
         // The UI debugger. Its rows are a small pool over the tree, like the log list.
         struct TreeRow {
             Rml::Element* element = nullptr;
@@ -182,7 +193,18 @@ namespace nl::gui {
         void                  readLogs();
         void                  appendLogs(const Json& data);
         void                  history(const Json& event);
-        void                  stats();
+        void                  resetPerf();
+        void                  sample();
+        void                  stopSample();
+        void                  profileResult(const Reply& r);
+        void                  sortProfile();
+        void                  addFps(double fps);
+        void                  syncFps();
+        void                  syncProfile();
+        void                  summarize();
+        bool                  pickProfileRow(Rml::Element* target);
+        bool                  perfAction(const std::string& id);
+        bool                  watchingFps() const;
         void                  request(Args args);
         enum class Mode { Direct, Preview, ConfirmPreview };
         void operate(const std::string& op, Mode mode);

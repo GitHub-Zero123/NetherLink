@@ -160,7 +160,7 @@ namespace nl::gui {
         }
     } // namespace
 
-    bool quietCommand(const std::string& command) { return command == "logs" || command == "devices"; }
+    bool quietCommand(const std::string& command) { return command == "logs" || command == "devices" || command == "fps"; }
 
     std::string taskTitle(const Args& args) {
         if (args.empty()) return {};
@@ -182,6 +182,7 @@ namespace nl::gui {
             if (second == "wait") return "等待控件";
             return "检查控件";
         }
+        if (command == "profile") return second == "start" ? "开始性能采样" : "读取采样结果";
         if (command == "launch") return "启动存档";
         if (command == "stop") return "停止游戏";
         if (command == "shot") return "游戏截图";
@@ -275,6 +276,8 @@ namespace nl::gui {
                     (flag(world, "in_use") ? "* " : "  ") + str(world, "id") + "   " + str(world, "name")
                 );
             report.open = true;
+        } else if (command == "profile") {
+            report.summary = "完成"; // the performance page shows the numbers
         } else {
             const auto controls = count(data, "controls");
             report.summary      = controls ? std::to_string(controls) + " 个控件" : "完成";

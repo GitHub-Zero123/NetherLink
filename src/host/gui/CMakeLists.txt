@@ -70,7 +70,7 @@ else()
     target_link_libraries(nl_gui_bridge PRIVATE windowscodecs ole32)
 endif()
 
-add_executable(nlk_gui desktop.cpp menus.cpp virtual_list.cpp inspector.cpp font_file.cpp)
+add_executable(nlk_gui desktop.cpp menus.cpp virtual_list.cpp inspector.cpp perf.cpp font_file.cpp)
 netherlink_target_defaults(nlk_gui)
 netherlink_embed_text(nlk_gui desktopMarkup "${CMAKE_CURRENT_SOURCE_DIR}/desktop.rml")
 netherlink_embed_text(nlk_gui desktopIcons "${CMAKE_CURRENT_SOURCE_DIR}/icons.png")

@@ -5,6 +5,7 @@ add_library(nl_cli STATIC
     src/exit_codes.cpp
     src/log_output.cpp
     src/output.cpp
+    src/profile.cpp
     src/app.cpp
     src/daemon_client.cpp
     src/session_commands.cpp

@@ -257,7 +257,7 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 #method { width:122dp; }
 #side { width:100dp; }
 #repeat { width:52dp; border-radius:18dp; }
-#run { border-radius:18dp; }
+#run, #sample { border-radius:18dp; }
 #runTarget { max-width:180dp; }
 
 /* logs and run history */
@@ -384,14 +384,45 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 .prop .v { flex:1 1 0dp; min-width:0; font-family:code; word-break:break-all; }
 #propHint { padding:8dp 12dp; color:var(--t3); font-size:13dp; }
 #code { margin:0 14dp 14dp; padding:14dp 16dp; }
-#stats { padding:0 14dp 14dp; overflow:auto; }
-.stat-title { font-weight:bold; font-size:16dp; margin:0 8dp 2dp; }
-#stats > .dim { margin:0 8dp; }
-.stat-group { width:440dp; margin-top:12dp; padding:2dp 16dp; background:var(--in); border-radius:16dp; }
-.stat { display:flex; padding:10dp 0; border-top:1dp var(--sep); }
-.stat.first { border-top-width:0; }
-.stat .k { flex:1 1 0dp; color:var(--t3); }
-.stat .v { font-family:code; }
+/* performance: frame rate on top, function timings below */
+#page3 { padding:0 10dp 10dp; gap:8dp; }
+#fpsCard { flex-shrink:0; height:72dp; gap:14dp; padding:8dp 14dp; background:var(--in); border-radius:14dp; }
+#fpsValue { width:56dp; flex-shrink:0; }
+#fpsNow { font-size:28dp; line-height:32dp; font-weight:bold; }
+#fpsValue .dim { font-size:12dp; }
+#fpsGraph { display:flex; align-items:flex-end; gap:1dp; flex:1 1 0dp; min-width:0; height:56dp; }
+.bar { display:flex; flex-direction:column; justify-content:flex-end; flex:1 1 0dp; height:56dp; }
+.bar div { height:0; background:var(--act); border-radius:1dp; }
+.bar div.low { background:var(--amb); }
+/* taken while sampling */
+.bar div.probe { background:var(--track); }
+#fpsRange { flex-shrink:0; width:128dp; font-size:12dp; text-align:right; }
+#perfSummary { flex-shrink:0; padding:0 4dp; font-size:12dp; color:var(--t3); }
+#perfTable { background:var(--in); border-radius:14dp; padding:4dp 4dp 4dp; }
+.perfrow { display:flex; align-items:center; gap:8dp; position:absolute; left:0; width:100%; padding:0 8dp; font-size:12dp; line-height:18dp; white-space:nowrap; cursor:pointer; border-radius:6dp; }
+.perfrow div { pointer-events:none; }
+.perfrow:hover { background:var(--hov); }
+.perfrow.picked { background:var(--hov); }
+.perfrow .share { position:absolute; left:0; top:3dp; bottom:3dp; border-radius:4dp; background:#2a63f033; }
+.num { width:62dp; flex-shrink:0; text-align:right; font-family:code; }
+.fn { flex:1 1 0dp; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.file { width:40%; flex-shrink:0; overflow:hidden; text-overflow:ellipsis; color:var(--t3); }
+#perfHead { display:flex; align-items:center; gap:8dp; height:26dp; flex-shrink:0; padding:0 8dp; font-size:12dp; color:var(--t3); }
+#perfHead button { width:62dp; height:22dp; flex-shrink:0; padding:0; line-height:20dp; border-radius:6dp; background:transparent; font-size:12dp; color:var(--t3); text-align:right; }
+#perfHead button:hover { color:var(--t1); }
+#perfHead button.active { color:var(--t1); font-weight:bold; }
+#perfList { position:relative; overflow-y:auto; overflow-x:hidden; }
+#perfHint { position:absolute; left:0; top:38%; width:100%; text-align:center; color:var(--t3); font-size:13dp; }
+#perfDetail { flex-shrink:0; max-height:132dp; padding:8dp 12dp; background:var(--in); border-radius:14dp; font-size:12dp; }
+#perfDetail .flex { gap:6dp; flex-shrink:0; }
+#perfDetail button { height:26dp; padding:3dp 10dp; border-radius:9dp; font-size:12dp; background:var(--up); flex-shrink:0; }
+#perfName { font-size:13dp; font-weight:bold; flex-shrink:0; }
+#perfPlace { font-family:code; color:var(--t3); }
+#perfCallers { margin-top:4dp; overflow-y:auto; }
+.caller { line-height:18dp; color:var(--t2); }
+#modOnly.active { background-color:var(--up); color:var(--t1); }
+#perfSide { width:96dp; }
+#perfSeconds { width:78dp; }
 
 /* worlds on the phone: one roomy card each, big enough to judge before deleting */
 #worlds { overflow-y:auto; padding:0 14dp 14dp; }
@@ -476,7 +507,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 .hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #sidebar.hidden, #divider.hidden, #popup.hidden, #choices.hidden,
 #tooltip.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #projects.hidden, #new.hidden, #filterBar.hidden,
 #sync.hidden, #targetLine.hidden, .tilerow.hidden, #levels.hidden, #detail.hidden, #execute.hidden, #latest.hidden, #results.hidden,
-#editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskLogs.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden, #foldAll.hidden, #propActions.hidden, #propHint.hidden, #treeHint.hidden, .node.hidden, .mark.hidden, #markTag.hidden,
+#editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskLogs.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden, #foldAll.hidden, #propActions.hidden, #propHint.hidden, #treeHint.hidden, .node.hidden, .mark.hidden, #markTag.hidden, #perfDetail.hidden, #perfLocate.hidden, #perfHint.hidden, .perfrow.hidden,
 .tools.hidden, .empty .actions.hidden, #locate.hidden, .table .line.hidden, #removeEnv.hidden, #import.hidden, #worldsStale.hidden, #worldsSummary.hidden { display:none; }
 </style>
 </head>
@@ -564,6 +595,12 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <input id="repeat" type="text" value="1" size="4" class="hidden"/>
 <button id="run" class="primary">执行  Ctrl Enter</button>
 </div>
+<div class="tools hidden" id="tools3">
+<select id="perfSide"><option value="client">客户端</option><option value="server">服务端</option></select>
+<select id="perfSeconds"><option value="5">5 秒</option><option value="10" selected>10 秒</option><option value="30">30 秒</option></select>
+<button class="pill active" id="modOnly">只看我的 Mod</button>
+<button class="primary" id="sample">开始采样</button>
+</div>
 <div class="tools hidden" id="tools4">
 <button class="pill" id="runsLatest">回到最新</button>
 </div>
@@ -607,7 +644,18 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <div id="page2" class="column grow">
 <textarea id="code" class="grow" placeholder="输入 Python 代码"></textarea>
 </div>
-<div id="page3" class="column grow"><div id="stats" class="grow"></div></div>
+<div id="page3" class="column grow">
+<div id="fpsCard" class="flex"><div id="fpsValue"><div id="fpsNow">—</div><div class="dim">fps</div></div><div id="fpsGraph"></div><div id="fpsRange" class="dim"></div></div>
+<div id="perfSummary"></div>
+<div id="perfTable" class="column grow">
+<div id="perfHead"><button id="sort:own">自身 ms</button><button id="sort:total">总耗时 ms</button><button id="sort:calls">次数</button><div class="fn">函数</div><div class="file">位置</div></div>
+<div id="perfList" class="grow"><div class="track"></div><div id="perfHint">点「开始采样」，到时间后这里列出耗时的函数</div></div>
+</div>
+<div id="perfDetail" class="column hidden">
+<div class="flex"><div id="perfName"></div><div id="perfPlace" class="grow ellipsis"></div><button id="perfLocate">定位文件</button><button id="perfCopy">复制</button></div>
+<div id="perfCallers"></div>
+</div>
+</div>
 <div id="page4" class="column grow">
 <div id="runView" class="grow viewport"><div class="track"></div></div>
 </div>
