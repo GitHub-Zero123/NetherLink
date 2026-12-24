@@ -25,6 +25,9 @@ compile_commands.json
 /tools/spike/**/captures/
 safaia-capture-*.jsonl
 
+# 本地临时文件（脚本、截图、日志），见 AGENTS.md
+/.tmp/
+
 # Python 缓存
 __pycache__/
 *.pyc
