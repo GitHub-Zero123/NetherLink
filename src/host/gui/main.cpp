@@ -11,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <shellapi.h>
 
 // Samples per pixel of the Vulkan target; defined by the generated renderer (Renderer.cmake).
 extern int nlVulkanSamples;
@@ -256,6 +257,19 @@ namespace {
             auto* info           = reinterpret_cast<MINMAXINFO*>(lp);
             auto  dpi            = GetDpiForWindow(hwnd);
             info->ptMinTrackSize = {MulDiv(960, dpi, 96), MulDiv(560, dpi, 96)};
+            // A window without a caption maximizes over the whole monitor. The shell then
+            // takes it for a full screen application and greys out the taskbar, so keep the
+            // window itself, not just its client area, on the work area.
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                const RECT& work    = mi.rcWork;
+                info->ptMaxPosition = {work.left - mi.rcMonitor.left, work.top - mi.rcMonitor.top};
+                info->ptMaxSize     = {work.right - work.left, work.bottom - work.top};
+                // An auto-hidden taskbar takes no work area; leave it a row to reappear from.
+                APPBARDATA bar{sizeof(APPBARDATA)};
+                if (EqualRect(&work, &mi.rcMonitor) && (SHAppBarMessage(ABM_GETSTATE, &bar) & ABS_AUTOHIDE))
+                    --info->ptMaxSize.y;
+            }
             return 0;
         }
         case WM_NCHITTEST: {
@@ -288,6 +302,45 @@ namespace {
                 return 0;
             }
             break;
+        // The maximize button answers the hit test as a system button, which is what brings up
+        // snap layouts. The pointer over it then never reaches the client messages that drive
+        // hover, so pass the non-client ones on.
+        case WM_NCMOUSEMOVE:
+            if (!ui) break;
+            if (wp == HTMAXBUTTON) {
+                POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ScreenToClient(hwnd, &p);
+                win.context->ProcessMouseMove(p.x, p.y, 0);
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+                TrackMouseEvent(&track);
+            } else win.context->ProcessMouseLeave();
+            win.dirty = true;
+            break;
+        case WM_NCMOUSELEAVE: {
+            // Moving on to the rest of the client area is reported by WM_MOUSEMOVE.
+            POINT p{};
+            RECT  client{};
+            if (!ui || !GetCursorPos(&p)) break;
+            const bool ours = WindowFromPoint(p) == hwnd;
+            ScreenToClient(hwnd, &p);
+            GetClientRect(hwnd, &client);
+            if (!ours || !PtInRect(&client, p)) {
+                win.context->ProcessMouseLeave();
+                win.dirty = true;
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: {
+            if (!ui) break;
+            win.dirty = true;
+            RmlWin32::WindowProcedure(win.context, win.ime, hwnd, msg, wp, lp);
+            // Moving onto the maximize button also leaves the client area; keep it lit.
+            POINT p{};
+            if (GetCursorPos(&p) && WindowFromPoint(p) == hwnd && ScreenToClient(hwnd, &p)
+                && ui->hit(p.x, p.y) == nl::gui::Hit::MaximizeButton)
+                win.context->ProcessMouseMove(p.x, p.y, 0);
+            return 0;
+        }
         case WM_NCLBUTTONDOWN:
             if (wp == HTMAXBUTTON) {
                 ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
@@ -494,6 +547,28 @@ namespace {
             }
             w.draw();
             checkFrame(w, *doc);
+            {
+                MINMAXINFO  limits{};
+                MONITORINFO screen{sizeof(MONITORINFO)};
+                SendMessageW(w.handle, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+                GetMonitorInfoW(MonitorFromWindow(w.handle, MONITOR_DEFAULTTONEAREST), &screen);
+                if (limits.ptMaxSize.x != screen.rcWork.right - screen.rcWork.left
+                    || limits.ptMaxSize.y > screen.rcWork.bottom - screen.rcWork.top)
+                    throw std::runtime_error("Maximizing would cover the taskbar");
+            }
+            {
+                auto*      button = doc->GetElementById("max");
+                const auto at     = button->GetAbsoluteOffset(Rml::BoxArea::Border);
+                POINT      p{
+                    static_cast<LONG>(at.x + button->GetOffsetWidth() / 2),
+                    static_cast<LONG>(at.y + button->GetOffsetHeight() / 2)
+                };
+                ClientToScreen(w.handle, &p);
+                SendMessageW(w.handle, WM_NCMOUSEMOVE, HTMAXBUTTON, MAKELPARAM(p.x, p.y));
+                w.draw();
+                if (!button->IsPseudoClassSet("hover")) throw std::runtime_error("The maximize button does not light up");
+                w.context->ProcessMouseLeave();
+            }
             w.desktop->stress();
             w.draw();
             {
