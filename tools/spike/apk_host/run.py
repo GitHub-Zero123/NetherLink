@@ -6,12 +6,20 @@ import sys
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
-from angle import HEIGHT, WIDTH, Angle
-from loader import load
-from native import png
-from runtime import Host
+# Keep direct invocation from the repository root working as well as package imports.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "apk_host"
+
 from unicorn import UcError
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
+
+from .angle import HEIGHT, WIDTH, Angle
+from .assets import AssetProvider
+from .loader import load
+from .native import png
+from .runtime import Host
+from .vfs import FileSystem
 
 # Omit optional profiler startup and its consumers together, in guest relocations only.
 TRACY = {
@@ -36,7 +44,18 @@ PROFILES = {
 }
 
 
-def run(apk, profile, activity=False, probe=False, angle=None, frame=None, ticks=None):
+def run(
+    apk,
+    profile,
+    activity=False,
+    probe=False,
+    angle=None,
+    frame=None,
+    ticks=None,
+    *,
+    fs: FileSystem | None = None,
+    assets: AssetProvider | None = None,
+):
     if ticks is not None and (not angle or not 1 <= ticks <= 32):
         raise ValueError("--ticks requires --angle and a target in 1..32")
     if frame and not angle:
@@ -48,7 +67,7 @@ def run(apk, profile, activity=False, probe=False, angle=None, frame=None, ticks
     with ZipFile(apk) as archive:
         graphics = Angle(angle) if angle else None
         try:
-            result = bootstrap(archive, profile, activity, probe, graphics, ticks)
+            result = bootstrap(archive, profile, activity, probe, graphics, ticks, fs=fs, assets=assets)
             if graphics and frame and graphics.frame:
                 with Path(frame).open("xb") as out:
                     out.write(png(graphics.frame, WIDTH, HEIGHT))
@@ -59,8 +78,15 @@ def run(apk, profile, activity=False, probe=False, angle=None, frame=None, ticks
                 graphics.close()
 
 
-def bootstrap(apk, profile, activity, probe, graphics=None, ticks=None):
-    host = Host(TRACY if probe else ())
+def bootstrap(apk, profile, activity, probe, graphics=None, ticks=None, *, fs=None, assets=None):
+    host = Host(TRACY if probe else (), fs=fs, assets=assets)
+    try:
+        return _bootstrap(host, apk, profile, activity, probe, graphics, ticks)
+    finally:
+        host.file_api.close_all()
+
+
+def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
     host.angle = graphics
     jni = host.jni
     name, owner, methods = PROFILES[profile]
@@ -132,16 +158,22 @@ def bootstrap(apk, profile, activity, probe, graphics=None, ticks=None):
                 result["paused"] = "poll budget"
                 if ticks is not None:
                     raise RuntimeError("tick target not reached")
-        except (RuntimeError, UcError, KeyError) as exc:
+        except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:
             result["blocked"] = str(exc)
             result["pc"] = hex(host.uc.reg_read(UC_ARM64_REG_PC))
             result["lr"] = hex(host.uc.reg_read(UC_ARM64_REG_LR))
         result["overrides"] = sorted(name for name in host.overrides if host.calls[name])
         if graphics:
             result["graphics"] = graphics.info
-        result["asset_copies"] = host.mounts.copies
+        result["asset_copies"] = host.asset_copies
+        result["filesystem"] = {
+            "volumes": host.fs.usage(),
+            "written": host.file_api.bytes_written,
+            "space_queries": host.space_queries,
+        }
         result["events"] = host.events
         result["ticks"] = jni.ticks
+        result["signature_checks"] = jni.verification_results
         result["assets"] = host.asset_reads
         result["asset_opens"] = sum(size is not None for _, size in host.asset_reads)
         result["threads"] = host.scheduler.states()

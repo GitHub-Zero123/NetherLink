@@ -7,16 +7,22 @@ import zlib
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
-from loader import load
-from runtime import Host
+# Keep direct invocation from the repository root working as well as package imports.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "apk_host"
+
 from unicorn import UcError
+
+from .loader import load
+from .runtime import Host
 
 WIDTH, HEIGHT = 320, 180
 
 
 class WindowHost(Host):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, fs=None, assets=None):
+        super().__init__(fs=fs, assets=assets)
         self.window = self.alloc(8)
         self.buffer = self.alloc(WIDTH * HEIGHT * 4)
         self.locked = False
@@ -40,13 +46,16 @@ class WindowHost(Host):
         return super().dispatch(name, a, b, c, d)
 
 
-def render(apk, library="libsmoke.so"):
+def render(apk, library="libsmoke.so", *, fs=None, assets=None):
     with ZipFile(apk) as archive:
-        return render_native(archive, library)
+        host = WindowHost(fs=fs, assets=assets)
+        try:
+            return render_native(host, archive, library)
+        finally:
+            host.file_api.close_all()
 
 
-def render_native(apk, library):
-    host = WindowHost()
+def render_native(host, apk, library):
     libraries = load(host, apk, library)
     entry = libraries[-1].exports["ANativeActivity_onCreate"]
     callbacks = host.alloc(16 * 8)

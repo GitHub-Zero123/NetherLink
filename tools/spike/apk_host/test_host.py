@@ -3,16 +3,24 @@
 import json
 import os
 import struct
+import sys
 import unittest
 from io import BytesIO
-from pathlib import PurePosixPath
+from pathlib import Path as HostPath
 from zipfile import ZipFile
 
-from loader import load
-from native import render
-from package_info import package_hash, signature_hash
-from run import run
-from runtime import HEAP, HEAP_SIZE, Host
+# Keep direct invocation from the repository root working as well as package imports.
+if not __package__:
+    sys.path.insert(0, str(HostPath(__file__).resolve().parents[1]))
+    __package__ = "apk_host"
+
+from .assets import install
+from .java_security import Verifier
+from .loader import load
+from .native import render
+from .package_info import package_hash, signature_hash
+from .run import run
+from .runtime import HEAP, HEAP_SIZE, Host
 
 
 class HostTest(unittest.TestCase):
@@ -70,7 +78,7 @@ class HostTest(unittest.TestCase):
         guest("AAsset_close", file)
         self.assertNotIn(file, h.files)
 
-    def test_data_mount_is_read_only_and_confined(self):
+    def test_data_mount_is_copy_on_write_and_confined(self):
         raw = BytesIO()
         with ZipFile(raw, "w") as z:
             z.writestr("assets/tree/item", "hello")
@@ -78,19 +86,28 @@ class HostTest(unittest.TestCase):
         with ZipFile(raw) as z:
             h = Host()
             h.apk = z
-            self.assertTrue(h.mounts.copy(z, "tree", "/data/files/tree", True))
-            self.assertEqual(len(h.mounts.files), 1)
-            with self.assertRaises(ValueError):
-                h.mounts.copy(z, "tree", "/data/files/../other", True)
+            self.assertEqual(install(h.fs, h.assets, "tree", "/data/files/tree", True), 1)
+            self.assertEqual(h.fs.listdir("/data/files/tree"), ["item"])
+            with self.assertRaises(OSError):
+                install(h.fs, h.assets, "tree", "/data/files/../other", True)
             name = "/data/files/tree/item"
-            metadata = h.mounts.stat(PurePosixPath(name))
-            self.assertEqual(struct.unpack_from("<q", metadata, 48)[0], 5)
+            metadata = h.fs.stat(name)
+            self.assertEqual(metadata.size, 5)
             path = h.blob(name.encode() + b"\0")
-            self.assertEqual(h.file_io("open", path, 1, 0, 0), -1)
+            before = h.fs.space(name).available
             fd = h.file_io("open", path, 0, 0, 0)
             buf = h.alloc(16)
             self.assertEqual(h.file_io("read", fd, buf, 16, 0), 5)
             self.assertEqual(h.read(buf, 5), b"hello")
+            h.file_io("close", fd, 0, 0, 0)
+            fd = h.file_io("open", path, 2, 0, 0)
+            self.assertEqual(h.fs.space(name).available, before)
+            self.assertEqual(h.dispatch("write", fd, h.blob(b"Y"), 1, 0), 1)
+            self.assertEqual(h.fs.space(name).available, before - 5)
+            self.assertEqual(h.file_io("lseek", fd, 0, 0, 0), 0)
+            self.assertEqual(h.file_io("read", fd, buf, 5, 0), 5)
+            self.assertEqual(h.read(buf, 5), b"Yello")
+            self.assertEqual(z.read("assets/tree/item"), b"hello")
             h.file_io("close", fd, 0, 0, 0)
 
     def test_signed_bytes_and_missing_signer(self):
@@ -185,6 +202,57 @@ class HostTest(unittest.TestCase):
         self.assertEqual(h.dispatch("socket", 2, 2, 0, 0), -1)
         self.assertEqual(h.read(h.scheduler.current.errno, 4), struct.pack("<i", 100))
 
+    def test_sparse_reservation_and_partial_unmap(self):
+        h = Host()
+        mappings = h.mappings
+        address = mappings.dispatch("mmap", 0, 8 << 30, 0, 0x4022)
+        self.assertEqual(mappings.committed, 0)
+        mappings.dispatch("mprotect", address + 4096, 4096, 3, 0)
+        self.assertEqual(mappings.committed, 4096)
+        h.uc.mem_write(address + 4096, b"test")
+        mappings.dispatch("mprotect", address + 4096, 4096, 1, 0)
+        self.assertEqual(h.read(address + 4096, 4), b"test")
+        mappings.dispatch("munmap", address + 4096, 4096, 0, 0)
+        self.assertEqual(mappings.committed, 0)
+        with self.assertRaisesRegex(RuntimeError, "outside reserved"):
+            mappings.dispatch("mprotect", address, 8192, 3, 0)
+
+    def test_qsort_reenters_guest_comparator(self):
+        class SortHost(Host):
+            def dispatch(self, name, a, b, c, d):
+                if name == "cmp":
+                    return self.read(a, 1)[0] - self.read(b, 1)[0]
+                return super().dispatch(name, a, b, c, d)
+
+        h = SortHost()
+        ptr = h.blob(b"facbad")
+        h.call("sort", h.trap("qsort"), ptr, 6, 1, h.trap("cmp"))
+        self.assertEqual(h.read(ptr, 6), b"aabcdf")
+
+    def test_signature_adapter_checks_actual_message(self):
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        der = key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        signature = key.sign(b"test", padding.PKCS1v15(), hashes.SHA256())
+        verifier = Verifier()
+        verifier.init_verify(der)
+        verifier.update(b"te")
+        verifier.update(b"st")
+        self.assertTrue(verifier.verify(signature))
+        verifier.update(b"different")
+        self.assertFalse(verifier.verify(signature))
+
+    def test_poll_resume_does_not_starve_resource_threads(self):
+        h = Host()
+        s = h.scheduler
+        s.spawn(h.trap("gettid"), 0)
+        third = s.spawn(h.trap("gettid"), 0)
+        self.assertEqual(s.choose(after=2).tid, third)
+
     def test_reject_non_elf(self):
         apk = BytesIO()
         with ZipFile(apk, "w") as z:
@@ -244,7 +312,12 @@ class LocalApkTest(unittest.TestCase):
         self.assertIn("gles", r["graphics"], r.get("blocked"))
         self.assertGreaterEqual(r["graphics"]["swaps"], 2)
         self.assertTrue(any("graphics context was gained" in msg for _, msg in r["logs"]))
-        self.assertGreater(r["ticks"], 0, r.get("blocked"))
+        self.assertGreaterEqual(r["ticks"], 25, r.get("blocked"))
+        self.assertGreater(r["filesystem"]["written"], 0)
+        self.assertTrue(any(n > 0 for _, n in r["filesystem"]["space_queries"]))
+        self.assertTrue(r["signature_checks"] and all(r["signature_checks"]))
+        self.assertGreater(r["graphics"]["draws"], 0)
+        self.assertFalse(r["graphics"]["uniform"])
         self.assertTrue(any(count > 0 for _, _, count in r["asset_copies"]))
         self.assertIn("runNativeCallbackOnUiThread", [key[2] for key in r["invoked"]])
 

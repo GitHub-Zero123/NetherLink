@@ -3,7 +3,6 @@
 import time
 from dataclasses import dataclass, field
 
-from loader import PAGE
 from unicorn import UC_PROT_READ, UC_PROT_WRITE
 from unicorn.arm64_const import (
     UC_ARM64_REG_LR,
@@ -12,6 +11,8 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_TPIDR_EL0,
     UC_ARM64_REG_X0,
 )
+
+from .loader import PAGE
 
 
 @dataclass
@@ -49,6 +50,7 @@ class Scheduler:
         self.now = self.start = time.monotonic_ns()
         self.epoch = time.time_ns() - self.now
         self.pause = False
+        self.cursor = None
 
     def spawn(self, entry, arg):
         tid = len(self.threads) + 1
@@ -124,11 +126,11 @@ class Scheduler:
             self.cpu.reg_write(UC_ARM64_REG_X0, 110)
             thread.timed_out = False
 
-    def choose(self):
+    def choose(self, after=None):
         if self.preferred:
             selected, self.preferred = self.preferred, None
             return selected
-        tid = self.current.tid
+        tid = self.current.tid if after is None else after
         for thread in self.threads.values():
             if thread.deadline is not None and thread.deadline <= self.now:
                 thread.timed_out = thread.wait[0] == "cond"
@@ -141,7 +143,7 @@ class Scheduler:
         deadlines = [t.deadline for t in tasks if t.deadline is not None]
         if deadlines:
             self.now = min(deadlines)
-            return self.choose()
+            return self.choose(after)
         raise RuntimeError(f"no runnable guest threads: {self.states()}")
 
     def invoke_ui(self, entry, args):
@@ -161,7 +163,7 @@ class Scheduler:
             self.current.wait = None
             cpu.reg_write(UC_ARM64_REG_PC, address)
         else:
-            self.activate(self.choose())
+            self.activate(self.choose(self.cursor))
         # Time slicing is needed even without an explicit yield: the engine
         # spins on a child thread's atomic startup flag.
         for _ in range(512):
@@ -197,6 +199,9 @@ class Scheduler:
                 cpu.reg_write(UC_ARM64_REG_PC, entry)
                 continue
             if self.pause:
+                # The host is not a time slice. Remember who polled, or every
+                # resume selects thread 2 again and starves resource workers.
+                self.cursor = t.tid
                 self.activate(self.threads[1])
                 return
             self.activate(self.choose())

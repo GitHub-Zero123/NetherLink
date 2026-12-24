@@ -1,54 +1,54 @@
-"""Guest-only names for Java's copyInnerAsset* operations, backed by the APK."""
+"""Android AssetManager source, independent from mutable app volumes."""
 
-import struct
-from pathlib import PurePosixPath
+import errno
+from collections.abc import Iterable
+from pathlib import PurePosixPath as Path
+from typing import Protocol
+
+from .vfs import FileSystem, Source, guest_path
 
 
-class AssetMounts:
-    def __init__(self):
-        self.files = {}
-        self.dirs = set()
-        self.copies = []
+class AssetProvider(Protocol):
+    def lookup(self, path: Path) -> Source | None: ...
+    def tree(self, path: Path) -> Iterable[tuple[Path, Source]]: ...
 
-    def copy(self, apk, src, dest, directory):
-        source = PurePosixPath(src)
-        target = PurePosixPath(dest)
-        roots = ("/data/files", "/data/cache", "/sdcard/files")
-        if (
-            source.is_absolute()
-            or not source.parts
-            or ".." in source.parts
-            or ".." in target.parts
-            or not any(target.is_relative_to(r) for r in roots)
-        ):
-            raise ValueError("invalid guest asset path")
-        # Do not decompress the whole tree: even one directory is over 400 MB.
-        prefix = "assets/" + source.as_posix()
-        matches = {}
-        if directory:
-            prefix += "/"
-            for info in apk.infolist():
-                if not info.filename.startswith(prefix) or info.is_dir():
-                    continue
-                relative = PurePosixPath(info.filename[len(prefix) :])
-                if relative.is_absolute() or ".." in relative.parts:
-                    raise ValueError("invalid APK entry")
-                matches[target / relative] = info
-        elif prefix in apk.NameToInfo:
-            matches[target] = apk.getinfo(prefix)
-        for path, info in matches.items():
-            self.files[path] = info
-            self.dirs.update(path.parents)
-        self.copies.append((src, dest, len(matches)))
-        return bool(matches)
 
-    def stat(self, path):
-        info = self.files.get(path)
-        directory = path in self.dirs
-        if not info and not directory:
-            return None
-        # Linux arm64 struct stat: st_mode @16, st_size @48, st_blksize @56.
-        buf = bytearray(128)
-        struct.pack_into("<II", buf, 16, 0o40555 if directory else 0o100444, 1)
-        struct.pack_into("<qi", buf, 48, 4096 if directory else info.file_size, 4096)
-        return bytes(buf)
+def asset_path(name: str):
+    if name.startswith("/") or not Path(name).parts:
+        raise OSError(errno.EINVAL, "invalid relative asset path")
+    return guest_path(name).relative_to("/")
+
+
+class ApkAssets:
+    def __init__(self, apk):
+        self.apk = apk
+
+    def _source(self, entry):
+        return Source(entry.file_size, lambda: self.apk.open(entry))
+
+    def lookup(self, path):
+        entry = self.apk.NameToInfo.get("assets/" + path.as_posix())
+        return self._source(entry) if entry and not entry.is_dir() else None
+
+    def tree(self, path):
+        prefix = "assets/" if not path.parts else "assets/" + path.as_posix() + "/"
+        for entry in self.apk.infolist():
+            if entry.filename.startswith(prefix) and not entry.is_dir():
+                yield asset_path(entry.filename[len(prefix) :]), self._source(entry)
+
+
+def install(fs: FileSystem, provider: AssetProvider, src: str, dest: str, directory: bool):
+    source = asset_path(src)
+    target = guest_path(dest)
+    if not directory:
+        item = provider.lookup(source)
+        if item is None:
+            return 0
+        fs.seed(str(target), item)
+        return 1
+    count = 0
+    for relative, item in provider.tree(source):
+        # Validate again at the mount boundary, including for custom providers.
+        fs.seed(str(target / asset_path(str(relative))), item)
+        count += 1
+    return count

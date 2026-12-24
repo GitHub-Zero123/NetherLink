@@ -4,8 +4,10 @@ import secrets
 import struct
 import uuid
 
-from package_info import package_hash
-from unicorn.arm64_const import UC_ARM64_REG_S0
+from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_X0
+
+from .assets import asset_path, install
+from .package_info import package_hash
 
 MAIN = "com/mojang/minecraftpe/MainActivity"
 HARDWARE = "com/mojang/minecraftpe/HardwareInformation"
@@ -72,6 +74,9 @@ class Jni:
         }
         self.singletons = {}
         self.arrays = {}
+        self.key_specs = {}
+        self.verifiers = {}
+        self.verification_results = []
         self.ui_entry = None
         self.classes = {}
         self.methods = {}
@@ -108,6 +113,78 @@ class Jni:
         if static != (slot in (115, 130, 142)) or (static and receiver != self.clazz(owner)):
             raise RuntimeError(f"invalid static dispatch for {method}")
         self.invoked.append(method)
+        if owner == "java/security/Signature":
+            arg = self.host.first_vararg(args)
+            if slot == 115 and (name, sig) == (
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/Signature;",
+            ):
+                from .java_security import Verifier
+
+                if self.strings[arg] != "SHA256withRSA":
+                    raise RuntimeError("unsupported Java signature algorithm")
+                ref = self.host.alloc(8)
+                self.objects[ref] = owner
+                self.verifiers[ref] = Verifier()
+                return ref
+            if slot == 62 and (name, sig) == ("initVerify", "(Ljava/security/PublicKey;)V"):
+                self.verifiers[receiver].init_verify(self.key_specs[arg])
+                return 0
+            if slot == 62 and (name, sig) == ("update", "([B)V"):
+                self.verifiers[receiver].update(bytes(self.arrays[arg]))
+                return 0
+            if slot == 38 and (name, sig) == ("verify", "([B)Z"):
+                valid = self.verifiers[receiver].verify(bytes(self.arrays[arg]))
+                self.verification_results.append(valid)
+                return int(valid)
+        if slot == 115 and (owner, name, sig) == ("java/util/Arrays", "copyOfRange", "([BII)[B"):
+            argv = self.host.varargs(args)
+            data = self.arrays[next(argv)]
+            start, end = next(argv) & 0xFFFFFFFF, next(argv) & 0xFFFFFFFF
+            if not isinstance(data, bytearray) or start > len(data) or not start <= end <= 16 << 20:
+                raise RuntimeError("invalid byte array range")
+            ref = self.host.alloc(8)
+            self.arrays[ref] = data[start:end].ljust(end - start, b"\0")
+            return ref
+        if slot == 115 and (owner, name, sig) == (
+            "android/util/Base64",
+            "decode",
+            "(Ljava/lang/String;I)[B",
+        ):
+            import base64
+
+            argv = self.host.varargs(args)
+            raw = self.strings[next(argv)]
+            if next(argv) & 0xFFFFFFFF:
+                raise RuntimeError("unsupported Base64 flags")
+            ref = self.host.alloc(8)
+            self.arrays[ref] = bytearray(base64.b64decode("".join(raw.split()), validate=True))
+            return ref
+        if slot == 115 and (owner, name, sig) == (
+            "java/security/KeyFactory",
+            "getInstance",
+            "(Ljava/lang/String;)Ljava/security/KeyFactory;",
+        ):
+            algorithm = self.strings[self.host.first_vararg(args)]
+            if algorithm != "RSA":
+                raise RuntimeError(f"unsupported key factory: {algorithm}")
+            ref = self.host.alloc(8)
+            self.objects[ref] = owner
+            return ref
+        if slot == 35 and (owner, name, sig) == (
+            "java/security/KeyFactory",
+            "generatePublic",
+            "(Ljava/security/spec/KeySpec;)Ljava/security/PublicKey;",
+        ):
+            from asn1crypto.keys import PublicKeyInfo
+
+            spec = self.key_specs[self.host.first_vararg(args)]
+            if PublicKeyInfo.load(spec, strict=True).algorithm != "rsa":
+                raise RuntimeError("expected RSA public key")
+            ref = self.host.alloc(8)
+            self.objects[ref] = "java/security/PublicKey"
+            self.key_specs[ref] = spec
+            return ref
         if slot == 142 and (owner, name, sig) == (
             "com/xbox/httpclient/NetworkObserver",
             "Initialize",
@@ -132,6 +209,12 @@ class Jni:
                 self.objects[ref] = owner
             return self.singletons[owner]
         if slot == 35:
+            if receiver == self.activity and (owner, name, sig) == (
+                "android/content/Context",
+                "getPackageName",
+                STRING,
+            ):
+                return self.string("com.netease.mctest")
             if (owner, name, sig) == ("java/lang/Class", "getClassLoader", "()Ljava/lang/ClassLoader;"):
                 return self.loader
             if (owner, name, sig) == (
@@ -151,6 +234,14 @@ class Jni:
                 return self.string("/data/cache")
         if receiver == self.activity and owner == MAIN:
             if slot == 35:
+                if (name, sig) == ("getImageData", "(Ljava/lang/String;)[I"):
+                    path = self.strings[self.host.first_vararg(args)]
+                    try:
+                        self.host.fs.stat(path)
+                    except OSError:
+                        if path.startswith("/") or self.host.assets.lookup(asset_path(path)) is None:
+                            return 0  # BitmapFactory and AssetManager both missed
+                    raise RuntimeError(f"image decoding required: {path}")
                 if sig == STRING and name in MAIN_STRINGS:
                     return self.string(MAIN_STRINGS[name])
                 if (name, sig) == ("createUUID", STRING):
@@ -173,13 +264,38 @@ class Jni:
             ):
                 argv = self.host.varargs(args)
                 src, dest = self.strings[next(argv)], self.strings[next(argv)]
-                return int(self.host.mounts.copy(self.host.apk, src, dest, name == "copyInnerAssetDir"))
+                try:
+                    count = install(
+                        self.host.fs, self.host.assets, src, dest, name == "copyInnerAssetDir"
+                    )
+                except OSError:
+                    count = 0
+                self.host.asset_copies.append((src, dest, count))
+                return int(bool(count))
+            if slot == 53 and (name, sig) == (
+                "calculateAvailableDiskFreeSpace",
+                "(Ljava/lang/String;)J",
+            ):
+                path = self.strings[self.host.first_vararg(args)]
+                try:
+                    available = self.host.fs.space(path).available
+                except OSError:
+                    available = 0
+                self.host.space_queries.append((path, available))
+                return available
             if slot == 62 and (name, sig) == (
                 "initEnvSDK",
                 "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
             ):
                 # No external SDK or outbound traffic in this offline process.
                 self.host.logs.append(("Host", "initEnvSDK unavailable (offline)"))
+                return 0
+            if slot == 62 and (name, sig) == ("setVolume", "(F)V"):
+                # JNI ... promotes float to double; AArch64 has its own FP save area.
+                stack, _, top, _, offset = struct.unpack("<QQQii", self.host.read(args, 32))
+                (self.volume,) = struct.unpack(
+                    "<d", self.host.read(top + offset if offset < 0 else stack, 8)
+                )
                 return 0
             if slot == 62 and (name, sig) == ("setKeepScreenOnFlag", "(Z)V"):
                 self.keep_screen_on = bool(self.host.first_vararg(args) & 1)
@@ -206,6 +322,10 @@ class Jni:
                 ref = self.host.alloc(8)
                 self.arrays[ref] = []
                 return ref
+            if slot == 38 and (name, sig) == ("supportsTTSLanguage", "(Ljava/lang/String;)Z"):
+                return 0
+            if slot == 62 and (name, sig) == ("stopTextToSpeech", "()V"):
+                return 0
             if slot == 50 and sig == "()I" and name in MAIN_INTS:
                 return MAIN_INTS[name]
             if slot == 53 and sig == "()J":
@@ -288,6 +408,18 @@ class Jni:
             return b
         if slot in (15, 17, 19, 22, 23, 228):
             return 0  # no pending exceptions or GC in the probe
+        if slot == 29:  # NewObjectV
+            owner = self.class_name(b)
+            method = next((k for k, v in self.methods.items() if v == c), None)
+            if (
+                method == ("jni:33", "java/security/spec/X509EncodedKeySpec", "<init>", "([B)V")
+                and owner == method[1]
+            ):
+                ref = h.alloc(8)
+                self.objects[ref] = owner
+                self.key_specs[ref] = bytes(self.arrays[h.first_vararg(d)])
+                return ref
+            raise RuntimeError(f"unsupported Java constructor: {method}")
         if slot == 31:
             return self.clazz("java/lang/Class" if b in self.classes.values() else self.objects[b])
         if slot in (33, 113):  # Get[Static]MethodID
@@ -317,6 +449,20 @@ class Jni:
             and self.fields[c] == ("SDK_INT", "I")
         ):
             return 35
+        if (
+            slot == 150
+            and self.class_name(b) == "android/util/Base64"
+            and self.fields[c] == ("DEFAULT", "I")
+        ):
+            return 0
+        if slot == 184 and isinstance(self.arrays.get(b), bytearray):
+            if c:
+                write(c, b"\1")
+            return h.blob(bytes(self.arrays[b]))
+        if slot == 192 and isinstance(self.arrays.get(b), bytearray):
+            if d in (0, 1):
+                self.arrays[b][:] = h.read(c, len(self.arrays[b]))
+            return 0
         if slot == 167:  # NewStringUTF: bootstrap uses ASCII / UTF-8 subset
             return self.string(h.text(b))
         if slot == 169:
@@ -324,6 +470,20 @@ class Jni:
                 write(c, b"\1")
             return h.blob(self.strings[b].encode() + b"\0")
         if slot == 170:
+            return 0
+        if slot == 176 and b <= 16 << 20:  # NewByteArray
+            ref = h.alloc(8)
+            self.arrays[ref] = bytearray(b)
+            return ref
+        if slot in (200, 208) and isinstance(self.arrays.get(b), bytearray):
+            data = self.arrays[b]
+            if c + d > len(data):
+                raise RuntimeError("JNI byte array range error")
+            ptr = h.uc.reg_read(UC_ARM64_REG_X0 + 4)
+            if slot == 200:
+                write(ptr, bytes(data[c : c + d]))
+            else:
+                data[c : c + d] = h.read(ptr, d)
             return 0
         if slot == 171 and b in self.arrays:
             return len(self.arrays[b])

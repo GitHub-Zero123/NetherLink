@@ -1,12 +1,12 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**真实引擎已能在 Windows 上通过 ANGLE 提交清屏帧，尚未显示游戏内容**。
+独立实验，不接入发布包或 `nlk`。**已在 Windows 上从本地 APK 绘制出真实的加载界面；尚未进入菜单或世界**。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
 ## 复现（在仓库根目录执行）
 
-Windows x64，实测 Python 3.13 x64。基础运行环境需要三个 Python 包；使用下面的隔离目录，不写全局 Python 环境。
+Windows x64，实测 Python 3.13 x64。依赖版本见 requirements.txt；使用下面的隔离目录，不写全局 Python 环境。
 
 ```powershell
 $work = New-Item -ItemType Directory -Force .tmp/apk-host
@@ -44,7 +44,7 @@ python "$src/run.py" engine $env:NL_ENGINE_APK --activity
 python "$src/run.py" engine $env:NL_ENGINE_APK --probe > "$work/report.json"
 $LASTEXITCODE   # 当前样本预期为 2：工作线程遇到尚未实现的调用
 Get-Content -Raw "$work/report.json" | ConvertFrom-Json | Format-List blocked,lr,lifecycle,asset_opens,distinct_calls
-python "$src/test_host.py" -v
+python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs -v
 ```
 
 不带选项的 `engine` 只运行构造、主库 `JNI_OnLoad` 和版本查询；`--activity` 还会等到
@@ -60,15 +60,16 @@ Windows 动态库在宿主进程中运行，不要将参数指向 APK 解包目�
 ```powershell
 $env:NL_ANGLE = Join-Path $env:ANDROID_HOME 'emulator/lib64/gles_angle'
 $frame = Join-Path $work "engine-$(Get-Date -Format yyyyMMdd-HHmmss).png"
-# 有界冒烟：到达两次客端 MainActivity.tick 后退出，成功返回 0。
-python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --ticks 2 --frame $frame > "$work/smoke.json"
+# 有界冒烟：到达 32 次客端 MainActivity.tick 后退出，成功返回 0。
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --ticks 32 --frame $frame > "$work/smoke.json"
 $LASTEXITCODE
 # 继续到第一个未支持的接口（退出码 2）或 40 次外层空轮询。
 python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE > "$work/engine.json"
 $r = Get-Content -Raw "$work/engine.json" | ConvertFrom-Json
 $r | Format-List blocked,paused,ticks,asset_opens,lifecycle
 $r.graphics
-python "$src/test_host.py" -v
+$r.filesystem
+python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs -v
 ```
 
 `--ticks` 取 1–32，计数的是收到的 Java 回调，不是世界 tick、FPS 或换帧数。
@@ -87,13 +88,56 @@ python "$src/test_host.py" -v
   实际调用动态注册的 start、resume、surface created/changed、focus 五个方法。
   通过客端管道收到了 `0b 0c 01 03 07`，不是仅在宿主记录五次调用。
 - 本机 Intel Arc B390 + ANGLE D3D11：EGL 1.5、OpenGL ES 3.0、1280×720 pbuffer。
-  引擎发出 `The graphics context was gained`、`MinecraftGame::init && MinecraftGame::setSize!`，
-  两次交换均为深灰清屏（最后一帧 RGBA 30/30/31/255），没有菜单或世界画面。
-- 本次不设 tick 目标的冷启动创建了 19 个客端线程（含主线程），收到 14 次 `tick()`。
-  查询 296 个不同的方法 ID，尝试调用 60 种方法。当前停在
-  `MainActivity.calculateAvailableDiskFreeSpace(String)`，参数为 `/data/files/games/com.netease`。
-  没有可写应用盘，不能用 Windows 盘容量假装客端已具备可写存储。
-  不同版本和调度下回调次数可能变化；没有登录、进入世界或连上 `nlk`。
+  早期交换是纯色清屏。当前样本加载了字体、纹理和着色器，经过真实的 GL 绘制出现标题与进度条。
+  本机冷启动到 25 次 tick 时，已提交 10 帧、发出 19 次绘制调用。可用
+  `graphics.uniform`、`graphics.draws` 和 PNG 一起核对。ANGLE 编译 HLSL 时可能在 stderr 输出警告。
+- 不指定 tick 目标的探测按轮询预算暂停。本次收到 39 次 tick，24 次换帧，285 次绘制。
+  进度和换帧次数可能因版本、硬件、时间和调度而异。没有验证菜单、进世界、联网或 `nlk` 上线。
+
+## 业务定制文件系统
+
+在仓库根目录导入，直接向 `run(..., fs=..., assets=...)`、`native.render(...)` 或 `Host(...)`
+传入对象。只改存档目录的例子：
+
+```python
+import os
+from tools.spike.apk_host import MemoryVolume, app_filesystem
+from tools.spike.apk_host.run import run
+
+class WorldVolume(MemoryVolume):
+    def open(self, path, mode):
+        # path 是相对挂载点的 PurePosixPath，mode 不含平台标志或客端地址。
+        print("world file:", path, mode)
+        return super().open(path, mode)
+
+fs = app_filesystem()
+worlds = WorldVolume(capacity=64 << 20)
+fs.mount("/data/files/games/com.netease/minecraftWorlds", worlds)
+result = run(os.environ["NL_ENGINE_APK"], "engine",
+             angle=os.environ["NL_ANGLE"], ticks=25, fs=fs)
+print(worlds.space(), result["filesystem"])
+```
+
+- **选择后端**：[vfs.py](vfs.py) 的 `FileSystem` 按完整路径组件做最长前缀匹配。
+  父卷先挂载，子卷独立计量，可用 `readonly=True` 限制写入。完全自定义时从空的
+  `FileSystem()` 开始。不会回退到 Windows 文件，拒绝上跳路径、盘符、反斜杠、跨卷改名及移走挂载点。
+- **实现业务卷**：实现 `Volume` 和 `File` 两个 Protocol 即可，不要求继承内存实现。
+  卷根是相对路径 `.`；目录枚举返回直接子项名。后端抛 `OSError(errno.*, ...)`，
+  支持按偏移读写和截断。[file_api.py](file_api.py) 负责描述符、游标、追加、stdio、目录和
+  ARM64 结构布局。关闭探测时释放仍打开的文件，不接管业务卷的生命周期。
+- **默认卷**：[memory_volume.py](memory_volume.py) 每次启动新建内存卷，应用、缓存、
+  外部目录分别是 512、128、512 MiB，OBB 只读。上限不是预分配。按文件逻辑字节计费；
+  配额不足保留原内容。删除或替换时旧句柄仍有效，最后关闭才释放其占用。默认不持久化。
+  Java `calculateAvailableDiskFreeSpace` 与 native `statvfs` 同读卷的 `space()`。
+  `filesystem.written` 是累计写入流量，不是配额用量；`space_queries` 是查询当时的快照。
+- **替换资源来源**：[assets.py](assets.py) 的 `AssetProvider` 同时服务 NDK AAsset 和 Java 资源复制。
+  `lookup` 接收相对 assets 根的路径，`tree` 返回相对请求目录的文件名和 `Source`。
+  `Source.open()` 每次提供一个新的可定位二进制流。默认 APK 源只在本次运行内有效，
+  不要跨会话复用依赖已关闭 ZIP 的卷；持久化后端应在 `seed` 时自行保存所需内容。
+  内存实现按文件写时复制，首次写入才计入整份可写副本。样本的 132 项、约 405 MiB
+  不需要整批解压。自定义后端是受信任的宿主代码，若对接真实磁盘需自行保证路径隔离。
+- **验证**：不需要游戏包即可运行 `python -m unittest tools.spike.apk_host.test_vfs -v`。
+  这里只模拟当前启动所需的文件接口，不是完整的 POSIX 文件系统。
 
 ### 为什么可以去 Java，但不能只换几个导出符号
 
@@ -117,13 +161,13 @@ python "$src/test_host.py" -v
 - [package_info.py](package_info.py) 按样本的 DEX 契约读取 APK v1 签名块中的实际签名者证书，
   计算 [Android Signature.hashCode](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/content/pm/Signature.java)
   元数据，不做签名验证。设备 ID 每次运行重新生成，不取 Windows 设备标识。
-- [assets.py](assets.py) 对 `copyInnerAssetDir` 建立只读路径映射。本例 132 项、约 405 MiB，
-  读取时才解压。不向宿主文件系统转发客端路径。普通资源打开复用同一 ZIP 索引；
-  `assets` 包含未命中查询，`asset_opens` 才是命中数。
-- [angle.py](angle.py) 将原生窗口映射为离屏表面。只桥接用到的 EGL 和部分 GL 状态、清屏、
-  能力查询等接口。没有完整的着色器、纹理上传、绘制和输入支持。客端仅接收不透明句柄。
+- [java_security.py](java_security.py) 通过 [cryptography 的 RSA 验签接口](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/rsa/)
+  处理启动时的 SHA256withRSA 调用。`signature_checks` 只记录这些调用，不代表整个 APK 已验签。
+- [angle.py](angle.py) 将原生窗口映射为离屏表面。支持已用到的 RGBA 纹理、着色器、顶点缓存和
+  绘制子集，客端地址不直接交给驱动。没有完整 GL、窗口输入或音频服务。
+- [mappings.py](mappings.py) 分离匿名地址保留和实际页分配；8 GiB 的 PROT_NONE 请求
+  不会立即消耗同等物理内存。不是文件映射实现。
 - [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
   Python 跳板、单调分配堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-下一步应给应用目录增加隔离的写时复制层和配额，让容量查询、文件操作和持久化语义一致；
-继续以实际调用补图形接口，并用非纯色读回验证内容绘制。
+加载画面不是进入世界的证明。下一步应跟踪后台资源任务和加载阶段状态，并按业务需求提供持久化存档卷。

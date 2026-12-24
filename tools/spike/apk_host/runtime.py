@@ -10,11 +10,6 @@ import uuid
 from collections import Counter
 from pathlib import PurePosixPath
 
-from assets import AssetMounts
-from jni import Jni
-from loader import MASK, PAGE
-from polling import Polling
-from scheduler import Scheduler
 from unicorn import (
     UC_ARCH_ARM64,
     UC_HOOK_INTR,
@@ -34,6 +29,17 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_SP,
     UC_ARM64_REG_X0,
 )
+
+from .assets import ApkAssets, AssetProvider, asset_path
+from .file_api import IMPORTS as FILE_IMPORTS
+from .file_api import FileAPI
+from .jni import Jni
+from .loader import MASK, PAGE
+from .mappings import Mappings
+from .memory_volume import app_filesystem
+from .polling import Polling
+from .scheduler import Scheduler
+from .vfs import FileSystem
 
 TRAPS = 0x100000
 RETURN = 0x200000
@@ -55,12 +61,15 @@ def virtual_cpu_file(path):
 
 
 class Host:
-    def __init__(self, overrides=()):
+    def __init__(
+        self, overrides=(), *, fs: FileSystem | None = None, assets: AssetProvider | None = None
+    ):
         cpu = self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         cpu.mem_map(STACK, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         cpu.mem_map(HEAP, HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         cpu.mem_map(TRAPS, RETURN - TRAPS + PAGE, UC_PROT_READ | UC_PROT_EXEC)
         self.top = HEAP
+        self.mappings = Mappings(cpu)
         self.allocations = {}
         self.traps = {}
         self.names = {}
@@ -72,8 +81,15 @@ class Host:
         self.rng = random.Random(1)
         self.locale = self.blob(struct.pack("<Q", self.blob(b".\0")) + bytes(120))
         self.files = {}
+        self.asset_dirs = {}
         self.asset_reads = []
-        self.mounts = AssetMounts()
+        self.fs = fs if fs is not None else app_filesystem()
+        self.file_api = FileAPI(self)
+        self.sorts = {}
+        self.jumps = {}
+        self.asset_provider = assets
+        self.asset_copies = []
+        self.space_queries = []
         self.fds = {}
         self.scheduler = Scheduler(self, STACK + STACK_SIZE, RETURN)
         self.io = Polling(self)
@@ -225,7 +241,8 @@ class Host:
     def dispatch(self, name, a, b, c, d):
         write = self.uc.mem_write
         if (
-            name in ("poll", "pipe", "write", "epoll_create", "epoll_create1", "epoll_wait", "epoll_ctl")
+            (name == "write" and a - 1 in self.io.pipes)
+            or name in ("poll", "pipe", "epoll_create", "epoll_create1", "epoll_wait", "epoll_ctl")
             or (name == "read" and a in self.io.pipes)
             or (name == "close" and a in self.io.epolls)
         ):
@@ -252,21 +269,7 @@ class Host:
                 return window[name]
         if name in ("nextafterf", "sincosf", "sinf", "cosf"):
             return self.math(name, a, b, c, d)
-        if name in (
-            "open",
-            "__open_2",
-            "fopen",
-            "access",
-            "stat",
-            "opendir",
-            "readlink",
-            "mkdir",
-            "unlink",
-            "rmdir",
-            "read",
-            "__read_chk",
-            "close",
-        ):
+        if name in FILE_IMPORTS:
             return self.file_io(name, a, b, c, d)
         if name == "syscall" and a == 178:
             return self.thread
@@ -329,8 +332,9 @@ class Host:
         if name == "strstr":
             idx = self.cstr(a).find(self.cstr(b))
             return 0 if idx < 0 else a + idx
-        if name == "strcasecmp":
-            x, y = self.cstr(a).lower(), self.cstr(b).lower()
+        if name in ("strcasecmp", "strncasecmp"):
+            limit = c if name == "strncasecmp" else None
+            x, y = self.cstr(a, limit).lower(), self.cstr(b, limit).lower()
             return (x > y) - (x < y)
         if name in ("powf", "logf", "log2f", "expf", "floorf", "ceilf", "sqrtf", "atan2f", "fmodf"):
             regs = self.uc.reg_read(UC_ARM64_REG_S0), self.uc.reg_read(UC_ARM64_REG_S1)
@@ -361,10 +365,10 @@ class Host:
             else:
                 self.uc.reg_write(UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", val))[0])
             return 0
-        if name in ("modf", "pow", "log", "log2", "log10", "exp"):
+        if name in ("modf", "pow", "log", "log2", "log10", "exp", "fmod"):
             regs = self.uc.reg_read(UC_ARM64_REG_D0), self.uc.reg_read(UC_ARM64_REG_D0 + 1)
             xy = struct.unpack("<dd", struct.pack("<QQ", *regs))
-            value = getattr(math, name)(*xy[: 2 if name == "pow" else 1])
+            value = getattr(math, name)(*xy[: 2 if name in ("pow", "fmod") else 1])
             if name == "modf":
                 value, whole = value
                 write(a, struct.pack("<d", whole))
@@ -408,6 +412,75 @@ class Host:
             return 0
         if name == "gai_strerror":
             return self.blob(b"offline\0")
+        if name == "syscall" and a == 278:  # arm64 getrandom
+            if d & ~3:
+                return self.io.error(22)
+            n = min(c, 65536)
+            write(b, os.urandom(n))
+            return n
+        if name == "gettimeofday":
+            micros = (self.scheduler.now + self.scheduler.epoch) // 1000
+            if a:
+                write(a, struct.pack("<qq", *divmod(micros, 1000000)))
+            if b:
+                write(b, bytes(8))
+            return 0
+        if name in ("setjmp", "_setjmp"):
+            # The interrupted PC already points to the return from the ABI shim.
+            key = (self.thread, a)
+            if key not in self.jumps and len(self.jumps) >= 256:
+                raise RuntimeError("guest jump context limit")
+            self.jumps[key] = self.uc.context_save()
+            return 0
+        if name in ("longjmp", "_longjmp"):
+            self.uc.context_restore(self.jumps[self.thread, a])
+            return (b & 0xFFFFFFFF) or 1
+        if name == "tolower":
+            return a + 32 if 65 <= a <= 90 else a
+        if name == "toupper":
+            return a - 32 if 97 <= a <= 122 else a
+        if name in ("strtoul", "strtol", "strtoull", "strtoll") and c in (10, 16):
+            pattern = rb"\s*[+-]?(?:0[xX])?[0-9a-fA-F]+" if c == 16 else rb"\s*[+-]?[0-9]+"
+            match = re.match(pattern, self.cstr(a))
+            if b:
+                write(b, struct.pack("<Q", a + (match.end() if match else 0)))
+            return int(match[0], c) if match else 0
+        if name == "__strchr_chk":
+            value = self.cstr(a, c)
+            if len(value) == c:
+                raise RuntimeError("unterminated strchr input")
+            index = (value + b"\0").find(b & 255)
+            return a + index if index >= 0 else 0
+        if name == "__vsprintf_chk":
+            output = self.format_args(self.cstr(d), self.varargs(self.uc.reg_read(UC_ARM64_REG_X0 + 4)))
+            if len(output) >= c:
+                raise RuntimeError("vsprintf: buffer too small")
+            write(a, output + b"\0")
+            return len(output)
+        if name == "strcat":
+            write(a + len(self.cstr(a)), self.cstr(b) + b"\0")
+            return a
+        if name == "inet_ntop" and a in (2, 10):
+            from ipaddress import ip_address
+
+            data = str(ip_address(self.read(b, 4 if a == 2 else 16))).encode() + b"\0"
+            if d < len(data):
+                self.io.error(28)
+                return 0
+            write(c, data)
+            return c
+        if name == "sscanf" and self.cstr(b) in (b"%ld", b"%lld", b"%d", b"%u"):
+            match = re.match(rb"\s*[+-]?\d+", self.cstr(a))
+            if not match:
+                return 0
+            width = 8 if b"l" in self.cstr(b) else 4
+            write(c, (int(match[0]) % (1 << (8 * width))).to_bytes(width, "little"))
+            return 1
+        if name in ("gmtime", "localtime"):
+            thread = self.scheduler.current
+            if not hasattr(thread, "tm"):
+                thread.tm = self.alloc(56)
+            return self.dispatch(name + "_r", a, thread.tm, 0, 0)
         if name == "getpid":
             return 1
         if name in ("malloc", "calloc", "memalign", "realloc"):
@@ -530,8 +603,8 @@ class Host:
             return a + idx if idx >= 0 else 0
         if name == "sysconf":
             return {0x27: PAGE, 0x28: PAGE, 0x60: 1, 0x61: 1}.get(a, -1)
-        if name == "mmap" and not a and c == 3 and d == 0x22:
-            return self.alloc((b + PAGE - 1) & -PAGE, PAGE)
+        if name in ("mmap", "munmap", "mprotect", "madvise"):
+            return self.mappings.dispatch(name, a, b, c, d)
         if name == "strcpy":
             write(a, self.cstr(b) + b"\0")
             return a
@@ -566,8 +639,28 @@ class Host:
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)
-        if name == "qsort" and b <= 1:
-            return 0
+        if name in ("qsort", "qsort_next"):
+            if name == "qsort":
+                if b <= 1:
+                    return 0
+                if b > 4096 or c == 0 or b * c > HEAP_SIZE or self.thread in self.sorts:
+                    raise RuntimeError("unsupported qsort size or recursion")
+                self.sorts[self.thread] = (
+                    self.sort_steps(a, b, c),
+                    d,
+                    self.uc.reg_read(UC_ARM64_REG_LR),
+                )
+            steps, compare, link = self.sorts[self.thread]
+            try:
+                left, right = steps.send(None if name == "qsort" else bool(a & 0x80000000))
+            except StopIteration:
+                del self.sorts[self.thread]
+                self.uc.reg_write(UC_ARM64_REG_LR, link)
+                return 0
+            self.uc.reg_write(UC_ARM64_REG_LR, self.trap("qsort_next"))
+            self.uc.reg_write(UC_ARM64_REG_PC, compare)
+            self.uc.reg_write(UC_ARM64_REG_X0 + 1, right)
+            return left
         raise RuntimeError(f"unimplemented import {name}")
 
     def android(self, name, a, b, c, d):
@@ -618,18 +711,43 @@ class Host:
         if name in ("AConfiguration_getLanguage", "AConfiguration_getCountry"):
             write(b, b"zh" if name.endswith("Language") else b"CN")
             return 0
+        if name == "AAssetManager_openDir" and a == self.jni.assets:
+            folder = self.text(b)
+            try:
+                path = asset_path(folder) if folder else PurePosixPath(".")
+                names = sorted(key.name for key, _ in self.assets.tree(path) if len(key.parts) == 1)
+            except OSError:
+                return 0
+            ref = self.alloc(8)
+            self.asset_dirs[ref] = (names, 0)
+            return ref
+        if name == "AAssetDir_getNextFileName":
+            names, i = self.asset_dirs[a]
+            if i >= len(names):
+                return 0
+            self.asset_dirs[a] = (names, i + 1)
+            return self.blob(names[i].encode() + b"\0")
+        if name == "AAssetDir_rewind":
+            self.asset_dirs[a] = (self.asset_dirs[a][0], 0)
+            return 0
+        if name == "AAssetDir_close":
+            del self.asset_dirs[a]
+            return 0
         if name == "AAssetManager_open" and a == self.jni.assets:
             path = "assets/" + self.text(b)
-            apk = self.apk
-            if path not in apk.NameToInfo:
+            try:
+                source = self.assets.lookup(asset_path(self.text(b)))
+            except OSError:
+                source = None
+            if source is None:
                 self.asset_reads.append((path, None))
                 return 0
-            size = apk.getinfo(path).file_size
-            self.asset_reads.append((path, size))
-            if size > HEAP_SIZE:
+            self.asset_reads.append((path, source.size))
+            if source.size > HEAP_SIZE:
                 raise RuntimeError(f"oversized asset: {path}")
             ref = self.alloc(8)
-            self.files[ref] = (apk.read(path), 0)
+            with source.open() as stream:
+                self.files[ref] = (stream.read(source.size), 0)
             return ref
         if name in ("AAsset_seek64", "AAsset_seek"):
             data, pos = self.files[a]
@@ -736,64 +854,57 @@ class Host:
             return 0
         raise RuntimeError(f"unimplemented import {name}")
 
+    @property
+    def assets(self):
+        if self.asset_provider is None:
+            self.asset_provider = ApkAssets(self.apk)
+        return self.asset_provider
+
     def file_io(self, name, a, b, c, d):
-        write = self.uc.mem_write
-        if name in (
-            "open",
-            "__open_2",
-            "fopen",
-            "access",
-            "stat",
-            "opendir",
-            "readlink",
-            "mkdir",
-            "unlink",
-            "rmdir",
-        ):
+        # CPU and entropy devices are distinct from user-customizable app storage.
+        if name in ("open", "__open_2") and b & 3 == 0:
             path = self.text(a)
-            key = PurePosixPath(path)
-            if name == "stat" and (metadata := self.mounts.stat(key)):
-                write(b, metadata)
-                return 0
-            if name == "access" and key in self.mounts.files and b & 3 == 0:
-                return 0
-            if name in ("open", "__open_2") and b & 3 == 0 and key in self.mounts.files:
-                fd = max([100, *self.fds]) + 1
-                self.fds[fd] = self.apk.open(self.mounts.files[key])
+            data = virtual_cpu_file(path)
+            if data is not None:
+                fd = max([4999, *self.fds]) + 1
+                if fd >= 10000:
+                    return self.io.error(24)
+                self.fds[fd] = data
                 return fd
-            if name in ("open", "__open_2"):
-                data = virtual_cpu_file(path)
-                if data is not None:
-                    fd = max([100, *self.fds]) + 1
-                    self.fds[fd] = data
-                    return fd
-            if name == "open" and self.cstr(a) == b"/dev/urandom":
+            if path == "/dev/urandom":
                 return 9
-            write(self.scheduler.current.errno, struct.pack("<I", 2))
-            return 0 if name in ("fopen", "opendir") else -1
-        if name == "read" and a == 9 and c <= 65536:
-            write(b, os.urandom(c))
-            return c
-        if name == "close" and a == 9:
-            return 0
-        if name == "__read_chk" and c > d:
-            raise RuntimeError("__read_chk: guest buffer too small")
-        if name in ("read", "__read_chk") and a in self.fds:
-            source = self.fds[a]
-            if isinstance(source, bytes):
-                data = source[:c]
-                self.fds[a] = source[c:]
+        if name in ("read", "__read_chk") and (a == 9 or a in self.fds):
+            if name == "__read_chk" and c > d:
+                raise RuntimeError("__read_chk: guest buffer too small")
+            if a == 9:
+                data = os.urandom(min(c, 65536))
             else:
-                data = source.read(min(c, 1 << 20))
+                data, self.fds[a] = self.fds[a][:c], self.fds[a][c:]
             if data:
-                write(b, data)
+                self.uc.mem_write(b, data)
             return len(data)
-        if name == "close" and a in self.fds:
-            file = self.fds.pop(a)
-            if not isinstance(file, bytes):
-                file.close()
+        if name == "close" and (a == 9 or a in self.fds):
+            self.fds.pop(a, None)
             return 0
-        raise RuntimeError(f"unimplemented import {name}")
+        return self.file_api.dispatch(name, a, b, c, d)
+
+    def sort_steps(self, base, count, size):
+        # Binary insertion sort. Run the guest comparator on its own thread,
+        # returning via qsort_next rather than recursively entering Unicorn.
+        for i in range(1, count):
+            low, high = 0, i
+            item = base + i * size
+            while low < high:
+                mid = (low + high) // 2
+                if (yield item, base + mid * size):
+                    high = mid
+                else:
+                    low = mid + 1
+            if low < i:
+                dest = base + low * size
+                value = self.read(item, size)
+                self.uc.mem_write(dest + size, self.read(dest, item - dest))
+                self.uc.mem_write(dest, value)
 
     def math(self, name, a, b, c, d):
         write = self.uc.mem_write

@@ -4,7 +4,7 @@ import ctypes as ct
 import struct
 from pathlib import Path
 
-from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_X0
+from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_SP, UC_ARM64_REG_X0
 
 NONE = 0x3038
 WIDTH, HEIGHT = 1280, 720
@@ -51,6 +51,7 @@ class Angle:
         self.handles = {0: None}
         self.display = None
         self.frame = None
+        self.client_arrays = {}
         self.info = {"swaps": 0}
         self.strings = {}
 
@@ -93,6 +94,11 @@ class Angle:
             values[0x3033] = 1  # EGL_SURFACE_TYPE: EGL_PBUFFER_BIT
         items = [v for pair in values.items() for v in pair] + [NONE]
         return (I * len(items))(*items)
+
+    def integer(self, key):
+        value = I()
+        self.gl.glGetIntegerv(I(key), ct.byref(value))
+        return value.value
 
     def dispatch(self, h, name, a, b, c, d):
         egl = self.egl
@@ -236,6 +242,7 @@ class Angle:
             "glDisable": 1,
             "glFlush": 0,
             "glFinish": 0,
+            "glReleaseShaderCompiler": 0,
             "glColorMask": 4,
             "glDepthMask": 1,
             "glDepthFunc": 1,
@@ -255,6 +262,13 @@ class Angle:
             "glBlendEquationSeparate": 2,
             "glPixelStorei": 2,
             "glUseProgram": 1,
+            "glCompileShader": 1,
+            "glAttachShader": 2,
+            "glDetachShader": 2,
+            "glLinkProgram": 1,
+            "glDeleteShader": 1,
+            "glDeleteProgram": 1,
+            "glUniform1i": 2,
             "glTexParameteri": 3,
             "glBindVertexArray": 1,
             "glEnableVertexAttribArray": 1,
@@ -279,5 +293,149 @@ class Angle:
             ids = (I * a)()
             getattr(self.gl, name)(I(a), ids)
             write(b, bytes(ids))
+            return 0
+        if name == "glTexStorage2D":
+            height = h.uc.reg_read(UC_ARM64_REG_X0 + 4) & 0xFFFFFFFF
+            if d > 8192 or height > 8192 or d * height > 16 << 20:
+                raise RuntimeError("guest texture storage limit")
+            self.gl.glTexStorage2D(I(a), I(b), I(c), I(d), I(height))
+            return 0
+        if name == "glTexSubImage2D":
+            width, height, fmt, kind = (
+                h.uc.reg_read(UC_ARM64_REG_X0 + i) & 0xFFFFFFFF for i in range(4, 8)
+            )
+            (ptr,) = struct.unpack("<Q", h.read(h.uc.reg_read(UC_ARM64_REG_SP), 8))
+            if fmt != 0x1908 or kind != 0x1401 or width * height > 16 << 20:
+                raise RuntimeError(f"unsupported texture format {fmt:#x}/{kind:#x} {width}x{height}")
+            # Never expose guest pointers to the driver, even as offsets into a PBO.
+            for key in (0x88EF, 0xCF2, 0xCF3, 0xCF4, 0xCF5):
+                value = I()
+                self.gl.glGetIntegerv(I(key), ct.byref(value))
+                if value.value not in ((1, 2, 4) if key == 0xCF5 else (0,)):
+                    raise RuntimeError(f"non-contiguous GL unpack {key:#x}")
+            data = h.read(ptr, width * height * 4)
+            self.gl.glTexSubImage2D(
+                I(a), I(b), I(c), I(d), I(width), I(height), I(fmt), I(kind), S(data)
+            )
+            self.info["texture_uploads"] = self.info.get("texture_uploads", 0) + 1
+            return 0
+        if name == "glBufferData" and b <= 64 << 20:
+            data = S(h.read(c, b)) if c else None
+            self.gl.glBufferData(I(a), ct.c_ssize_t(b), data, I(d))
+            return 0
+        if name == "glBufferSubData" and c <= 64 << 20:
+            self.gl.glBufferSubData(I(a), ct.c_ssize_t(b), ct.c_ssize_t(c), S(h.read(d, c)))
+            return 0
+        if (
+            name
+            in ("glDeleteBuffers", "glDeleteTextures", "glDeleteVertexArrays", "glDeleteFramebuffers")
+            and a <= 4096
+        ):
+            getattr(self.gl, name)(I(a), S(h.read(b, a * 4)))
+            return 0
+        if name == "glInvalidateFramebuffer" and b <= 32:
+            self.gl.glInvalidateFramebuffer(I(a), I(b), S(h.read(c, 4 * b)))
+            return 0
+        if name == "glGetShaderPrecisionFormat":
+            limits, precision = (I * 2)(), I()
+            self.gl.glGetShaderPrecisionFormat(I(a), I(b), limits, ct.byref(precision))
+            write(c, bytes(limits))
+            write(d, bytes(precision))
+            return 0
+        if name == "glCreateShader":
+            return self.gl.glCreateShader(I(a))
+        if name == "glCreateProgram":
+            return self.gl.glCreateProgram()
+        if name == "glShaderSource" and 0 < b <= 64:
+            sources = []
+            for i in range(b):
+                (addr,) = struct.unpack("<Q", h.read(c + i * 8, 8))
+                length = struct.unpack("<i", h.read(d + i * 4, 4))[0] if d else -1
+                if length > 1 << 20:
+                    raise RuntimeError("shader too large")
+                sources.append(h.cstr(addr) if length < 0 else h.read(addr, length))
+            self.gl.glShaderSource(I(a), I(b), (S * b)(*sources), (I * b)(*map(len, sources)))
+            return 0
+        if name in ("glGetShaderiv", "glGetProgramiv"):
+            value = (I * 3)()
+            getattr(self.gl, name)(I(a), I(b), value)
+            write(c, bytes(value)[: 12 if b == 0x8267 else 4])
+            return 0
+        if name in ("glGetShaderInfoLog", "glGetProgramInfoLog") and 0 < b <= 65536:
+            text = ct.create_string_buffer(b)
+            size = I()
+            getattr(self.gl, name)(I(a), I(b), ct.byref(size), text)
+            if c:
+                write(c, bytes(size))
+            write(d, text.raw[: size.value + 1])
+            return 0
+        if name in ("glGetUniformLocation", "glGetAttribLocation"):
+            return getattr(self.gl, name)(I(a), S(h.cstr(b)))
+        if name == "glBindAttribLocation":
+            self.gl.glBindAttribLocation(I(a), I(b), S(h.cstr(c)))
+            return 0
+        if name in ("glGetActiveUniform", "glGetActiveAttrib") and 0 < c <= 65536:
+            length, size, kind = I(), I(), I()
+            buf = ct.create_string_buffer(c)
+            getattr(self.gl, name)(
+                I(a), I(b), I(c), ct.byref(length), ct.byref(size), ct.byref(kind), buf
+            )
+            if d:
+                write(d, bytes(length))
+            for i, data in enumerate((bytes(size), bytes(kind), buf.raw[: length.value + 1]), 4):
+                write(h.uc.reg_read(UC_ARM64_REG_X0 + i), data)
+            return 0
+        if (
+            name in ("glUniform4fv", "glUniform1iv", "glUniformMatrix4fv", "glUniformMatrix3fv")
+            and b <= 4096
+        ):
+            if name.startswith("glUniformMatrix"):
+                stride = 64 if name == "glUniformMatrix4fv" else 36
+                getattr(self.gl, name)(I(a), I(b), I(c), S(h.read(d, b * stride)))
+            else:
+                stride = 16 if name == "glUniform4fv" else 4
+                getattr(self.gl, name)(I(a), I(b), S(h.read(c, b * stride)))
+            return 0
+        if name == "glVertexAttribPointer":
+            stride = h.uc.reg_read(UC_ARM64_REG_X0 + 4)
+            address = h.uc.reg_read(UC_ARM64_REG_X0 + 5)
+            key = (self.integer(0x85B5), a)
+            if self.integer(0x8894):  # Bound GL_ARRAY_BUFFER: the last argument is a byte offset.
+                if address > 64 << 20:
+                    raise RuntimeError("invalid buffer offset")
+                old = self.client_arrays.pop(key, None)
+                if old:
+                    self.gl.glDeleteBuffers(1, ct.byref(old[0]))
+                self.gl.glVertexAttribPointer(I(a), I(b), I(c), I(d), I(stride), P(address))
+            else:
+                base = next((start for start in reversed(h.allocations) if start <= address), 0)
+                size = h.allocations.get(base, 0) - (address - base)
+                if not 0 < size <= 16 << 20:
+                    raise RuntimeError("unknown client vertex array extent")
+                if key in self.client_arrays:
+                    buffer = self.client_arrays[key][0]
+                else:
+                    buffer = I()
+                    self.gl.glGenBuffers(1, ct.byref(buffer))
+                self.gl.glBindBuffer(0x8892, buffer)
+                self.gl.glVertexAttribPointer(I(a), I(b), I(c), I(d), I(stride), P())
+                self.gl.glBindBuffer(0x8892, 0)
+                self.client_arrays[key] = (buffer, address, size)
+            return 0
+        if name in ("glDrawElements", "glDrawArrays"):
+            vao = self.integer(0x85B5)
+            previous = self.integer(0x8894)
+            for (array, index), (buffer, address, size) in self.client_arrays.items():
+                if array == vao:
+                    self.gl.glBindBuffer(0x8892, buffer)
+                    self.gl.glBufferData(0x8892, ct.c_ssize_t(size), S(h.read(address, size)), 0x88E0)
+            self.gl.glBindBuffer(0x8892, previous)
+            if name == "glDrawElements":
+                if not self.integer(0x8895) or d > 64 << 20:
+                    raise RuntimeError("expected bound GL_ELEMENT_ARRAY_BUFFER")
+                self.gl.glDrawElements(I(a), I(b), I(c), P(d))
+            else:
+                self.gl.glDrawArrays(I(a), I(b), I(c))
+            self.info["draws"] = self.info.get("draws", 0) + 1
             return 0
         raise RuntimeError(f"unimplemented graphics import {name}")
