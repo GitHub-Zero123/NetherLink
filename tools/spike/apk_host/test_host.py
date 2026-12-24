@@ -80,6 +80,86 @@ class HostTest(unittest.TestCase):
         guest("AAsset_close", file)
         self.assertNotIn(file, h.files)
 
+    def test_guest_python_can_validate_and_reopen_urandom(self):
+        from unittest.mock import patch
+
+        h = Host()
+        path = h.blob(b"/dev/urandom\0")
+        buf = h.alloc(2500)
+        fd = h.file_io("__open_2", path, 0x80000, 0, 0)
+        second = h.file_io("open", path, 0, 0, 0)
+        self.assertNotEqual(fd, second)
+        self.assertEqual(h.file_io("stat", path, buf, 0, 0), 0)
+        metadata = h.read(buf, 128)
+        self.assertEqual(struct.unpack_from("<I", metadata, 16)[0], 0o020666)
+        self.assertEqual(struct.unpack_from("<Q", metadata, 32)[0], 0x109)
+        for number in (fd, second):
+            h.uc.mem_write(buf, bytes(128))
+            self.assertEqual(h.file_io("fstat", number, buf, 0, 0), 0)
+            self.assertEqual(h.read(buf, 128), metadata)
+            with patch("os.urandom", return_value=b"Z" * 2500) as entropy:
+                self.assertEqual(h.file_io("read", number, buf, 2500, 0), 2500)
+                entropy.assert_called_once_with(2500)
+                self.assertEqual(h.read(buf, 2500), b"Z" * 2500)
+            self.assertEqual(h.file_io("close", number, 0, 0, 0), 0)
+            self.assertEqual(h.file_io("fstat", number, buf, 0, 0), -1)
+            self.assertEqual(h.file_io("read", number, buf, 1, 0), -1)
+
+    def test_strtol_detects_base_and_sets_guest_endptr(self):
+        h = Host()
+        end = h.alloc(8)
+        for text, value, used in [
+            (b"0", 0, 1),
+            (b"  +0179", 15, 6),
+            (b"-0x1f!", -31, 5),
+            (b"54x", 54, 2),
+            (b" +", 0, 0),
+        ]:
+            p = h.blob(text + b"\0")
+            self.assertEqual(h.dispatch("strtol", p, end, 0, 0), value)
+            self.assertEqual(h.read(end, 8), struct.pack("<Q", p + used))
+
+    def test_world_loading_integer_and_null_string_adapters(self):
+        h = Host()
+        text = h.blob(b" -4294967297tail\0")
+        self.assertEqual(h.dispatch("atoll", text, 0, 0, 0), -4294967297)
+        self.assertEqual(h.jni.dispatch("jni:167", h.jni.env, 0, 0, 0), 0)
+
+    def test_utc_mktime_normalizes_fields(self):
+        h = Host()
+        tm = h.blob(struct.pack("<9i20x", 0, 0, 24, 31, 11, 69, -1, -1, -1))
+        self.assertEqual(h.dispatch("mktime", tm, 0, 0, 0), 0)
+        self.assertEqual(struct.unpack("<9i", h.read(tm, 36)), (0, 0, 0, 1, 0, 70, 4, 0, 0))
+        other = h.alloc(56)
+        h.dispatch("localtime_r", h.blob(bytes(8)), other, 0, 0)
+        self.assertEqual(h.read(tm, 56), h.read(other, 56))
+
+    def test_environment_is_private_and_updates_environ(self):
+        h = Host()
+        key = h.blob(b"PATH\0")
+        self.assertEqual(h.dispatch("getenv", key, 0, 0, 0), 0)
+        value = h.blob(b"PATH=/guest\0")
+        self.assertEqual(h.dispatch("putenv", value, 0, 0, 0), 0)
+        self.assertEqual(h.text(h.dispatch("getenv", key, 0, 0, 0)), "/guest")
+        env = struct.unpack("<Q", h.read(h.data_symbols["environ"], 8))[0]
+        self.assertEqual(h.read(env, 16), struct.pack("<QQ", value, 0))
+        self.assertEqual(h.dispatch("unsetenv", key, 0, 0, 0), 0)
+        self.assertEqual(h.dispatch("getenv", key, 0, 0, 0), 0)
+
+    def test_guest_cwd_and_bounded_copy(self):
+        h = Host()
+        buf = h.blob(b"xxxxx")
+        self.assertEqual(h.dispatch("getcwd", buf, 1, 0, 0), 0)
+        self.assertEqual(h.dispatch("getcwd", buf, 2, 0, 0), buf)
+        self.assertEqual(h.read(buf, 3), b"/\0x")
+        cwd = h.dispatch("getcwd", 0, 0, 0, 0)
+        self.assertEqual(h.text(cwd), "/")
+        h.heap.free(cwd)
+        src = h.blob(b"longer\0")
+        self.assertEqual(h.dispatch("strlcpy", buf, src, 4, 0), 6)
+        self.assertEqual(h.read(buf, 5), b"lon\0x")
+        self.assertEqual(h.dispatch("strlcpy", 0, src, 0, 0), 6)
+
     def test_data_mount_is_copy_on_write_and_confined(self):
         raw = BytesIO()
         with ZipFile(raw, "w") as z:
@@ -203,6 +283,13 @@ class HostTest(unittest.TestCase):
         h = Host()
         self.assertEqual(h.dispatch("socket", 2, 2, 0, 0), -1)
         self.assertEqual(h.read(h.scheduler.current.errno, 4), struct.pack("<i", 100))
+
+    def test_mprotect_can_only_reassert_mapped_data_permissions(self):
+        h = Host()
+        self.assertEqual(h.dispatch("mprotect", HEAP, 0x304, 3, 0), 0)
+        for addr, flags in [(HEAP, 7), (HEAP + 1, 3), (HEAP + HEAP_SIZE, 3)]:
+            with self.assertRaises(RuntimeError):
+                h.dispatch("mprotect", addr, 0x304, flags, 0)
 
     def test_sparse_reservation_and_partial_unmap(self):
         h = Host()
@@ -546,6 +633,7 @@ class HostTest(unittest.TestCase):
             va = h.blob(struct.pack("<QQQii", stack, 0, 0, 0, 0))
             return j.strings[j.invoke(35, j.activity, ident, va)]
 
+        self.assertEqual(query("getRomSize"), str(h.fs.space("/data/files").capacity))
         self.assertEqual(query("getInternalStoragePath"), "/data")
         self.assertEqual(query("getFilesStoragePath"), "/data/files")
         self.assertEqual(query("getFileSharingStoragePath"), "/sdcard/files")

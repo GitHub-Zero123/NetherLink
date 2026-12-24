@@ -18,6 +18,7 @@ from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
 from .angle import HEIGHT, WIDTH, Angle
 from .assets import AssetProvider
 from .interpreter import inspect_interpreter
+from .jni import HTTP_FAILED
 from .loader import load
 from .native import png
 from .offline import DEFAULT_WORLD, ENTRY, OfflineLaunch, mount_world_config
@@ -182,6 +183,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
     libraries = load(host, apk, name)
     lib = libraries[-1]
     host.rpc_entry = lib.exports.get(ENTRY)
+    jni.http_failed = next((s.exports[HTTP_FAILED] for s in libraries if HTTP_FAILED in s.exports), None)
     if goal in ("python", "world"):
         jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal == "world", world_id=world_id)
     result = {
@@ -257,6 +259,8 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
             for _ in range(budget):
                 advance(host)
                 if jni.launch is not None and jni.launch.done:
+                    if host.scheduler.progress:
+                        host.scheduler.progress(host)
                     result["paused"] = "in world" if goal == "world" else "python ready"
                     break
                 if jni.ready_at is not None:
@@ -300,7 +304,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
         result["ticks"] = jni.ticks
         result["engine_ready"] = jni.ready_at is not None
         if jni.launch:
-            result["offline"] = jni.launch.report()
+            result["offline"] = jni.launch.report(host.fs)
             if jni.ready_at is not None and not jni.launch.proof:
                 result["interpreter"] = inspect_interpreter(host)
         result["ready_at_tick"] = jni.ready_at
@@ -333,11 +337,17 @@ class Progress:
     def __init__(self, emit):
         self.emit = emit
         self.start = self.next_at = time.monotonic()
+        self.stage = None
 
     def __call__(self, host):
         now = time.monotonic()
-        if now < self.next_at:
+        launch = host.jni.launch
+        stage = launch.stage if launch and host.jni.ready_at is not None else "bootstrap"
+        if now < self.next_at and self.stage == stage:
             return
+        # A subsequent long resource load must not hide a completed probe
+        # or the fact that the one-shot world request was accepted.
+        self.stage = stage
         self.next_at = now + 10
         self.emit(
             {
@@ -348,9 +358,9 @@ class Progress:
                 "swaps": host.angle.info["swaps"] if host.angle else 0,
                 "heap_reuses": host.heap.reused,
                 "engine_ready": host.jni.ready_at is not None,
-                "stage": host.jni.launch.stage
-                if host.jni.launch and host.jni.ready_at is not None
-                else "bootstrap",
+                "stage": stage,
+                "probe": launch.proof if launch else None,
+                "in_world": bool(launch and launch.in_world),
             }
         )
 

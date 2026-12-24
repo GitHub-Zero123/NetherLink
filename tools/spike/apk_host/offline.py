@@ -17,6 +17,7 @@ SESSION = "/data/files/nl/win64"
 SCRIPT = SESSION + "/start_world.py"
 WORLDS = "/data/files/nl/worlds"
 DEFAULT_WORLD = "win64_test"
+DATA_ROOTS = ("/sdcard/files", "/data/files")
 SECOND = 1_000_000_000
 
 
@@ -66,7 +67,7 @@ def world_request(fs, world_id):
     except OSError as error:
         raise RuntimeError(f"cannot stage guest world launcher: {error}") from error
     config = {
-        "DATA_ROOTS": ["/sdcard/files", "/data/files"],
+        "DATA_ROOTS": DATA_ROOTS,
         "SESSION_DIR": SESSION,
         "WORLDS_DIR": WORLDS,
         "NL_CONFIG": {
@@ -200,8 +201,23 @@ class OfflineLaunch:
         self.pending = None
         self.next_try = jni.host.scheduler.now + SECOND
 
-    def report(self):
-        return {
+    def world_files(self, fs):
+        # A created save is useful evidence even when level confirmation
+        # times out. It is not itself evidence of entering the world.
+        result = {}
+        for root in DATA_ROOTS:
+            folder = f"{root}/minecraftWorlds/{self.world_id}"
+            for name in ("level.dat", "db/CURRENT"):
+                try:
+                    meta = fs.stat(f"{folder}/{name}")
+                except OSError:
+                    continue
+                if not meta.directory:
+                    result[f"{folder}/{name}"] = meta.size
+        return result
+
+    def report(self, fs=None):
+        report = {
             "stage": self.stage,
             "pending": self.pending is not None and "received_at" not in self.history[-1],
             "probe": self.proof,
@@ -210,3 +226,6 @@ class OfflineLaunch:
             "requests": self.history,
             "import_errors": self.import_errors,
         }
+        if self.world and fs is not None:
+            report["save_files"] = self.world_files(fs)
+        return report

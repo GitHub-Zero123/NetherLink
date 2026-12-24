@@ -51,18 +51,19 @@ def summary(host):
     }
 
 
-def trial(snapshot, count, *, reload=False, probe=False):
+def trial(snapshot, count, *, reload=False, probe=False, world=False):
     start = time.perf_counter()
     host = snapshot.host
     snapshot.restore()
     if reload:
         reload_adapters()
     bind_adapters(host)
+    probe = probe or world
     if probe:
         if not host.rpc_entry:
             raise RuntimeError("guest has no nativeJsCall entry")
         offline.OfflineLaunch.check_assets(host.fs)
-        host.jni.launch = offline.OfflineLaunch(host.rpc_entry)
+        host.jni.launch = offline.OfflineLaunch(host.rpc_entry, world=world)
     restored = time.perf_counter()
     target = host.jni.ticks + count
     report = {}
@@ -77,7 +78,7 @@ def trial(snapshot, count, *, reload=False, probe=False):
         report["blocked"] = str(exc)
     report.update(summary(host))
     if probe:
-        report["offline"] = host.jni.launch.report()
+        report["offline"] = host.jni.launch.report(host.fs)
     report["restore_s"] = round(restored - start, 4)
     report["total_s"] = round(time.perf_counter() - start, 4)
     return report
@@ -91,7 +92,11 @@ def main():
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--at", type=int, default=25, help="checkpoint after this many ticks")
     parser.add_argument("--steps", type=int, default=7, help="number of ticks in each trial")
-    parser.add_argument("--probe", action="store_true", help="attempt guest Python RPC after readiness")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="attempt guest Python RPC after readiness")
+    mode.add_argument(
+        "--world", action="store_true", help="launch an isolated world after the checkpoint"
+    )
     parser.add_argument("--repeat", type=int, help="non-interactive number of trials")
     args = parser.parse_args()
     if not 1 <= args.at <= MAX_TICKS or not 1 <= args.steps <= MAX_TICKS:
@@ -125,9 +130,13 @@ def main():
         if args.repeat:
             failed = False
             for _ in range(args.repeat):
-                report = trial(snapshot, args.steps, probe=args.probe)
+                report = trial(snapshot, args.steps, probe=args.probe, world=args.world)
                 emit(report)
-                failed |= "blocked" in report or (args.probe and not report["offline"]["probe"])
+                failed |= (
+                    "blocked" in report
+                    or (args.probe and not report["offline"]["probe"])
+                    or (args.world and not report["offline"]["in_world"])
+                )
             return 2 if failed else 0
         print("Enter: run | r: reload adapters and run | q: quit", file=sys.stderr, flush=True)
         for line in sys.stdin:
@@ -138,7 +147,7 @@ def main():
                 print("Expected Enter, r or q", file=sys.stderr, flush=True)
                 continue
             try:
-                emit(trial(snapshot, args.steps, reload=cmd == "r", probe=args.probe))
+                emit(trial(snapshot, args.steps, reload=cmd == "r", probe=args.probe, world=args.world))
             except (SyntaxError, ImportError) as exc:
                 emit({"reload_error": str(exc)})
             except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:

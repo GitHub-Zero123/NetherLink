@@ -55,6 +55,18 @@ class Mappings:
                 if start < LOW or start + size > HIGH or self._range(start, start + size):
                     start = self._gap(size)
         end = start + size
+        # Loaded DSOs sometimes reassert RW on their own data pages. Only
+        # acknowledge an exact no-op, never grant permissions outside mmap.
+        if (
+            name == "mprotect"
+            and start < LOW
+            and not start % PAGE
+            and prot == 3
+            and any(
+                lo <= start and end <= hi + 1 and mode == prot for lo, hi, mode in self.cpu.mem_regions()
+            )
+        ):
+            return 0
         if start % PAGE or start < LOW or end > HIGH:
             raise RuntimeError(f"invalid mapping address {start:#x}")
         old = self._range(start, end)

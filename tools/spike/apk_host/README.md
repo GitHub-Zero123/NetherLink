@@ -1,6 +1,6 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**已在 Windows 上从本地 APK 绘制真实加载界面，确认游戏内 CPython 2.7.13 已启动；尚未进入菜单或世界**。
+独立实验，不接入发布包或 `nlk`。**Windows 上已从本地游戏 APK 收到 CPython 2.7.13 的计算结果，离线启动脚本已在虚拟存储中生成测试存档**。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
@@ -133,10 +133,13 @@ python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs 
 .\tools\spike\apk_host\warm.ps1 --at 150 --steps 10 --repeat 2
 # 排查 Python 初始化，可选用更晚的检查点；首次仍要等到该 tick。
 .\tools\spike\apk_host\warm.ps1 --at 655 --steps 20 --probe
+# 从独立的内存卷尝试离线进入测试世界，不读写真实存档。
+.\tools\spike\apk_host\warm.ps1 --at 655 --steps 500 --world
 ```
 
 `--at` 是检查点的 tick 数，`--steps` 是每轮从该点继续执行的 tick 数。此处 `--probe` 在
-**恢复后**启用只读 Python RPC，不会提交启动世界的请求。方法调用失败或未在窗口内取得结果时，
+**恢复后**启用只读 Python RPC，不会提交启动世界的请求。互斥选项 `--world` 经过同一探测后，
+每轮只在隔离卷中提交一次启动请求。方法调用失败或未在窗口内取得目标结果时，
 批量探测返回非零。交互模式可修正后再试。`r` 适用于 runtime、jni、file_api、scheduler、
 angle、offline 的方法修改。改初始化、数据布局、加载器、DLL 或检查点之前的行为需重启。
 
@@ -173,7 +176,7 @@ $r | Format-List engine_ready,ready_at_tick,top_screen,paused,blocked,heap
 [OfflineLauncher](../../../android/app/src/main/java/dev/netherlink/game/OfflineLauncher.java)
 开始尝试 Python 桥的时机，并不表示 Python 桥、登录或存档已就绪。
 `ready_at_tick` 记录当时已完成的 tick 数，`top_screen` 只保留最近一次界面名，不输出其他业务消息。
-`--progress` 向 stderr 输出时间、回调和资源请求计数等，便于区分单轮资源解析和停滞；
+`--progress` 向 stderr 输出时间、回调和资源请求计数等，业务阶段变化时立即报告，不必等下一次定时输出；
 stdout 仍是最终 JSON。ANGLE 也可能向 stderr 写入编译器警告。
 
 本机一次完整冷启动（启用 Win64 模块）：`paused="engine ready"`、`engine_ready=true`、
@@ -205,7 +208,7 @@ python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-li
 
 ```powershell
 # 已设置 NL_ENGINE_APK、NL_ANGLE 和 NL_NATIVE_LIBC。只使用本地、可信的开发版 APK。
-python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-python --progress > "$work/python.json"
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --fast --until-python --progress > "$work/python.json"
 $r = Get-Content -Raw "$work/python.json" | ConvertFrom-Json
 $r | Format-List paused,blocked,ticks,engine_ready,top_screen
 $r.offline | ConvertTo-Json -Depth 5
@@ -224,14 +227,29 @@ $r.offline | ConvertTo-Json -Depth 5
 只读探测在收到 `Reject(-1)` 后可重试，确认关卡时也会重试尚未就绪的结果；启动脚本至多提交一次。
 只有 `offline.in_world=true` 才表示收到了进世界的确认。
 
-**当前阻塞**：本机游戏包在初始化中报告 `singletonMgr`、`webview` 导入失败。
-`offline.import_errors` 汇总已知模块和次数，不回传异常原文。调试会话里连续 60 次探测均收到
-`Reject(-1)`，未收到带结果的回调。目前不能判断是模块查找、环境差异还是缺少启动步骤。
-`--until-python` 和 `--until-world` 是验收目标，不是已跑通的里程碑；遇到阻塞返回 2 并保留 JSON。
+**实测：Python RPC 已通过。** 3.10.100.301421 + Win64 加速 DLL + `--fast`，一次独立冷启动
+耗时 381 秒（同时有其他测试）。第 599 tick 收到引擎事件，第 600、604 tick 收到 `Reject(-1)`，
+第 661 tick 收到成功码 0 和 `{"ret":[42,"2.7.13"]}`，`paused="python ready"`，`import_errors={}`。
+第 655 tick 的调试快照恢复实测约 3–8 秒，不含之后的 Python 初始化时间。
+
+之前的 `singletonMgr` 和 `webview` 实际已经在执行。二者都在间接导入 `random` 时失败：
+客端可以打开 `/dev/urandom`，但 `fstat` 对其返回 EBADF。现在每次打开分配独立的虚拟描述符，
+`stat` 和 `fstat` 报告一致的设备信息，随机字节仍由 `os.urandom` 提供。无需替换游戏模块。
+解压后的 `vanilla.mcp` 只在首次读取时缓存并按卷写时复制，避免大量反向 seek 反复解压。
+
+**离线存档**：脚本的 `execfile` 已返回 `{"ret":null}`；客端在
+`/sdcard/files/minecraftWorlds/win64_test/` 生成 `level.dat` 与 `db/CURRENT`。
+`offline.save_files` 只记录文件的逻辑字节数，不能替代 `in_world`。默认不写入 Windows 存档目录。
+
+调试记录：从第 655 tick 恢复的旧会话在第 694 tick 出现原生内存访问错误。
+另一轮不使用快照的启动在补齐适配接口后继续到了第 907 tick；其中第 897 tick 的
+`top_screen` 是 `world_loading_progress_screen - local_world_load`，随后客端记录了
+`Player connected: NetherLink`。会话中断前未收到有效关卡确认，尚不能据此判断可玩。
+复测这段应给足 tick 预算，例如 `warm.ps1 --at 655 --steps 500 --world`。
 
 ```powershell
 python -m unittest tools.spike.apk_host.test_offline -v
-# RPC 验收测试（需上面的环境变量；在当前样本上预计失败）：
+# RPC 冷启动验收测试（需上面的环境变量，耗时较长）：
 $env:NL_PYTHON_PROBE = '1'
 python -m unittest tools.spike.apk_host.test_offline.OfflineTests.test_real_guest -v
 ```
@@ -380,4 +398,4 @@ print(worlds.space(), result["filesystem"])
 - [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
   Python 跳板、有界堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-下一步是定位游戏内模块导入失败的差异，拿到第一条有效 RPC 结果后，再验证离线存档启动和持久化。
+下一步需要分别验证进入关卡、首个可交互帧和存档持久化，不以加载动画或存档存在作为可玩证据。

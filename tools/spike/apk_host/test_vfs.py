@@ -13,7 +13,7 @@ if not __package__:
     sys.path.insert(0, str(HostPath(__file__).resolve().parents[1]))
     __package__ = "apk_host"
 
-from .assets import install
+from .assets import ApkAssets, install
 from .memory_volume import MemoryVolume, app_filesystem
 from .runtime import Host
 from .vfs import FileSystem, OpenMode, Source
@@ -75,6 +75,28 @@ class StorageTests(unittest.TestCase):
         f.truncate(2)
         self.assertEqual(self.fs.space("/app").available, 8)
         f.close()
+
+    def test_compressed_script_package_inflates_once_per_seed(self):
+        from unittest.mock import patch
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        data = BytesIO()
+        with ZipFile(data, "w", ZIP_DEFLATED) as z:
+            z.writestr("assets/assets/vanilla.mcp", b"abcdefgh")
+        with ZipFile(data) as apk, patch.object(apk, "read", wraps=apk.read) as read:
+            install(self.fs, ApkAssets(apk), "assets/vanilla.mcp", "/app/pkg", False)
+            read.assert_not_called()
+            f = self.fs.open("/app/pkg", RW)
+            self.assertEqual(f.read_at(6, 2), b"gh")
+            self.assertEqual(f.read_at(0, 2), b"ab")
+            f.close()
+            other = self.fs.open("/app/pkg", RW)
+            self.assertEqual(other.read_at(4, 2), b"ef")
+            other.write_at(0, b"A")
+            self.assertEqual(other.read_at(0, 4), b"Abcd")
+            other.close()
+            read.assert_called_once()
+            self.assertEqual(apk.read("assets/assets/vanilla.mcp"), b"abcdefgh")
 
     def test_readonly_and_lazy_asset_seed(self):
         reads = []
@@ -157,6 +179,8 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(call("fwrite", c("12345"), 1, 5, stream), 0)
         self.assertEqual(call("ferror", stream), 1)
         self.assertEqual(h.read(h.scheduler.current.errno, 4), struct.pack("<i", errno.ENOSPC))
+        self.assertEqual(call("clearerr", stream), 0)
+        self.assertEqual(call("ferror", stream), 0)
         self.assertEqual(call("fclose", stream), 0)
         fd = call("open", filename, 2, 0)
         self.assertEqual(call("read", fd, buf, 7), 6)
@@ -176,6 +200,24 @@ class StorageTests(unittest.TestCase):
         call("closedir", folder)
         self.assertEqual(call("unlink", filename), 0)
         self.assertEqual(available(), 10)
+
+    def test_getc_pushback_and_seek(self):
+        h = Host(fs=self.fs)
+        path = "/app/script"
+        self.fs.seed(path, Source(2, lambda: BytesIO(b"\xffA")))
+        stream = h.file_io("fopen", h.blob(path.encode() + b"\0"), h.blob(b"r\0"), 0, 0)
+        buf = h.alloc(2)
+        self.assertEqual(h.file_io("getc", stream, 0, 0, 0), 255)
+        self.assertEqual(h.file_io("ungetc", 66, stream, 0, 0), 66)
+        self.assertEqual(h.file_io("fread", buf, 1, 2, stream), 2)
+        self.assertEqual(h.read(buf, 2), b"BA")
+        self.assertEqual(h.file_io("getc", stream, 0, 0, 0), -1)
+        self.assertEqual(h.file_io("feof", stream, 0, 0, 0), 1)
+        self.assertEqual(h.file_io("ungetc", 67, stream, 0, 0), 67)
+        self.assertEqual(h.file_io("feof", stream, 0, 0, 0), 0)
+        self.assertEqual(h.file_io("fseek", stream, 0, 0, 0), 0)
+        self.assertEqual(h.file_io("getc", stream, 0, 0, 0), 255)
+        h.file_io("fclose", stream, 0, 0, 0)
 
     def test_redirect_world_storage_without_modifying_runtime(self):
         paths = []

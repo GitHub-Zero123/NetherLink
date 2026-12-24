@@ -2,8 +2,11 @@
 
 import errno
 from collections.abc import Iterable
+from functools import cache
+from io import BytesIO
 from pathlib import PurePosixPath as Path
 from typing import Protocol
+from zipfile import ZIP_STORED
 
 from .vfs import FileSystem, Source, guest_path
 
@@ -24,6 +27,20 @@ class ApkAssets:
         self.apk = apk
 
     def _source(self, entry):
+        # The guest importer seeks backwards hundreds of times. ZipExtFile
+        # would re-inflate from byte zero on each rewind. Cache only this
+        # bounded, immutable seed; the guest volume still owns all writes.
+        if (
+            entry.filename == "assets/assets/vanilla.mcp"
+            and entry.compress_type != ZIP_STORED
+            and entry.file_size <= 64 << 20
+        ):
+
+            @cache
+            def read_package():
+                return self.apk.read(entry)
+
+            return Source(entry.file_size, lambda: BytesIO(read_package()))
         return Source(entry.file_size, lambda: self.apk.open(entry))
 
     def lookup(self, path):

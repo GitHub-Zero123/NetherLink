@@ -39,7 +39,10 @@ IMPORTS = {
     "rewind",
     "feof",
     "ferror",
+    "clearerr",
     "fgets",
+    "getc",
+    "ungetc",
     "fputs",
     "fputc",
     "opendir",
@@ -81,6 +84,12 @@ def signed(n):
     return n - (1 << 64) if n >> 63 else n
 
 
+def urandom_stat():
+    # bionic arm64 struct stat: st_mode at 16, st_rdev at 32.
+    # Device 1:9; keep the virtual devfs distinct from guest app storage.
+    return struct.pack("<QQII8xQ16xi68x", 2, 9, 0o020666, 1, 0x109, 4096)
+
+
 def stat_bytes(meta: Metadata, writable: bool):
     # Linux arm64 struct stat: st_mode @16, st_size @48, st_blksize @56.
     mode = (0o40555 if meta.directory else 0o100444) | (0o200 if writable else 0)
@@ -111,6 +120,7 @@ class Description:
     offset: int = 0
     eof: bool = False
     error: bool = False
+    pushed: bytes = b""
 
     def seek(self, offset, whence):
         if whence not in (0, 1, 2):
@@ -119,13 +129,18 @@ class Description:
         if not 0 <= pos < 1 << 63:
             raise OSError(errno.EINVAL, "bad seek position")
         self.offset = pos
+        self.pushed = b""
         self.eof = False
         return pos
 
     def read(self, size):
         if not self.mode.read:
             raise OSError(errno.EBADF, "not readable")
-        data = self.file.read_at(self.offset, min(size, LIMIT))
+        prefix = self.pushed if size else b""
+        rest = min(size, LIMIT) - len(prefix)
+        data = prefix + (self.file.read_at(self.offset + len(prefix), rest) if rest else b"")
+        if prefix:
+            self.pushed = b""
         self.offset += len(data)
         self.eof |= len(data) < size and self.offset >= self.file.stat().size
         return data
@@ -135,6 +150,7 @@ class Description:
             raise OSError(errno.EBADF, "not writable")
         offset = self.file.stat().size if self.mode.append else self.offset
         n = self.file.write_at(offset, data)
+        self.pushed = b""
         self.offset = offset + n
         return n
 
@@ -288,6 +304,18 @@ class FileAPI:
                     write(a, data)
                 return len(data) // b
             return self._write(file, h.read(a, size)) // b
+        if name == "getc":
+            data = self.fd(self.streams.get(a)).read(1)
+            return data[0] if data else -1
+        if name == "ungetc":
+            file = self.fd(self.streams.get(b))
+            # One byte of pushback, without changing the underlying volume.
+            if a & 0xFFFFFFFF == 0xFFFFFFFF or file.pushed or not file.mode.read or not file.offset:
+                return -1
+            file.offset -= 1
+            file.pushed = bytes([a & 255])
+            file.eof = False
+            return a & 255
         if name == "fgets":
             file = self.fd(self.streams.get(c))
             if not 0 < b <= LIMIT:
@@ -317,6 +345,7 @@ class FileAPI:
             "fileno",
             "feof",
             "ferror",
+            "clearerr",
             "ftell",
             "ftello",
             "rewind",
@@ -327,6 +356,9 @@ class FileAPI:
         file = self.fd(a)
         if name == "fileno":
             return a
+        if name == "clearerr":
+            file.eof = file.error = False
+            return 0
         if name == "feof":
             return int(file.eof)
         if name == "ferror":

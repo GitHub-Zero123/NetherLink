@@ -18,7 +18,7 @@ from .offline import (
     OfflineLaunch,
     mount_world_config,
 )
-from .run import run
+from .run import Progress, run
 from .runtime import Host
 from .vfs import OpenMode
 
@@ -55,6 +55,68 @@ class RecordingHost(Host):
 
 
 class OfflineTests(unittest.TestCase):
+    def test_progress_reports_accepted_stages_without_waiting_ten_seconds(self):
+        h = RecordingHost()
+        h.angle = None
+        h.jni.ready_at = 0
+        h.launch.world = True
+        events = []
+        progress = Progress(events.append)
+        progress(h)
+        progress(h)
+        h.tick()
+        h.reply([42, "2.7.13"])
+        progress(h)
+        h.tick()
+        h.reply(None)
+        progress(h)
+        h.tick()
+        h.reply(True)
+        progress(h)
+        self.assertEqual(
+            [e["stage"] for e in events], ["probe", "start_world", "confirm_in_world", "done"]
+        )
+        self.assertEqual(events[1]["probe"]["answer"], 42)
+        self.assertFalse(events[2]["in_world"])
+        self.assertTrue(events[3]["in_world"])
+
+    def test_save_created_is_not_world_entry(self):
+        from io import BytesIO
+
+        from .vfs import Source
+
+        h = RecordingHost()
+        h.launch.world = True
+        path = "/sdcard/files/minecraftWorlds/win64_test/level.dat"
+        h.fs.seed(path, Source(3, lambda: BytesIO(b"abc")))
+        report = h.launch.report(h.fs)
+        self.assertEqual(report["save_files"], {path: 3})
+        self.assertFalse(report["in_world"])
+
+    def test_offline_http_returns_failure_to_original_guest_call(self):
+        from unicorn.arm64_const import UC_ARM64_REG_X0
+
+        from .jni import HTTP_REQUEST
+
+        class OfflineHost(RecordingHost):
+            def dispatch(self, name, a, b, c, d):
+                if name == "test.failed":
+                    self.failure = a, b, c, self.jni.strings[d], self.uc.reg_read(UC_ARM64_REG_X0 + 6)
+                    return 0
+                return super().dispatch(name, a, b, c, d)
+
+        h = OfflineHost()
+        j = h.jni
+        j.http_failed = h.trap("test.failed")
+        cls = j.clazz(HTTP_REQUEST)
+        constructor = j.dispatch(
+            "jni:33", j.env, cls, h.blob(b"<init>\0"), h.blob(b"(Landroid/content/Context;)V\0")
+        )
+        req = j.dispatch("jni:29", j.env, cls, constructor, 0)
+        h.invoke(req, "setHttpUrl", "(Ljava/lang/String;)V", j.string("https://example.invalid/unused"))
+        h.invoke(req, "doRequestAsync", "(J)V", 0x123456789)
+        self.assertEqual(h.failure, (j.env, req, 0x123456789, "java.net.UnknownHostException", 1))
+
     def test_requires_ready_and_matching_callback(self):
         h = RecordingHost()
         h.tick()
@@ -263,3 +325,5 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(report["paused"], "python ready", report.get("blocked"))
         self.assertEqual(report["offline"]["probe"]["answer"], 42)
         self.assertTrue(report["offline"]["probe"]["version"])
+        self.assertNotIn("singletonMgr", report["offline"]["import_errors"])
+        self.assertNotIn("webview", report["offline"]["import_errors"])

@@ -12,6 +12,8 @@ from .offline import CALLBACK
 from .package_info import package_hash
 
 MAIN = "com/mojang/minecraftpe/MainActivity"
+HTTP_REQUEST = "com/xbox/httpclient/HttpClientRequest"
+HTTP_FAILED = "Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed"
 HARDWARE = "com/mojang/minecraftpe/HardwareInformation"
 BATTERY = "com/mojang/minecraftpe/BatteryMonitor"
 THERMAL = "com/mojang/minecraftpe/ThermalMonitor"
@@ -29,6 +31,18 @@ MAIN_STRINGS = {
     "getSysLanguage": "zh_CN",
     "getOSName": "android",
     "getOSVersion": "15",
+    # No distribution SDK or logged-in channel in this offline process.
+    "getAppChannel": "",
+    "getChannel": "",
+    "getMacAddress": "",  # no guest network interface
+    "getMachineCode": "",  # no host identifier
+    "getUnisdkVer": "",
+    "getNetworkISP": "",
+    "getCpuFreq": "0",
+    "getCpuName": "AArch64",
+    "getIMEI": "",  # no telephony device
+    "getFirstDeviceId": "",
+    "getTimeZone": "UTC",
     "getLegacyDeviceID": "",
 }
 CPU_STRINGS = {
@@ -82,6 +96,7 @@ class Jni:
         self.verifiers = {}
         self.verification_results = []
         self.ui_entry = None
+        self.http_failed = None
         self.classes = {}
         self.methods = {}
         self.invoked = []
@@ -218,6 +233,26 @@ class Jni:
             self.objects[ref] = "java/security/PublicKey"
             self.key_specs[ref] = spec
             return ref
+        if slot == 62 and owner == HTTP_REQUEST and self.objects.get(receiver) == owner:
+            # Offline transport. Do not retain URLs, headers or request bodies.
+            if (name, sig) in (
+                ("setHttpUrl", "(Ljava/lang/String;)V"),
+                ("setHttpHeader", "(Ljava/lang/String;Ljava/lang/String;)V"),
+                ("setHttpMethodAndBody", "(Ljava/lang/String;JLjava/lang/String;J)V"),
+            ):
+                return 0
+            if (name, sig) == ("doRequestAsync", "(J)V") and self.http_failed:
+                source = self.host.first_vararg(args)
+                return self.host.tail_call(
+                    self.http_failed,
+                    self.env,
+                    receiver,
+                    source,
+                    self.string("java.net.UnknownHostException"),
+                    self.string("offline"),
+                    self.string(""),
+                    1,
+                )
         if slot == 142 and (owner, name, sig) == (
             "com/xbox/httpclient/NetworkObserver",
             "Initialize",
@@ -277,6 +312,11 @@ class Jni:
                         if path.startswith("/") or self.host.assets.lookup(asset_path(path)) is None:
                             return 0  # BitmapFactory and AssetManager both missed
                     raise RuntimeError(f"image decoding required: {path}")
+                if (name, sig) == ("getRomSize", STRING):
+                    try:
+                        return self.string(str(self.host.fs.space("/data/files").capacity))
+                    except OSError:
+                        return self.string("")
                 if sig == STRING and name in MAIN_STRINGS:
                     return self.string(MAIN_STRINGS[name])
                 if (name, sig) == ("createUUID", STRING):
@@ -416,6 +456,29 @@ class Jni:
                 # Same offline lifecycle as NetherLink's NlGameActivity.
                 self.host.logs.append(("Host", "unisdk_init_skipped"))
                 return 1
+            if slot == 62 and (name, sig) == ("initCCVoice", "()V"):
+                self.host.logs.append(("Host", "voice service unavailable (offline)"))
+                return 0
+            if slot == 62 and (name, sig) == (
+                "setDumpUserInfo",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            ):
+                return 0  # No crash reporter; do not retain guest user information.
+            if slot == 62 and (name, sig) == ("launchGameCallback", "(I)V"):
+                self.host.logs.append(("MCPE", "launchGameCallback"))
+                return 0
+            if slot == 38 and (name, sig) == ("getIsEmulator", "()Z"):
+                return 1  # The guest CPU and Android environment are emulated.
+            if slot == 35 and (name, sig) == ("getPropStr", "(Ljava/lang/String;)Ljava/lang/String;"):
+                return self.string("")  # MainActivity maps absent SDK properties to empty strings.
+            if slot == 62 and (name, sig) == ("postAsync", "(Ljava/lang/String;Ljava/lang/String;)V"):
+                self.host.logs.append(("Host", "HTTP POST unavailable (offline)"))
+                return 0
+            if slot == 62 and (name, sig) == ("releaseMulticast", "()V"):
+                return 0  # No Wi-Fi multicast lock in the offline host.
+            if slot == 35 and (name, sig) == ("reviewNickname", "([B)Ljava/lang/String;"):
+                # EnvManager's unavailable/error response; never claim SDK approval.
+                return self.string(json.dumps({"code": 100, "message": "offline", "regularId": "-1"}))
             if slot == 50 and sig == "()I" and name in MAIN_INTS:
                 return MAIN_INTS[name]
             if slot == 53 and sig == "()J":
@@ -435,6 +498,8 @@ class Jni:
                 in (
                     "checkKeepStartSize",
                     "isTablet",
+                    "isDeviceRooted",  # guest has no root services
+                    "getIsRoot",
                     "hasWriteExternalStoragePermission",
                     "isChromebook",
                     "hasNotchInScreen",
@@ -509,6 +574,15 @@ class Jni:
                 self.objects[ref] = owner
                 self.key_specs[ref] = bytes(self.arrays[h.first_vararg(d)])
                 return ref
+            if owner == HTTP_REQUEST and method == (
+                "jni:33",
+                owner,
+                "<init>",
+                "(Landroid/content/Context;)V",
+            ):
+                ref = h.alloc(8)
+                self.objects[ref] = owner
+                return ref
             raise RuntimeError(f"unsupported Java constructor: {method}")
         if slot == 31:
             return self.clazz("java/lang/Class" if b in self.classes.values() else self.objects[b])
@@ -553,8 +627,16 @@ class Jni:
             if d in (0, 1):
                 self.arrays[b][:] = h.read(c, len(self.arrays[b]))
             return 0
-        if slot == 167:  # NewStringUTF: bootstrap uses ASCII / UTF-8 subset
-            return self.string(h.text(b))
+        if slot == 164:  # GetStringLength counts UTF-16 code units.
+            return len(self.strings[b].encode("utf-16-le", "surrogatepass")) // 2
+        if slot == 165:
+            if c:
+                write(c, b"\1")
+            return h.blob(self.strings[b].encode("utf-16-le", "surrogatepass") + b"\0\0")
+        if slot == 166:
+            return 0
+        if slot == 167:  # NewStringUTF: optional HTTP content type may be null.
+            return self.string(h.text(b)) if b else 0
         if slot == 169:
             if c:
                 write(c, b"\1")

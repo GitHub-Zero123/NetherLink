@@ -32,7 +32,7 @@ from unicorn.arm64_const import (
 
 from .assets import ApkAssets, AssetProvider, asset_path
 from .file_api import IMPORTS as FILE_IMPORTS
-from .file_api import FileAPI
+from .file_api import FileAPI, urandom_stat
 from .heap import INITIAL as HEAP_SIZE
 from .heap import GuestHeap
 from .jni import Jni
@@ -116,6 +116,7 @@ class Host:
         self.profiler = self.alloc(PAGE) if "_ZN5tracy11GetProfilerEv" in self.overrides else 0
         self.logs = []
         self.signals = {}
+        self.environment = {}
         self.keys = {}
         self.rng = random.Random(1)
         # C locale: lconv contains ten non-null strings, even for absent separators.
@@ -382,7 +383,7 @@ class Host:
             for ptr, value in zip((c, d), match.groups()):
                 write(ptr, struct.pack("<i", int(value)))
             return 2
-        if name == "atoi":
+        if name in ("atoi", "atol", "atoll"):
             digits = re.match(rb"\s*([+-]?[0-9]+)", self.cstr(a))
             return int(digits[1]) if digits else 0
         if name == "__strlen_chk":
@@ -436,6 +437,7 @@ class Host:
             "log2",
             "log10",
             "exp",
+            "exp2",
             "fmod",
             "sqrt",
             "cos",
@@ -528,9 +530,20 @@ class Host:
             return a + 32 if 65 <= a <= 90 else a
         if name == "toupper":
             return a - 32 if 97 <= a <= 122 else a
-        if name in ("strtoul", "strtol", "strtoull", "strtoll") and c in (10, 16):
-            pattern = rb"\s*[+-]?(?:0[xX])?[0-9a-fA-F]+" if c == 16 else rb"\s*[+-]?[0-9]+"
-            match = re.match(pattern, self.cstr(a))
+        if name in ("strtoul", "strtol", "strtoull", "strtoll") and c in (0, 8, 10, 16):
+            # Base zero follows C syntax (including legacy leading-zero octal).
+            data = self.cstr(a)
+            if c == 0:
+                digits = data.lstrip()
+                if digits.startswith((b"+", b"-")):
+                    digits = digits[1:]
+                c = 16 if digits.startswith((b"0x", b"0X")) else 8 if digits.startswith(b"0") else 10
+            pattern = {
+                8: rb"\s*[+-]?[0-7]+",
+                10: rb"\s*[+-]?[0-9]+",
+                16: rb"\s*[+-]?(?:0[xX])?[0-9a-fA-F]+",
+            }[c]
+            match = re.match(pattern, data)
             if b:
                 write(b, struct.pack("<Q", a + (match.end() if match else 0)))
             return int(match[0], c) if match else 0
@@ -629,8 +642,22 @@ class Host:
             self.logs.append(("stdout", output[:512].decode("utf8", "replace")))
             return len(output)
         if name == "isatty":
-            self.io.error(25 if a < 3 or a in self.file_api.fds else 9)
+            self.io.error(25 if a < 3 or a in self.fds or a in self.file_api.fds else 9)
             return 0
+        if name == "getcwd":
+            # guest_path resolves relative names from the virtual root.
+            if b == 1 or (a and not b):
+                self.io.error(34 if b else 22)
+                return 0
+            if not a:
+                a = self.heap.malloc(b or 2)
+            write(a, b"/\0")
+            return a
+        if name == "strlcpy":
+            data = self.cstr(b)
+            if c:
+                write(a, data[: c - 1] + b"\0")
+            return len(data)
         if name == "getpid":
             return 1
         if name == "malloc":
@@ -692,31 +719,44 @@ class Host:
         if name == "_ZN5tracy11GetProfilerEv" and self.profiler:
             # Inline frame markers still touch counters on the disconnected profiler.
             return self.profiler
-        if name in self.overrides or name == "getenv":
+        if name in ("putenv", "getenv", "unsetenv"):
+            # Guest-only environment. No inheritance from or writes to Windows.
+            key, sep, _ = self.cstr(a).partition(b"=")
+            if name == "getenv":
+                ref = self.environment.get(key)
+                return ref + len(key) + 1 if ref and not sep else 0
+            if not key or (name == "unsetenv" and sep):
+                return self.io.error(22)
+            if sep:
+                self.environment[key] = a
+            else:
+                self.environment.pop(key, None)
+            values = (*self.environment.values(), 0)
+            vector = self.blob(struct.pack(f"<{len(values)}Q", *values))
+            write(self.data_symbols["environ"], struct.pack("<Q", vector))
+            return 0
+        if name in self.overrides:
             return 0
         if name == "getpagesize":
             return PAGE
+        if name == "mktime":
+            from datetime import datetime, timedelta
+
+            sec, minute, hour, day, month, year = struct.unpack("<6i", self.read(a, 24))
+            years, month = divmod(month, 12)
+            try:
+                moment = datetime(year + 1900 + years, month + 1, 1) + timedelta(
+                    days=day - 1, hours=hour, minutes=minute, seconds=sec
+                )
+            except (ValueError, OverflowError):
+                return self.io.error(75)
+            # Normalize fields using the same UTC clock as guest localtime_r.
+            self.write_tm(a, moment.timetuple())
+            return int((moment - datetime(1970, 1, 1)).total_seconds())
         if name in ("localtime_r", "gmtime_r"):
             # Present UTC consistently, without forwarding the Windows CRT's struct tm.
             (seconds,) = struct.unpack("<q", self.read(a, 8))
-            t = time.gmtime(seconds)
-            write(
-                b,
-                struct.pack(
-                    "<9i4xqQ",
-                    t.tm_sec,
-                    t.tm_min,
-                    t.tm_hour,
-                    t.tm_mday,
-                    t.tm_mon - 1,
-                    t.tm_year - 1900,
-                    (t.tm_wday + 1) % 7,
-                    t.tm_yday - 1,
-                    0,
-                    0,
-                    self.blob(b"UTC\0"),
-                ),
-            )
+            self.write_tm(b, time.gmtime(seconds))
             return b
         if name in ("strftime", "strftime_l"):
             sec, minute, hour, day, month, year, wday, yday, dst = struct.unpack("<9i", self.read(d, 36))
@@ -1017,30 +1057,56 @@ class Host:
             self.asset_provider = ApkAssets(self.apk)
         return self.asset_provider
 
+    def write_tm(self, ptr, t):
+        if not hasattr(self, "utc_label"):
+            self.utc_label = self.blob(b"UTC\0")
+        self.uc.mem_write(
+            ptr,
+            struct.pack(
+                "<9i4xqQ",
+                t.tm_sec,
+                t.tm_min,
+                t.tm_hour,
+                t.tm_mday,
+                t.tm_mon - 1,
+                t.tm_year - 1900,
+                (t.tm_wday + 1) % 7,
+                t.tm_yday - 1,
+                0,
+                0,
+                self.utc_label,
+            ),
+        )
+
     def file_io(self, name, a, b, c, d):
         # CPU and entropy devices are distinct from user-customizable app storage.
         if name in ("open", "__open_2") and b & 3 == 0:
             path = self.text(a)
             data = virtual_cpu_file(path)
-            if data is not None:
-                fd = max([4999, *self.fds]) + 1
-                if fd >= 10000:
+            if data is not None or path == "/dev/urandom":
+                fd = next((i for i in range(5000, 10000) if i not in self.fds), None)
+                if fd is None:
                     return self.io.error(24)
+                # None denotes the entropy device, distinct from EOF (b"").
                 self.fds[fd] = data
                 return fd
-            if path == "/dev/urandom":
-                return 9
-        if name in ("read", "__read_chk") and (a == 9 or a in self.fds):
+        # CPython checks st_dev/st_ino before reusing the open entropy fd.
+        if (name == "fstat" and a in self.fds and self.fds[a] is None) or (
+            name == "stat" and self.text(a) == "/dev/urandom"
+        ):
+            self.uc.mem_write(b, urandom_stat())
+            return 0
+        if name in ("read", "__read_chk") and a in self.fds:
             if name == "__read_chk" and c > d:
                 raise RuntimeError("__read_chk: guest buffer too small")
-            if a == 9:
+            if self.fds[a] is None:
                 data = os.urandom(min(c, 65536))
             else:
                 data, self.fds[a] = self.fds[a][:c], self.fds[a][c:]
             if data:
                 self.uc.mem_write(b, data)
             return len(data)
-        if name == "close" and (a == 9 or a in self.fds):
+        if name == "close" and a in self.fds:
             self.fds.pop(a, None)
             return 0
         return self.file_api.dispatch(name, a, b, c, d)
