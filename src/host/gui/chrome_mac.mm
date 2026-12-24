@@ -14,6 +14,11 @@ namespace nl::gui::mac {
         }
     } // namespace
 
+    void activate(long process) {
+        auto* other = [NSRunningApplication runningApplicationWithProcessIdentifier:static_cast<pid_t>(process)];
+        [other activateWithOptions:NSApplicationActivateAllWindows];
+    }
+
     void adoptWindow(SDL_Window* window) {
         NSWindow* cocoa                  = native(window);
         cocoa.styleMask                 |= NSWindowStyleMaskFullSizeContentView;

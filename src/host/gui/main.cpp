@@ -1,5 +1,6 @@
 #include "desktop.hpp"
 #include "smoke_tree.hpp"
+#include "single_instance.hpp"
 #include "platform_win32.hpp"
 #include "font_file.hpp"
 #include <RmlUi_Platform_Win32.h>
@@ -457,6 +458,15 @@ namespace {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     int run(HINSTANCE instance, bool smoke) {
+        // The smoke test runs beside whatever the user has open.
+        std::optional<nl::gui::InstanceLock> lock;
+        if (!smoke) {
+            lock.emplace(nl::gui::homeDirectory());
+            if (!lock->held()) {
+                lock->reveal();
+                return 0;
+            }
+        }
         auto owner = std::make_unique<Window>();
         app        = owner.get();
         auto& w    = *app;
@@ -492,6 +502,7 @@ namespace {
             nullptr
         );
         if (!w.handle) throw std::runtime_error("Cannot create Win32 window");
+        if (lock) lock->claim(w.handle);
         MARGINS margins{1, 1, 1, 1};
         DwmExtendFrameIntoClientArea(w.handle, &margins);
         SetWindowPos(

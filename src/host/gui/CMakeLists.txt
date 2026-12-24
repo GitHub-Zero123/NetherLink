@@ -59,7 +59,7 @@ netherlink_target_defaults(nl_gui_model)
 target_include_directories(nl_gui_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nl_gui_model PUBLIC NetherLink::host_core)
 
-add_library(nl_gui_bridge STATIC bridge.cpp)
+add_library(nl_gui_bridge STATIC bridge.cpp single_instance.cpp)
 netherlink_target_defaults(nl_gui_bridge)
 target_link_libraries(nl_gui_bridge PUBLIC nl_gui_model PRIVATE NetherLink::cli)
 if(APPLE)

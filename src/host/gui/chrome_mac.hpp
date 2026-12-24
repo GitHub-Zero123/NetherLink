@@ -8,6 +8,8 @@ namespace nl::gui::mac {
 #ifdef __APPLE__
     // Lets the document draw under a transparent title bar; the traffic lights stay native.
     void adoptWindow(SDL_Window* window);
+    // Brings the workbench already running to the front.
+    void activate(long process);
     // Centres the traffic lights in our taller header. AppKit resets them after some layouts,
     // so call this again after resizing, focus and full screen changes.
     void layoutTrafficLights(SDL_Window* window, double headerHeight);
@@ -20,6 +22,7 @@ namespace nl::gui::mac {
     bool reveal(const char* utf8Path);
 #else
     inline void adoptWindow(SDL_Window*) {}
+    inline void activate(long) {}
     inline void layoutTrafficLights(SDL_Window*, double) {}
     inline void setAppearance(SDL_Window*, bool) {}
     inline bool reduceMotion() { return false; }

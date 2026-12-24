@@ -3,6 +3,7 @@
 #include "desktop.hpp"
 #include "smoke_tree.hpp"
 #include "chrome_mac.hpp"
+#include "single_instance.hpp"
 #include "font_file.hpp"
 #include "netherlink/common/file_tree.hpp"
 #include <RmlUi_Platform_SDL.h>
@@ -653,9 +654,24 @@ int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // WIC screenshot decoding in the preview build
 #endif
     int  result = 0;
-    auto app    = std::make_unique<App>();
+    // The smoke test runs beside whatever the user has open.
+    std::optional<nl::gui::InstanceLock> lock;
+    if (!smoke) {
+        lock.emplace(nl::gui::homeDirectory());
+        if (!lock->held()) {
+            if (!lock->reveal()) nl::gui::mac::activate(lock->owner());
+            return 0;
+        }
+    }
+    auto app = std::make_unique<App>();
     try {
         app->open(smoke);
+#ifdef _WIN32
+        if (lock)
+            lock->claim(SDL_GetPointerProperty(
+                SDL_GetWindowProperties(app->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr
+            ));
+#endif
         if (smoke) app->smoke(shots);
         else {
             app->draw(); // never show an uninitialized surface

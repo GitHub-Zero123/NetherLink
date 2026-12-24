@@ -1,8 +1,10 @@
 #include "bridge.hpp"
+#include "single_instance.hpp"
 #include "platform_win32.hpp"
 #include "daemon_harness.hpp"
 #include "test_support.hpp"
 #include <chrono>
+#include <optional>
 #include <string>
 
 namespace {
@@ -21,6 +23,23 @@ namespace {
             MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
         }
         return decltype(poll()){};
+    }
+    void oneWorkbench() {
+        const auto home  = std::filesystem::temp_directory_path() / "nlk-single-instance";
+        auto       first = std::make_optional<InstanceLock>(home);
+        CHECK(first->held());
+        {
+            InstanceLock second(home / "."); // the same directory, spelled differently
+            CHECK(!second.held());
+            InstanceLock other(home / "other");
+            CHECK(other.held());
+        }
+        auto window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+        first->claim(window);
+        CHECK(InstanceLock(home).reveal()); // a later start finds the window to bring up
+        DestroyWindow(window);
+        first.reset();
+        CHECK(InstanceLock(home).held());
     }
     void observe(HWND hwnd, const std::wstring& cli) {
         nl::test::DaemonFixture daemon(NETHERLINK_VERSION);
@@ -82,6 +101,7 @@ int wmain(int argc, wchar_t** argv) {
     auto hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     CHECK(hwnd != nullptr);
     if (hwnd) observe(hwnd, argv[1]);
+    oneWorkbench();
     DestroyWindow(hwnd);
     return nl::test::finish("gui_bridge");
 }
