@@ -139,11 +139,12 @@ nlk stop --json                                             # 结束游戏
   nlk fps --json                                   # 当前帧率 data.fps
   nlk fps --seconds 10 --json                      # 连续读 10 秒，另给 data.average、data.min、data.samples
   nlk profile --seconds 10 --json                  # 采样客户端 Python 10 秒，返回最耗时的函数（默认只含你的 Mod）
-  nlk profile --side server --sort total --json    # 服务端另采；--sort total 按含被调用函数的总耗时排，calls 按次数
+  nlk profile --side both --seconds 10 --json      # 客户端和服务端同时采样：data.sides 分别给耗时，rows[].side 标明来自哪端
+  nlk profile --side server --sort total --json    # 只采服务端；--sort total 按含被调用函数的总耗时排，calls 按次数
   nlk profile start --seconds 60                   # 自己操作或跑测试时手动框住：start → 操作 → stop
   nlk profile stop --json
   ```
-  `data.rows[]` 是 `file / line / name / calls / own_ms / total_ms / callers`，`data.python_ms`、`data.mod_ms` 是这段时间里 Python 和你的 Mod 用掉的毫秒数。
-  采样开着时游戏明显变慢（模拟器上见过掉到个位数帧），数字用来比较高低和改前改后，不是真实耗时，也不要边采样边读帧率；`--all` 包含引擎脚本，`--top` 调整条数（默认 20，别一次要太多）。
+  `data.rows[]` 是 `file / line / name / calls / own_ms / total_ms / callers`，`data.python_ms`、`data.mod_ms` 是这段时间里 Python 和你的 Mod 用掉的毫秒数（双端时在 `data.sides.client`、`data.sides.server` 里）。
+  采样开着时游戏明显变慢（模拟器上见过掉到个位数帧），数字用来比较高低和改前改后，不是真实耗时，也不要边采样边读帧率；`--all` 包含引擎脚本，`--top` 调整条数（默认 20，双端时每端各取这么多，别一次要太多）。
   `start` 后忘了 `stop` 也没关系，超过 `--seconds` 会自动停。
 - `doctor` 还在开发中（`nlk schema --json` 中 `available: false`），不要调用。

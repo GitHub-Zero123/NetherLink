@@ -257,9 +257,9 @@ std::vector<CommandSpec> buildCommands() {
     list.push_back(
         {"profile",
          "Time the Python functions the game runs: sample for a while and list the costliest (only your mods by default)",
-         {valued("side", "side", "Which thread to sample (default client)", {"client", "server"}),
+         {valued("side", "side", "Which thread to sample, or both at once (default client)", {"client", "server", "both"}),
           valued("seconds", "n", "How long to sample (default 10); with start, when to give up (default 60)"),
-          valued("top", "n", "Functions to report, 1-500 (default 20)"),
+          valued("top", "n", "Functions to report per side, 1-500 (default 20)"),
           valued("sort", "order", "own time (default), total time including callees, or call count", {"own", "total", "calls"}),
           flag("all", "Include the game's own scripts, not just your mods")},
          {positional("action", "run (default) samples and reports; start and stop bracket what you do yourself", false,

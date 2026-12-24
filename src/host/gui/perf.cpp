@@ -23,6 +23,9 @@ namespace nl::gui {
             return out;
         }
         std::string px(float n) { return std::to_string(static_cast<int>(n)) + "px"; }
+        std::string sideName(const std::string& side) {
+            return side == "client" ? "客户端" : side == "server" ? "服务端" : "";
+        }
         // "Mod/QuModLibs/Util.py:313" without the leading folders that do not fit.
         std::string shortPlace(const std::string& file, std::int64_t line) {
             std::string shown = file;
@@ -156,8 +159,8 @@ namespace nl::gui {
             row->SetClass("hidden", true);
             row->SetAttribute("slot", static_cast<int>(perfViews_.size()));
             row->SetInnerRML("<div class='share'></div><div class='num'></div><div class='num'></div>"
-                             "<div class='num'></div><div class='fn'></div><div class='file'></div>");
-            for (int i = 1; i < 6; ++i) row->GetChild(i)->AppendChild(doc_.CreateTextNode(""));
+                             "<div class='num'></div><div class='side'></div><div class='fn'></div><div class='file'></div>");
+            for (int i = 1; i < 7; ++i) row->GetChild(i)->AppendChild(doc_.CreateTextNode(""));
             track->AppendChild(std::move(row));
             perfViews_.push_back(item);
             perfDirty_ = true;
@@ -205,10 +208,12 @@ namespace nl::gui {
                 fixed(real(data, "own_ms"), 1),
                 fixed(real(data, "total_ms"), 1),
                 fixed(real(data, "calls"), 0),
+                sideName(field(data, "side")),
                 field(data, "name"),
                 shortPlace(field(data, "file"), static_cast<std::int64_t>(real(data, "line")))
             };
-            for (int i = 0; i < 5; ++i)
+            row->GetChild(4)->SetClass("off", !data.contains("side"));
+            for (int i = 0; i < 6; ++i)
                 static_cast<Rml::ElementText*>(row->GetChild(1 + i)->GetFirstChild())->SetText(cells[i]);
         }
         perfDirty_ = false;
@@ -221,15 +226,22 @@ namespace nl::gui {
         el("modOnly")->SetClass("active", modOnly_);
         show("perfHint", perfRows_.empty());
         std::string summary;
+        const bool  both = profile_.is_object() && profile_.contains("sides");
+        el("sideHead")->SetClass("off", !both);
         if (profile_.is_object()) {
             const auto seconds = std::max(0.001, real(profile_, "seconds"));
-            auto       share   = [&](const char* key) {
-                const auto ms = real(profile_, key);
+            auto       share   = [&](const Json& figures, const char* key) {
+                const auto ms = real(figures, key);
                 return fixed(ms / (seconds * 10), 0) + "%（" + fixed(ms, 0) + " ms）";
             };
-            summary = std::string(field(profile_, "side") == "server" ? "服务端 " : "客户端 ") + fixed(seconds, 1)
-                    + " s  ·  Python 占 " + share("python_ms") + "，其中我的 Mod " + share("mod_ms") + "  ·  "
-                    + fixed(real(profile_, "calls"), 0) + " 次调用。采样会明显拖慢游戏，数字适合比高低。";
+            auto part = [&](const std::string& side, const Json& figures) {
+                return sideName(side) + " Python 占 " + share(figures, "python_ms") + "，其中我的 Mod "
+                     + share(figures, "mod_ms");
+            };
+            if (both) {
+                for (const auto& [side, figures] : profile_.at("sides").items()) summary += part(side, figures) + "\n";
+            } else summary = part(field(profile_, "side"), profile_) + "  ·  ";
+            summary += "采样 " + fixed(seconds, 1) + " s。采样会明显拖慢游戏，数字适合比高低。";
         } else if (sampling_) summary = "采样中，照常操作游戏。";
         text("perfSummary", summary);
 
@@ -237,7 +249,8 @@ namespace nl::gui {
         show("perfDetail", chosen);
         if (!chosen) return;
         const auto& row = profile_.at("rows").at(static_cast<std::size_t>(perfPicked_));
-        text("perfName", field(row, "name"));
+        const auto side = sideName(field(row, "side"));
+        text("perfName", (side.empty() ? "" : side + "  ") + field(row, "name"));
         text("perfPlace", field(row, "file") + ":" + fixed(real(row, "line"), 0));
         std::string callers;
         for (const auto& c : row.value("callers", Json::array()))

@@ -226,14 +226,36 @@ namespace nl::gui::smoke {
         auto* first = track->GetChild(0);
         require(first->GetClientHeight() >= 18 * scale, "Function rows are squeezed");
         require(
-            first->GetChild(4)->GetInnerRML() == "function_1", "Only the user's mods should show, costliest first"
+            first->GetChild(5)->GetInnerRML() == "function_1", "Only the user's mods should show, costliest first"
         );
         click(first);
         require(!element("perfDetail")->IsClassSet("hidden"), "Picking a function shows nothing");
         click(element("sort:calls"));
         click(element("modOnly"));
-        require(track->GetChild(0)->GetChild(4)->GetInnerRML() == "function_0", "Showing everything did not add the engine");
+        require(track->GetChild(0)->GetChild(5)->GetInnerRML() == "function_0", "Showing everything did not add the engine");
         click(element("modOnly"));
+
+        // Both sides at once: each row and the summary say which side it was.
+        Json both{{"side", "both"}, {"seconds", 10.0}, {"mods", {"ShopMod"}}};
+        both["sides"]["client"] = {{"python_ms", 3200.0}, {"mod_ms", 1200.0}};
+        both["sides"]["server"] = {{"python_ms", 400.0}, {"mod_ms", 90.0}};
+        both["rows"]            = Json::array(
+            {{{"side", "server"}, {"file", "ShopMod/s.py"}, {"line", 1}, {"name", "serverTick"}, {"own_ms", 9.0}, {"mod", true}},
+             {{"side", "client"}, {"file", "ShopMod/c.py"}, {"line", 2}, {"name", "clientTick"}, {"own_ms", 5.0}, {"mod", true}}}
+        );
+        Reply pair;
+        pair.command = "profile";
+        pair.payload = {{"data", both}};
+        desktop.beginTask("读取采样结果", "执行中…", true);
+        desktop.result(std::move(pair));
+        frame();
+        frame();
+        require(
+            track->GetChild(0)->GetChild(4)->GetInnerRML() == "服务端"
+                && !element("sideHead")->IsClassSet("off"),
+            "A two sided sample does not say which side a row ran on"
+        );
+        require(element("perfSummary")->GetInnerRML().find("客户端") != std::string::npos, "A side is missing");
     }
 
 } // namespace nl::gui::smoke

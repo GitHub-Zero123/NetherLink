@@ -1,5 +1,7 @@
 #include "profile.hpp"
+#include <algorithm>
 #include <cstdio>
+#include <set>
 
 namespace nl::cli {
 namespace {
@@ -106,25 +108,61 @@ std::string fpsScript() {
            "del _api\n";
 }
 
+nlohmann::json mergeProfiles(
+    const std::vector<std::pair<std::string, nlohmann::json>>& results, const std::string& sort
+) {
+    nlohmann::json        sides = nlohmann::json::object();
+    std::vector<nlohmann::json> rows;
+    std::set<std::string> mods;
+    double                seconds = 0;
+    for (const auto& [side, data] : results) {
+        // The two threads run side by side, so their times are never added up.
+        sides[side] = {{"seconds", data.value("seconds", 0.0)},
+                       {"calls", data.value("calls", 0LL)},
+                       {"functions", data.value("functions", 0LL)},
+                       {"python_ms", data.value("python_ms", 0.0)},
+                       {"mod_ms", data.value("mod_ms", 0.0)}};
+        seconds = std::max(seconds, data.value("seconds", 0.0));
+        for (const auto& mod : data.value("mods", nlohmann::json::array())) mods.insert(mod.get<std::string>());
+        for (auto row : data.value("rows", nlohmann::json::array())) {
+            row["side"] = side;
+            rows.push_back(std::move(row));
+        }
+    }
+    const char* key = sort == "total" ? "total_ms" : sort == "calls" ? "calls" : "own_ms";
+    std::stable_sort(rows.begin(), rows.end(), [key](const nlohmann::json& a, const nlohmann::json& b) {
+        return a.value(key, 0.0) > b.value(key, 0.0);
+    });
+    return {{"side", "both"}, {"sort", sort}, {"seconds", seconds}, {"mods", mods}, {"sides", sides}, {"rows", rows}};
+}
+
 void humanProfile(const nlohmann::json& data, std::ostream& out) {
     if (data.value("started", false)) {
-        out << "Profiling the " << data.value("side", "") << "; read it with `nlk profile stop --side "
-            << data.value("side", "") << "`\n";
+        const auto side = data.value("side", "");
+        out << "Profiling " << (side == "both" ? "both sides" : "the " + side) << "; read it with `nlk profile stop --side "
+            << side << "`\n";
         return;
     }
-    const auto seconds = data.value("seconds", 0.0);
     char       line[512];
-    std::snprintf(
-        line, sizeof(line), "%s  %.1f s   Python %.0f ms, of which mods %.0f ms   %lld calls\n",
-        data.value("side", "").c_str(), seconds, data.value("python_ms", 0.0), data.value("mod_ms", 0.0),
-        static_cast<long long>(data.value("calls", 0LL))
-    );
-    out << line << "   own ms  total ms    calls  function\n";
-    for (const auto& row : data.value("rows", nlohmann::json::array())) {
+    const bool both    = data.contains("sides");
+    const auto summary = [&](const std::string& side, const nlohmann::json& figures) {
         std::snprintf(
-            line, sizeof(line), "%9.2f %9.2f %8lld  %s  %s:%d\n", row.value("own_ms", 0.0), row.value("total_ms", 0.0),
-            static_cast<long long>(row.value("calls", 0LL)), row.value("name", "").c_str(), row.value("file", "").c_str(),
-            row.value("line", 0)
+            line, sizeof(line), "%s  %.1f s   Python %.0f ms, of which mods %.0f ms   %lld calls\n", side.c_str(),
+            figures.value("seconds", 0.0), figures.value("python_ms", 0.0), figures.value("mod_ms", 0.0),
+            static_cast<long long>(figures.value("calls", 0LL))
+        );
+        out << line;
+    };
+    if (both) {
+        for (const auto& [side, figures] : data["sides"].items()) summary(side, figures);
+    } else summary(data.value("side", ""), data);
+    out << "   own ms  total ms    calls  " << (both ? "side    " : "") << "function\n";
+    for (const auto& row : data.value("rows", nlohmann::json::array())) {
+        const auto side = both ? row.value("side", "") + "  " : std::string();
+        std::snprintf(
+            line, sizeof(line), "%9.2f %9.2f %8lld  %s%s  %s:%d\n", row.value("own_ms", 0.0), row.value("total_ms", 0.0),
+            static_cast<long long>(row.value("calls", 0LL)), side.c_str(), row.value("name", "").c_str(),
+            row.value("file", "").c_str(), row.value("line", 0)
         );
         out << line;
     }

@@ -1889,22 +1889,48 @@ Result<CommandOutcome> runProfile(const ParsedArgs& args, Context& context) {
     if (!daemon) {
         return std::move(daemon).error();
     }
+    // Client and server Python run on different threads, each with a profiler of its own.
+    const auto sides = side == "both" ? std::vector<std::string>{"client", "server"} : std::vector<std::string>{side};
+    const auto stop  = [&](const std::string& which) {
+        return runScript(args, daemon.value(), which,
+                         profileStopScript(which, static_cast<int>(top.value()), args.has("all"), order));
+    };
     if (action != "stop") {
         // The script's own timer is only the guard for a caller that never comes back.
-        const auto guard   = static_cast<int>(seconds.value()) + (action == "run" ? 15 : 0);
-        auto       started = runScript(args, daemon.value(), side, profileStartScript(side, guard));
-        if (!started || started.value().failure || action == "start") {
-            return started;
+        const auto guard = static_cast<int>(seconds.value()) + (action == "run" ? 15 : 0);
+        for (std::size_t i = 0; i < sides.size(); ++i) {
+            auto started = runScript(args, daemon.value(), sides[i], profileStartScript(sides[i], guard));
+            if (!started || started.value().failure) {
+                for (std::size_t j = 0; j < i; ++j) (void)stop(sides[j]); // do not leave half a sample running
+                return started;
+            }
+            if (action == "start" && i + 1 == sides.size()) {
+                if (sides.size() > 1) started.value().data["side"] = side;
+                return started;
+            }
         }
         std::this_thread::sleep_for(std::chrono::seconds(seconds.value()));
     }
-    auto stopped = runScript(args, daemon.value(), side,
-                             profileStopScript(side, static_cast<int>(top.value()), args.has("all"), order));
-    if (stopped && !stopped.value().failure && stopped.value().data.is_null()) {
-        return makeError(ErrorCode::invalid_argument,
-                         "No profile is running on the " + side + "; start one with `nlk profile start`");
+    // Stop every side even if one fails, so that no profiler is left running.
+    std::vector<std::pair<std::string, json>> results;
+    std::optional<Result<CommandOutcome>>     broken;
+    for (const auto& which : sides) {
+        auto stopped = stop(which);
+        if (!stopped || stopped.value().failure) {
+            if (!broken) broken.emplace(std::move(stopped));
+        } else if (!stopped.value().data.is_null()) results.emplace_back(which, std::move(stopped.value().data));
     }
-    return stopped;
+    if (broken) {
+        return std::move(*broken);
+    }
+    if (results.empty()) {
+        return makeError(ErrorCode::invalid_argument,
+                         "No profile is running on the " + (side == "both" ? std::string("client or the server") : side)
+                             + "; start one with `nlk profile start`");
+    }
+    CommandOutcome outcome;
+    outcome.data = sides.size() > 1 ? mergeProfiles(results, order) : std::move(results.front().second);
+    return outcome;
 }
 
 Result<CommandOutcome> runFps(const ParsedArgs& args, Context& context) {

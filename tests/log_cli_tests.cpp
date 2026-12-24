@@ -214,11 +214,12 @@ void testProfile() {
             running = true;
             value   = {{"started", true}};
         } else if (ran.back().ends_with("stop")) {
-            value = running ? json{{"side", "server"}, {"seconds", 1.0}, {"calls", 3},
+            value = running ? json{{"side", params.value("side", "")}, {"seconds", 1.0}, {"calls", 3},
                                    {"rows", json::array({{{"file", "Mod/a.py"}, {"line", 4}, {"name", "onTick"}, {"calls", 3},
                                                           {"own_ms", 1.5}, {"total_ms", 2.0}}})}}
                             : json();
-            running = false;
+            // With both sides sampled, the second stop still has something to hand back.
+            running = params.value("side", "") == "client";
         }
         reply(json{{"value", value}, {"exception", nullptr}});
     };
@@ -244,6 +245,12 @@ void testProfile() {
     CHECK(run({"profile", "--side", "server", "--seconds", "1", "--json"}, out) == 0);
     CHECK(out["data"]["rows"][0]["name"] == "onTick");
     CHECK(ran == std::vector<std::string>({"server start", "server stop"}));
+    ran.clear();
+    CHECK(run({"profile", "--side", "both", "--seconds", "1", "--json"}, out) == 0);
+    CHECK(ran == std::vector<std::string>({"client start", "server start", "client stop", "server stop"}));
+    CHECK(out["data"]["rows"].size() == 2 && out["data"]["sides"].size() == 2);
+    CHECK(out["data"]["rows"][0]["side"] == "client" && out["data"]["rows"][1]["side"] == "server");
+    ran.clear();
     // Nothing is running any more: say how to start instead of returning nothing.
     CHECK(run({"profile", "stop", "--json"}, out) == 2);
     CHECK(run({"fps", "--json"}, out) == 0);

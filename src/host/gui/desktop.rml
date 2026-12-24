@@ -397,13 +397,15 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 /* taken while sampling */
 .bar div.probe { background:var(--track); }
 #fpsRange { flex-shrink:0; width:128dp; font-size:12dp; text-align:right; }
-#perfSummary { flex-shrink:0; padding:0 4dp; font-size:12dp; color:var(--t3); }
+#perfSummary { flex-shrink:0; white-space:pre-line; padding:0 4dp; font-size:12dp; color:var(--t3); }
 #perfTable { background:var(--in); border-radius:14dp; padding:4dp 4dp 4dp; }
 .perfrow { display:flex; align-items:center; gap:8dp; position:absolute; left:0; width:100%; padding:0 8dp; font-size:12dp; line-height:18dp; white-space:nowrap; cursor:pointer; border-radius:6dp; }
 .perfrow div { pointer-events:none; }
 .perfrow:hover { background:var(--hov); }
 .perfrow.picked { background:var(--hov); }
 .perfrow .share { position:absolute; left:0; top:3dp; bottom:3dp; border-radius:4dp; background:#2a63f033; }
+.side { width:40dp; flex-shrink:0; font-size:11dp; color:var(--t3); }
+.side.off { display:none; }
 .num { width:62dp; flex-shrink:0; text-align:right; font-family:code; }
 .fn { flex:1 1 0dp; min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .file { width:40%; flex-shrink:0; overflow:hidden; text-overflow:ellipsis; color:var(--t3); }
@@ -596,7 +598,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <button id="run" class="primary">执行  Ctrl Enter</button>
 </div>
 <div class="tools hidden" id="tools3">
-<select id="perfSide"><option value="client">客户端</option><option value="server">服务端</option></select>
+<select id="perfSide"><option value="client">客户端</option><option value="server">服务端</option><option value="both">双端</option></select>
 <select id="perfSeconds"><option value="5">5 秒</option><option value="10" selected>10 秒</option><option value="30">30 秒</option></select>
 <button class="pill active" id="modOnly">只看我的 Mod</button>
 <button class="primary" id="sample">开始采样</button>
@@ -648,7 +650,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <div id="fpsCard" class="flex"><div id="fpsValue"><div id="fpsNow">—</div><div class="dim">fps</div></div><div id="fpsGraph"></div><div id="fpsRange" class="dim"></div></div>
 <div id="perfSummary"></div>
 <div id="perfTable" class="column grow">
-<div id="perfHead"><button id="sort:own">自身 ms</button><button id="sort:total">总耗时 ms</button><button id="sort:calls">次数</button><div class="fn">函数</div><div class="file">位置</div></div>
+<div id="perfHead"><button id="sort:own">自身 ms</button><button id="sort:total">总耗时 ms</button><button id="sort:calls">次数</button><div class="side off" id="sideHead">端</div><div class="fn">函数</div><div class="file">位置</div></div>
 <div id="perfList" class="grow"><div class="track"></div><div id="perfHint">点「开始采样」，到时间后这里列出耗时的函数</div></div>
 </div>
 <div id="perfDetail" class="column hidden">
