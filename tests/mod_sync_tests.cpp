@@ -355,6 +355,7 @@ void packsBelongToWorlds() {
         if (world["id"] == "titan") {
             sawTitan = true;
             CHECK(world["configured"] == true && world["created"] == false);
+            CHECK(world["size_bytes"] == 0 && !world.contains("last_played"));
         }
         if (world["id"] == "netherlink_test") {
             CHECK(world["behavior_packs"].empty());
@@ -365,6 +366,16 @@ void packsBelongToWorlds() {
     // 另一个存档也启用同一个行为包；删掉 titan 时包还在用，不删
     fixture.sync("other", nullptr, fixture.mod / "BP");
     writeFile(fixture.external / "minecraftWorlds" / "titan" / "level.dat", "x");
+    writeFile(fixture.external / "minecraftWorlds" / "titan" / "db" / "000001.ldb", "world data");
+    for (const auto& world : fixture.call("world.list", json::object()).value()["worlds"]) {
+        if (world["id"] == "titan") {
+            CHECK(world["size_bytes"] == 11); // 子目录里的文件也算
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            CHECK(std::abs(world["last_played"].get<long long>() - now) < 60000);
+        }
+    }
     fixture.phone->setGame({{"phase", "in_world"}, {"world_id", "titan"}});
     CHECK(!fixture.call("world.remove", {{"id", "titan"}}).ok()); // 正在使用
     CHECK(!fixture.call("world.reset", {{"id", "titan"}}).ok());

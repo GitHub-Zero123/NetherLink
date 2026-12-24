@@ -64,6 +64,28 @@ std::string readText(const fs::path& file) {
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+// 存档目录占用的字节数与最近一次写入时间（毫秒时间戳）：用来判断哪些存档已经没人玩了。
+void measureWorld(const fs::path& dir, std::uintmax_t& bytes, std::int64_t& lastPlayed) {
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, error), end;
+         !error && it != end; it.increment(error)) {
+        std::error_code entryError;
+        if (!it->is_regular_file(entryError)) {
+            continue;
+        }
+        if (const auto size = it->file_size(entryError); !entryError) {
+            bytes += size;
+        }
+        if (const auto written = it->last_write_time(entryError); !entryError) {
+            // libc++ 上没有 file_clock::to_sys：按两个时钟的当前时刻换算
+            const auto age = fs::file_time_type::clock::now() - written;
+            const auto at  = std::chrono::system_clock::now() - std::chrono::duration_cast<std::chrono::system_clock::duration>(age);
+            const auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count();
+            lastPlayed     = std::max(lastPlayed, static_cast<std::int64_t>(ms));
+        }
+    }
+}
+
 std::string randomSeed() {
     std::random_device                      device;
     std::uniform_int_distribution<long long> digits(1, 2147483647LL);
@@ -271,7 +293,10 @@ public:
             auto       item       = readWorld(id);
             json       dirs       = json::array();
             bool       created    = false;
+            std::uintmax_t bytes      = 0;
+            std::int64_t   lastPlayed = 0;
             for (const auto& dir : worldDirs(id)) {
+                measureWorld(dir, bytes, lastPlayed);
                 dirs.push_back(pathToUtf8(dir));
                 created = created || fs::is_regular_file(dir / "level.dat", error);
                 if (!configured) {
@@ -283,6 +308,10 @@ public:
             item["configured"] = configured;
             item["created"]    = created;
             item["paths"]      = std::move(dirs);
+            item["size_bytes"] = bytes;
+            if (lastPlayed > 0) {
+                item["last_played"] = lastPlayed;
+            }
             item["in_use"]     = game.first && game.second == id;
             worlds.push_back(std::move(item));
         }
@@ -372,11 +401,14 @@ public:
             return std::move(id).error();
         }
         auto removedDirs = deleteWorldData(id.value());
+        if (!removedDirs) {
+            return std::move(removedDirs).error();
+        }
         std::error_code error;
         fs::remove(worldConfigFile(id.value()), error);
         auto removed = collectPacks();
         (void)cache_.save(cacheFile());
-        return json{{"id", id.value()}, {"removed_paths", std::move(removedDirs)}, {"removed_packs", std::move(removed)}};
+        return json{{"id", id.value()}, {"removed_paths", std::move(removedDirs).value()}, {"removed_packs", std::move(removed)}};
     }
 
     Result<json> resetWorld(const json& params) {
@@ -384,7 +416,11 @@ public:
         if (!id) {
             return std::move(id).error();
         }
-        return json{{"id", id.value()}, {"removed_paths", deleteWorldData(id.value())}};
+        auto removedDirs = deleteWorldData(id.value());
+        if (!removedDirs) {
+            return std::move(removedDirs).error();
+        }
+        return json{{"id", id.value()}, {"removed_paths", std::move(removedDirs).value()}};
     }
 
 private:
@@ -473,11 +509,15 @@ private:
         return merged;
     }
 
-    json deleteWorldData(const std::string& id) {
+    // 删不干净时报错：否则调用方以为空间已经腾出来了
+    Result<json> deleteWorldData(const std::string& id) {
         json removed = json::array();
         for (const auto& dir : worldDirs(id)) {
             std::error_code error;
             fs::remove_all(dir, error);
+            if (error) {
+                return makeError(ErrorCode::internal_error, "Cannot delete " + pathToUtf8(dir) + ": " + error.message());
+            }
             removed.push_back(pathToUtf8(dir));
         }
         return removed;

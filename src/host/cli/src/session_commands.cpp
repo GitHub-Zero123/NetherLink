@@ -1338,11 +1338,58 @@ void humanTest(const json& data, std::ostream& out) {
 
 // ---- world ---------------------------------------------------------------
 
+// remove / reset 多个存档：逐个执行，一个失败不影响其他；结果逐项给出。
+CommandOutcome changeWorlds(const DaemonConnection& daemon, const std::string& device, const std::string& action,
+                            const std::vector<std::string>& ids) {
+    json                     results = json::array();
+    std::vector<std::string> failedIds;
+    std::optional<Error>     first;
+    std::string              reasons;
+    for (const auto& id : ids) {
+        const auto response = deviceCall(daemon, device, "world." + action, {{"id", id}}, 60s);
+        if (response.ok) {
+            auto item  = response.result;
+            item["ok"] = true;
+            results.push_back(std::move(item));
+            continue;
+        }
+        const auto& error = response.failure.error;
+        results.push_back({{"id", id}, {"ok", false}, {"error", {{"message", error.message}}}});
+        failedIds.push_back(id);
+        reasons += (reasons.empty() ? "" : "; ") + id + ": " + error.message;
+        if (!first) {
+            first = error;
+        }
+    }
+    CommandOutcome outcome;
+    outcome.data = {{"action", action}, {"results", std::move(results)}};
+    if (first) {
+        first->message = std::to_string(failedIds.size()) + " of " + std::to_string(ids.size()) + " worlds failed: " + reasons;
+        std::string rerun = "nlk world " + action;
+        for (const auto& id : failedIds) {
+            rerun += " " + id;
+        }
+        outcome.details.then = first->code == ErrorCode::game_world_not_ready ? "nlk stop && " + rerun : "";
+        outcome.details.data = outcome.data;
+        outcome.failure      = std::move(first);
+    }
+    return outcome;
+}
+
 Result<CommandOutcome> runWorld(const ParsedArgs& args, Context& context) {
     const auto action = args.positionals.front();
     const auto id     = args.positionals.size() > 1 ? args.positionals[1] : std::string();
     if (action != "list" && id.empty()) {
         return makeError(ErrorCode::invalid_argument, "nlk world " + action + " needs a world id");
+    }
+    std::vector<std::string> ids;
+    for (std::size_t i = 1; i < args.positionals.size(); ++i) {
+        if (std::find(ids.begin(), ids.end(), args.positionals[i]) == ids.end()) {
+            ids.push_back(args.positionals[i]);
+        }
+    }
+    if ((action == "create" || action == "list") && ids.size() > 1) {
+        return makeError(ErrorCode::invalid_argument, "nlk world " + action + " takes at most one world id");
     }
     json params{{"id", id}};
     if (action == "create") {
@@ -1378,6 +1425,9 @@ Result<CommandOutcome> runWorld(const ParsedArgs& args, Context& context) {
     if (!online.ok) {
         return failed(online, commandLine("world", args));
     }
+    if ((action == "remove" || action == "reset") && ids.size() > 1) {
+        return changeWorlds(daemon.value(), device, action, ids);
+    }
     const auto response = deviceCall(daemon.value(), device, "world." + action, action == "list" ? json::object() : params, 60s);
     if (!response.ok) {
         auto failure = failed(response);
@@ -1399,7 +1449,19 @@ void humanWorld(const json& data, std::ostream& out) {
             out << (world.value("in_use", false) ? "* " : "  ") << world.value("id", "") << "  \"" << world.value("name", "") << "\"  "
                 << world.value("type", "") << "/" << world.value("game_mode", "") << (world.value("created", false) ? "" : "  (not created yet)")
                 << "  packs: " << world.value("behavior_packs", json::array()).size() << " behavior, "
-                << world.value("resource_packs", json::array()).size() << " resource\n";
+                << world.value("resource_packs", json::array()).size() << " resource";
+            // 旧版 APK 不报告大小和时间
+            if (const auto bytes = world.value("size_bytes", std::uintmax_t{0}); bytes > 0) {
+                out << "  " << (bytes + 512 * 1024) / (1024 * 1024) << " MB";
+            }
+            if (const auto played = world.value("last_played", std::int64_t{0}); played > 0) {
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+                const auto days = std::max<std::int64_t>(0, (now - played) / (24 * 60 * 60 * 1000));
+                out << "  played " << (days == 0 ? std::string("today") : std::to_string(days) + "d ago");
+            }
+            out << '\n';
         }
         return;
     }
@@ -1408,6 +1470,12 @@ void humanWorld(const json& data, std::ostream& out) {
         out << "created world " << world.value("id", "") << " (" << world.value("type", "") << ", " << world.value("game_mode", "")
             << ", seed " << world.value("seed", "") << "); it is generated when you first enter it: nlk launch --world "
             << world.value("id", "") << '\n';
+        return;
+    }
+    if (data.contains("results")) {
+        for (const auto& item : data["results"]) {
+            out << action << " " << item.value("id", "") << ": " << (item.value("ok", false) ? "done" : "failed") << '\n';
+        }
         return;
     }
     out << action << " " << data.value("id", "") << ": removed " << data.value("removed_paths", json::array()).size() << " world folder(s)";

@@ -55,7 +55,7 @@ namespace nl::gui {
             menuItems_.push_back({"配对新设备", "pair", ""});
         } else {
             title      = "设备操作";
-            menuItems_ = {{"设备状态", "do:status", ""}, {"存档列表", "do:list", ""}};
+            menuItems_ = {{"设备状态", "do:status", ""}, {"存档管理", "tab5", ""}};
             if (workspace_.current()) {
                 menuItems_.push_back({"检查同步差异", "do:check", ""});
                 menuItems_.push_back({"指定模块热更…", "specifyModules", ""});

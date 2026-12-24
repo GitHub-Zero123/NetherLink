@@ -598,6 +598,27 @@ namespace {
             click("launch");
             if (!menuVisible()) throw std::runtime_error("Missing device selection on offline launch");
             w.desktop->key({Key::Escape});
+            {
+                w.desktop->action("tab5");
+                nl::gui::Reply list;
+                list.command = "world";
+                list.payload = nl::gui::Json::parse(R"({"data":{"action":"list","default_world":"netherlink_test","worlds":[
+ {"id":"netherlink_test","name":"NetherLink","type":"flat","game_mode":"creative","configured":true,"created":true,"size_bytes":48234496,"last_played":1797900000000},
+ {"id":"tmp_reward_fix","name":"tmp_reward_fix","type":"flat","game_mode":"creative","configured":true,"created":true,"size_bytes":31457280,"last_played":1796200000000,"behavior_packs":["a"]},
+ {"id":"shop_dev","name":"商店联调","type":"infinite","game_mode":"survival","configured":true,"created":true,"in_use":true,"size_bytes":1288490188,"last_played":1797940000000},
+ {"id":"tmp_ui_check","name":"tmp_ui_check","type":"flat","game_mode":"creative","configured":true,"created":false,"size_bytes":0},
+ {"id":"my_castle","name":"我的城堡","configured":false,"created":true,"size_bytes":524288000,"last_played":1794400000000}
+ ]}})");
+                w.desktop->result(std::move(list));
+                w.draw();
+                click("world0");
+                auto* remove = doc->GetElementById("worldsRemove");
+                if (doc->GetElementById("world0")->IsClassSet("picked") || !remove->IsClassSet("off"))
+                    throw std::runtime_error("The world in use can be deleted");
+                w.desktop->action("worldsStale");
+                w.draw();
+                if (remove->IsClassSet("off")) throw std::runtime_error("Unused worlds were not picked");
+            }
             click("tab2");
             if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
             click("tab0");

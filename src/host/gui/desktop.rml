@@ -164,7 +164,7 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 #projects { flex:1 1 0dp; min-height:0; overflow-y:auto; }
 .project { margin-top:4dp; border-radius:14dp; }
 .project .line { display:flex; align-items:center; padding-right:4dp; }
-.project button.pick { display:flex; align-items:center; gap:10dp; flex:1 1 0dp; min-width:0; height:40dp; padding:0 8dp 0 12dp; background:transparent; color:var(--t2); text-align:left; }
+.project button.pick { display:flex; align-items:center; gap:10dp; flex:1 1 0dp; min-width:0; height:36dp; padding:0 8dp 0 12dp; background:transparent; color:var(--t2); text-align:left; }
 .project button.pick:hover { background:var(--in); color:var(--t1); }
 .project .name { flex:1 1 0dp; min-width:0; }
 .project .world { max-width:110dp; font-size:12dp; color:var(--t3); }
@@ -191,13 +191,13 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 #moduleBox .flex { margin-top:8dp; }
 
 #nav { padding:8dp; }
-#nav button { display:flex; align-items:center; gap:12dp; width:100%; height:42dp; padding:0 14dp; background:transparent; color:var(--t2); text-align:left; }
+#nav button { display:flex; align-items:center; gap:12dp; width:100%; height:36dp; padding:0 14dp; background:transparent; color:var(--t2); text-align:left; }
 #nav button:hover { background:var(--in); color:var(--t1); }
 #nav button.active { background:var(--in); color:var(--t1); font-weight:bold; }
 #nav .glyph { width:18dp; height:18dp; }
 #nav button.active .glyph { image-color:var(--t1); }
 
-.mod { display:flex; align-items:center; gap:12dp; min-height:44dp; padding:3dp 0 3dp 12dp; }
+.mod { display:flex; align-items:center; gap:12dp; min-height:40dp; padding:2dp 0 2dp 12dp; }
 .mod .text { flex:1 1 0dp; min-width:0; }
 .mod .leaf { font-size:13dp; }
 .mod .full { font-size:12dp; line-height:16dp; color:var(--t3); word-break:break-all; }
@@ -308,6 +308,30 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 .stat .k { flex:1 1 0dp; color:var(--t3); }
 .stat .v { font-family:code; }
 
+/* worlds on the phone: one roomy card each, big enough to judge before deleting */
+#worlds { overflow-y:auto; padding:0 14dp 14dp; }
+.save { display:flex; align-items:center; gap:18dp; min-height:76dp; margin-bottom:8dp; padding:12dp 20dp; border:2dp transparent; border-radius:18dp; background:var(--in); cursor:pointer; }
+.save:hover { background:var(--hov); }
+.save.picked { border-color:var(--act); }
+.save div, .save img { pointer-events:none; }
+.save.locked { cursor:arrow; background:var(--in); }
+.save .box { width:24dp; height:24dp; flex-shrink:0; padding:1dp; border:2dp var(--t3); border-radius:8dp; }
+.save .box .glyph { width:18dp; height:18dp; image-color:transparent; }
+.save.picked .box { background:var(--act); border-color:var(--act); }
+.save.picked .box .glyph { image-color:#ffffff; }
+.save.locked .box { opacity:0.3; }
+.save .text { flex:1 1 0dp; min-width:0; }
+.save .title { display:flex; align-items:center; gap:10dp; }
+.save .name { font-size:17dp; line-height:26dp; font-weight:bold; flex:0 1 auto; }
+.save .key { font-size:14dp; color:var(--t3); flex:0 1 auto; }
+.save .meta { margin-top:2dp; line-height:20dp; color:var(--t2); }
+.save .tag { height:30dp; max-width:220dp; flex-shrink:0; padding:5dp 14dp; border-radius:15dp; background:var(--up); font-size:13dp; color:var(--t2); }
+.save .tag.live { color:var(--grn); }
+.save .tag.warn { color:var(--amb); background:var(--ambb); }
+#worldsSummary { white-space:nowrap; color:var(--t3); }
+.nothing { padding:48dp 0; text-align:center; color:var(--t3); }
+button.danger, button.danger:hover { background-color:var(--redb); color:var(--red); }
+
 /* command output and the task bar */
 #results { height:220dp; margin:0 12dp 12dp; background:var(--in); border-radius:14dp; flex-shrink:0; }
 #results .flex { height:40dp; padding:0 6dp 0 14dp; gap:4dp; flex-shrink:0; }
@@ -364,7 +388,7 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 #tooltip.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #projects.hidden, #new.hidden, #filterBar.hidden,
 #sync.hidden, .tilerow.hidden, #levels.hidden, #detail.hidden, #execute.hidden, #latest.hidden, #results.hidden,
 #editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden,
-.tools.hidden, .empty .actions.hidden, #locate.hidden, .table .line.hidden, #removeEnv.hidden, #import.hidden { display:none; }
+.tools.hidden, .empty .actions.hidden, #locate.hidden, .table .line.hidden, #removeEnv.hidden, #import.hidden, #worldsStale.hidden, #worldsSummary.hidden { display:none; }
 </style>
 </head>
 <body id="root">
@@ -420,12 +444,14 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 <button id="tab2"><img class="glyph" sprite="code"/><div>代码执行</div></button>
 <button id="tab3"><img class="glyph" sprite="performance"/><div>性能调试</div></button>
 <button id="tab4"><img class="glyph" sprite="runs"/><div>运行记录</div></button>
+<button id="tab5"><img class="glyph" sprite="folder"/><div>存档</div></button>
 </div>
 </div>
 <div id="divider"><div/></div>
 <div id="main" class="column grow">
 <div id="toolbar">
 <h1 id="pageTitle">日志</h1>
+<div class="hidden" id="worldsSummary"></div>
 <div id="levels"><button id="level-all" class="active">全部</button><button id="errors">错误</button><button id="level-WARN">警告</button><button id="level-INFO">信息</button></div>
 <div id="activity"></div>
 <div class="tools" id="tools0">
@@ -449,6 +475,11 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 </div>
 <div class="tools hidden" id="tools4">
 <button class="pill" id="runsLatest">回到最新</button>
+</div>
+<div class="tools hidden" id="tools5">
+<button class="pill hidden" id="worldsStale">选中 7 天未用</button>
+<button class="pill danger off" id="worldsRemove">删除</button>
+<button class="round" id="worldsReload"><img class="glyph" sprite="refresh"/></button>
 </div>
 </div>
 <div id="notice" class="flex hidden"><div id="noticeText" class="grow"></div><button id="dismiss" class="plain"><img class="glyph" sprite="remove"/></button></div>
@@ -476,6 +507,7 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 <div id="page4" class="column grow">
 <div id="runView" class="grow viewport"><div class="track"></div></div>
 </div>
+<div id="page5" class="column grow"><div id="worlds" class="grow"></div></div>
 <div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow ellipsis"></div><button id="execute" class="primary hidden">执行此操作</button><button id="raw" class="plain hidden">原始 JSON</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="remove"/></button></div><textarea id="output" class="grow"></textarea></div>
 <div id="task" class="hidden">
 <div id="taskTrack"><div id="taskBar"></div></div>

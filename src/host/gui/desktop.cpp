@@ -55,8 +55,24 @@ namespace nl::gui {
             "inspect",
             "wait",
             "click",
-            "execute"
+            "execute",
+            "worldsRemove"
         };
+        constexpr std::int64_t kWeek = 7LL * 24 * 60 * 60 * 1000;
+        std::int64_t           nowMillis() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()
+            )
+                .count();
+        }
+        std::int64_t number(const Json& obj, const char* name) {
+            auto it = obj.find(name);
+            return it != obj.end() && it->is_number() ? it->get<std::int64_t>() : 0;
+        }
+        bool flag(const Json& obj, const char* name) {
+            auto it = obj.find(name);
+            return it != obj.end() && it->is_boolean() && it->get<bool>();
+        }
         std::string labelFor(const Args& args) {
             std::string result = "nlk";
             for (const auto& a : args) result += " " + (a.find(' ') == std::string::npos ? a : "\"" + a + "\"");
@@ -85,7 +101,8 @@ namespace nl::gui {
         }
         choices_ = {{"日志", "tab0"},          {"UI 调试", "tab1"},
                     {"代码执行", "tab2"},      {"性能调试", "tab3"},
-                    {"运行记录", "tab4"},      {"新建项目", "new"},
+                    {"运行记录", "tab4"},      {"存档管理", "tab5"},
+                    {"新建项目", "new"},
                     {"编辑项目", "edit"},  {"侧栏换边", "swap"},
                     {"还原布局", "reset"},     {"日志搜索", "filterFocus"},
                     {"主题切换", "theme"},     {"GitHub 仓库", "github"},
@@ -311,17 +328,22 @@ namespace nl::gui {
 
     void Desktop::switchPage(int n) {
         page_ = n;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             show("page" + std::to_string(i), i == n);
             if (i != 3) show("tools" + std::to_string(i), i == n);
             el("tab" + std::to_string(i))->SetClass("active", i == n);
         }
-        static constexpr const char* titles[] = {"日志", "UI 调试", "代码执行", "性能调试", "运行记录"};
+        static constexpr const char* titles[] = {"日志", "UI 调试", "代码执行", "性能调试", "运行记录", "存档"};
         text("pageTitle", titles[n]);
         show("levels", n == 0);
+        show("worldsSummary", n == 5);
         show("results", false);
         closeRecord();
         if (n == 3) stats();
+        if (n == 5) {
+            renderWorlds();
+            loadWorlds();
+        }
         if (n == 0 && (live_ || pull_)) readLogs();
         schedule();
     }
@@ -396,7 +418,10 @@ namespace nl::gui {
         screen_.clear();
         selectedPath_.clear();
         treeArgs_.clear();
-        next_ = -1;
+        next_   = -1;
+        worlds_ = Json::array();
+        picked_.clear();
+        renderWorlds();
         replacePreview({});
         el("controls")->SetInnerRML("");
         text("nodeInfo", "未读取");
@@ -407,6 +432,7 @@ namespace nl::gui {
             notice("");
             if (page_ == 0 && visible_) readLogs();
             else pull_ = true;
+            loadWorlds();
         } else if (!device_.empty()) {
             notice("设备已离线，显示的是上次读取的日志。");
         }
@@ -557,9 +583,11 @@ namespace nl::gui {
         if (!bridge_) throw std::runtime_error("当前无法连接 daemon");
         const bool local = args.front() == "pair" || args.front() == "devices";
         if (!local && target().empty()) throw std::runtime_error("请先在标题栏选择在线设备");
-        if (quietCommand(args.front())) {
+        const bool listing = args.front() == "world" && args.size() > 1 && args[1] == "list";
+        if (quietCommand(args.front()) || listing) {
             if (!bridge_->submit(args, local ? "" : device_)) throw std::runtime_error("已有命令执行中，请稍后再试");
-            submitted_ = args.front();
+            quietInFlight_ = true;
+            listingWorlds_ = listing;
             notice("");
         } else {
             if (task_.running) throw std::runtime_error("上一个操作还在执行");
@@ -570,7 +598,7 @@ namespace nl::gui {
     }
     void Desktop::send(Args args) {
         // Live log reads share the bridge; an explicit operation waits for them instead of failing.
-        if (bridge_->busy() && quietCommand(submitted_)) {
+        if (bridge_->busy() && quietInFlight_) {
             queued_ = std::move(args);
             return;
         }
@@ -579,7 +607,7 @@ namespace nl::gui {
             finishTask({Report::State::Failed, "已有命令执行中，请稍后再试"});
             return;
         }
-        submitted_ = command;
+        quietInFlight_ = false;
     }
     void Desktop::operate(const std::string& op, Mode mode) {
         if (mode != Mode::Preview && op != "pair" && target().empty()) {
@@ -587,8 +615,7 @@ namespace nl::gui {
             return;
         }
         Args args;
-        if (op == "list") args = {"world", "list"};
-        else if (op == "shot" || op == "status" || op == "pair") args = {op};
+        if (op == "shot" || op == "status" || op == "pair") args = {op};
         else {
             auto* env = workspace_.current();
             if (!env) throw std::runtime_error("请先新建项目");
@@ -667,7 +694,13 @@ namespace nl::gui {
         show("results", false);
     }
     void Desktop::result(Reply r) {
-        const bool quiet = quietCommand(r.command);
+        const bool worlds  = r.command == "world";
+        const bool listing = worlds
+                          && (std::exchange(listingWorlds_, false)
+                              || (r.code == 0 && str(r.payload.at("data"), "action") == "list"));
+        const bool quiet   = quietCommand(r.command) || listing;
+        // Whatever a deletion managed to do, the list on screen is out of date.
+        if (worlds && !listing) worldsStale_ = true;
         if (!r.device.empty() && r.device != device_) {
             pendingSync_.clear();
             if (!quiet) finishTask({Report::State::Warn, "设备已切换，未显示原设备的结果"});
@@ -677,6 +710,11 @@ namespace nl::gui {
             timings_.emplace_back(r.command, r.milliseconds);
             if (timings_.size() > 6) timings_.pop_front();
             if (page_ == 3) stats();
+        }
+        if (listing) {
+            if (r.code == 0) showWorlds(r.payload.at("data"));
+            else notice(describe(r.command, r.code, r.payload).summary);
+            return;
         }
         if (quiet) {
             if (r.code != 0) {
@@ -738,6 +776,7 @@ namespace nl::gui {
                 result(std::move(*r));
                 if (!queued_.empty() && !bridge_->busy()) send(std::exchange(queued_, {}));
                 if (pull_ && page_ == 0 && visible_ && !bridge_->busy()) readLogs();
+                if (worldsStale_ && !bridge_->busy()) loadWorlds();
                 schedule();
             }
         } catch (const std::exception& e) {
@@ -835,6 +874,134 @@ namespace nl::gui {
         el("before")->SetInnerRML(before.empty() ? "" : "<h3>发生之前</h3>" + before);
         show("detail", true);
         detail->SetScrollTop(0);
+    }
+
+    std::string Desktop::projectsUsing(const std::string& world) const {
+        std::string names;
+        for (const auto& project : workspace_.environments)
+            if (project.world == world) names += (names.empty() ? "" : "、") + project.name;
+        return names;
+    }
+    void Desktop::loadWorlds() {
+        if (page_ != 5 || !bridge_ || target().empty()) return;
+        if (bridge_->busy() || task_.running) {
+            worldsStale_ = true;
+            return;
+        }
+        worldsStale_ = false;
+        request({"world", "list"});
+        renderWorlds();
+    }
+    void Desktop::showWorlds(const Json& data) {
+        defaultWorld_ = str(data, "default_world");
+        auto items    = data.value("worlds", Json::array());
+        // The one being played first, then the most recently played.
+        std::stable_sort(items.begin(), items.end(), [](const Json& a, const Json& b) {
+            if (flag(a, "in_use") != flag(b, "in_use")) return flag(a, "in_use");
+            return number(a, "last_played") > number(b, "last_played");
+        });
+        worlds_ = std::move(items);
+        std::set<std::string> kept;
+        for (const auto& world : worlds_)
+            if (!flag(world, "in_use") && picked_.contains(str(world, "id"))) kept.insert(str(world, "id"));
+        picked_ = std::move(kept);
+        renderWorlds();
+    }
+    void Desktop::renderWorlds() {
+        auto choice = [](const std::string& value) -> std::string {
+            if (value == "flat") return "超平坦";
+            if (value == "infinite") return "无限";
+            if (value == "old") return "旧版";
+            if (value == "creative") return "创造";
+            if (value == "survival") return "生存";
+            if (value == "adventure") return "冒险";
+            return value;
+        };
+        // A size the way a reader compares it.
+        auto amount = [](std::int64_t bytes) -> std::string {
+            if (bytes >= (1 << 30)) {
+                std::ostringstream gigabytes;
+                gigabytes << std::fixed << std::setprecision(1) << double(bytes) / (1 << 30) << " GB";
+                return gigabytes.str();
+            }
+            if (bytes >= (1 << 20)) return std::to_string(bytes >> 20) + " MB";
+            return bytes > 0 ? "不足 1 MB" : "";
+        };
+        std::string  rows;
+        bool         sizes = false;
+        std::int64_t total = 0, chosen = 0;
+        for (std::size_t i = 0; i < worlds_.size(); ++i) {
+            const auto& world = worlds_[i];
+            const auto  id = str(world, "id"), name = str(world, "name"), used = projectsUsing(id);
+            const bool  locked = flag(world, "in_use"), configured = flag(world, "configured");
+
+            std::string meta = configured ? choice(str(world, "type")) + " · " + choice(str(world, "game_mode")) : "";
+            const auto  packs = world.value("behavior_packs", Json::array()).size()
+                             + world.value("resource_packs", Json::array()).size();
+            auto add = [&](const std::string& part) { meta += (meta.empty() ? "" : " · ") + part; };
+            if (packs) add(std::to_string(packs) + " 个包");
+            // Older phone builds report neither size nor time.
+            if (world.contains("size_bytes")) {
+                sizes            = true;
+                const auto bytes = number(world, "size_bytes");
+                total            += bytes;
+                if (picked_.contains(id)) chosen += bytes;
+                if (bytes > 0) add(amount(bytes));
+            }
+            if (!flag(world, "created")) add("尚未生成");
+            else if (const auto played = number(world, "last_played")) {
+                const auto days = std::max<std::int64_t>(0, (nowMillis() - played) / (kWeek / 7));
+                add(days == 0 ? "今天玩过" : std::to_string(days) + " 天前玩过");
+            }
+
+            std::string tags;
+            if (locked) tags += "<div class='tag live'>使用中</div>";
+            if (id == defaultWorld_) tags += "<div class='tag'>默认</div>";
+            if (!used.empty()) tags += "<div class='tag ellipsis'>项目：" + esc(used) + "</div>";
+            if (!configured) tags += "<div class='tag warn'>非 NetherLink 配置</div>";
+
+            rows += std::string("<div class='save") + (picked_.contains(id) ? " picked" : "")
+                  + (locked ? " locked" : "") + "' id='world" + std::to_string(i)
+                  + "'><div class='box'><img class='glyph' sprite='check'/></div><div class='text'>"
+                  + "<div class='title'><div class='name ellipsis'>" + esc(name.empty() ? id : name) + "</div>"
+                  + (name.empty() || name == id ? "" : "<div class='key ellipsis'>" + esc(id) + "</div>")
+                  + "</div><div class='meta'>" + esc(meta) + "</div></div>" + tags + "</div>";
+        }
+        if (rows.empty()) {
+            const auto note = target().empty() ? "选择在线设备后查看手机上的存档。"
+                            : listingWorlds_   ? "正在读取…"
+                                               : "手机上还没有存档。";
+            rows            = std::string("<div class='nothing'>") + note + "</div>";
+        }
+        el("worlds")->SetInnerRML(rows);
+        std::string summary = worlds_.empty() ? "" : "共 " + std::to_string(worlds_.size()) + " 个";
+        if (total) summary += " · " + amount(total);
+        if (!picked_.empty()) summary += "　已选 " + std::to_string(picked_.size()) + " 个" + (chosen ? "，" + amount(chosen) : "");
+        text("worldsSummary", summary);
+        show("worldsStale", sizes);
+        text("worldsRemove", picked_.empty() ? "删除" : "删除 " + std::to_string(picked_.size()));
+        el("worldsRemove")->SetClass("off", picked_.empty() || task_.running);
+    }
+    void Desktop::removeWorlds() {
+        if (picked_.empty()) return;
+        std::string names;
+        std::size_t listed = 0;
+        Args        args{"world", "remove", "--"};
+        for (const auto& id : picked_) {
+            args.push_back(id);
+            if (++listed > 10) continue;
+            const auto used = projectsUsing(id);
+            names          += "\n" + id + (used.empty() ? "" : "（项目 " + used + " 在用）");
+        }
+        if (listed > 10) names += "\n… 共 " + std::to_string(listed) + " 个";
+        if (!confirm(
+                target() + "\n\n从手机上删除这 " + std::to_string(listed) + " 个存档？" + names
+                + "\n\n存档数据无法恢复；不再被其他存档使用的 Mod 包会一并删除。"
+            ))
+            return;
+        request(std::move(args));
+        picked_.clear();
+        renderWorlds();
     }
 
     void Desktop::action(const std::string& id) {
@@ -948,7 +1115,30 @@ namespace nl::gui {
             return;
         }
         if (id != "query") show("choices", false);
-        if (id.starts_with("tab") && id.size() == 4 && id.back() >= '0' && id.back() <= '4') switchPage(int(index(3)));
+        if (id.starts_with("tab") && id.size() == 4 && id.back() >= '0' && id.back() <= '5') switchPage(int(index(3)));
+        else if (id.starts_with("world") && id.size() > 5 && isdigit(static_cast<unsigned char>(id[5]))) {
+            const auto i = index(5);
+            if (i >= worlds_.size() || flag(worlds_[i], "in_use")) return;
+            const auto world = str(worlds_[i], "id");
+            if (!picked_.erase(world)) picked_.insert(world);
+            renderWorlds();
+        } else if (id == "worldsStale") {
+            picked_.clear();
+            for (const auto& world : worlds_) {
+                const auto key    = str(world, "id");
+                const auto played = number(world, "last_played");
+                // Nothing a project, the default or the player's own game menu created.
+                if (flag(world, "in_use") || !flag(world, "configured") || key == defaultWorld_
+                    || !projectsUsing(key).empty())
+                    continue;
+                if (!flag(world, "created") || (played && nowMillis() - played > kWeek)) picked_.insert(key);
+            }
+            notice(picked_.empty() ? "没有可以清理的存档：项目在用的、默认的和 7 天内玩过的都不会选中。" : "");
+            renderWorlds();
+        } else if (id == "worldsReload") {
+            if (target().empty()) toggleMenu("devices");
+            else loadWorlds();
+        } else if (id == "worldsRemove") removeWorlds();
         else if (id == "createFirst" || id == "new" || id == "edit") edit(id != "edit");
         else if (id == "importFirst") {
             edit(true);
@@ -1188,7 +1378,7 @@ namespace nl::gui {
         } else if (command && k == Key::F) actions_.push_back("filterFocus");
         else if (command && k == Key::Enter && page_ == 2) actions_.push_back("run");
         else if (press.control && k == Key::Tab)
-            actions_.push_back("tab" + std::to_string((page_ + (press.shift ? 4 : 1)) % 5));
+            actions_.push_back("tab" + std::to_string((page_ + (press.shift ? 5 : 1)) % 6));
         else if (alt && k >= Key::Digit1 && k <= Key::Digit6)
             actions_.push_back(std::array{"toggle", "tab0", "tab3", "tab4", "tab1", "tab2"}[int(k) - int(Key::Digit1)]);
         else if (alt && k == Key::D) actions_.push_back("swap");

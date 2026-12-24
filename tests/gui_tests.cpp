@@ -128,6 +128,24 @@ namespace {
         CHECK(taskTitle({"sync", "C:/a", "--reload", "auto", "--dry-run"}) == "检查同步差异");
         CHECK(taskTitle({"reload", "python"}) == "Python 热更");
         CHECK(quietCommand("logs") && !quietCommand("sync"));
+        CHECK(taskTitle({"world", "remove", "--", "a"}) == "删除存档");
+        const auto mixed = describe(
+            "world",
+            4,
+            {{"error", {{"message", "1 of 2 worlds failed"}}},
+             {"data",
+              {{"action", "remove"},
+               {"results",
+                {{{"id", "a"}, {"ok", true}}, {{"id", "b"}, {"ok", false}, {"error", {{"message", "in use"}}}}}}}}}
+        );
+        CHECK(mixed.state == Report::State::Failed && mixed.summary == "已删除 1 个存档 · 1 个失败");
+        CHECK(mixed.detail.find("in use") != std::string::npos);
+        const auto single = describe(
+            "world",
+            0,
+            {{"data", {{"action", "remove"}, {"id", "a"}, {"removed_packs", {{{"name", "p"}}}}}}}
+        );
+        CHECK(single.summary == "已删除存档 a · 回收 1 个包" && !single.open);
 
         Json plan = {
             {"packs", {{{"source", "ShopBP"}, {"upload", {"scripts/a.py"}}, {"remove", Json::array()}}}},

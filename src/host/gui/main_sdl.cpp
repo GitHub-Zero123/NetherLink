@@ -557,6 +557,29 @@ namespace {
                 if (tab == 2) shoot("code");
             }
             {
+                // The worlds page, filled by a reply as the phone would send it.
+                desktop->action("tab5");
+                nl::gui::Reply list;
+                list.command = "world";
+                list.payload = nl::gui::Json::parse(R"({"data":{"action":"list","default_world":"netherlink_test","worlds":[
+ {"id":"netherlink_test","name":"NetherLink","type":"flat","game_mode":"creative","configured":true,"created":true,"size_bytes":48234496,"last_played":1797900000000},
+ {"id":"tmp_reward_fix","name":"tmp_reward_fix","type":"flat","game_mode":"creative","configured":true,"created":true,"size_bytes":31457280,"last_played":1796200000000,"behavior_packs":["a"]},
+ {"id":"shop_dev","name":"商店联调","type":"infinite","game_mode":"survival","configured":true,"created":true,"in_use":true,"size_bytes":1288490188,"last_played":1797940000000},
+ {"id":"tmp_ui_check","name":"tmp_ui_check","type":"flat","game_mode":"creative","configured":true,"created":false,"size_bytes":0},
+ {"id":"my_castle","name":"我的城堡","configured":false,"created":true,"size_bytes":524288000,"last_played":1794400000000}
+ ]}})");
+                desktop->result(std::move(list));
+                frame();
+                click("world0");
+                require(!element("world0")->IsClassSet("picked"), "The world in use can be deleted");
+                require(element("worldsRemove")->IsClassSet("off"), "Delete is offered with nothing picked");
+                desktop->action("worldsStale");
+                frame();
+                require(!element("worldsRemove")->IsClassSet("off"), "Unused worlds were not picked");
+                shoot("worlds");
+                click("tab0");
+            }
+            {
                 // Walk up to the nearest error card and look at it in the record panel.
                 click("logView");
                 for (int i = 0; i < 60 && desktop->selectedText().find("AssertionError") == std::string::npos; ++i) {
@@ -570,6 +593,10 @@ namespace {
                 desktop->action("latest");
                 frame();
             }
+            require(
+                element("env0")->GetChild(1)->GetClientWidth() > 20 * scale,
+                "The project row lost its save id"
+            );
             // Switching project swaps its Mod paths with it.
             click("env1");
             require(document->GetElementById("mod0") == nullptr, "The other project kept the previous Mod paths");

@@ -41,7 +41,7 @@ inline constexpr const char* kDefaultWorldName = "NetherLink Test";
 //   （文件内容不走 RPC：PC 打开 kind 为 kUploadChannelKind 的数据通道，一次发完全部变更文件，格式见 mod_store.cpp）
 //   sync.delete   {type,name,paths:[...]}       → {deleted}
 //   sync.commit   {world, behavior_packs, resource_packs} → {world, active, removed:[{type,name}]}
-//   world.list    {}                            → {default_world, worlds:[...]}
+//   world.list    {}                            → {default_world, worlds:[...]}（每个带 size_bytes，玩过的带 last_played 毫秒时间戳）
 //   world.create  {id, name?, seed?, type?, game_mode?, difficulty?, cheats?, keep_inventory?, daylight_cycle?,
 //                  weather_cycle?, mob_spawn?}   → {world}；数据在下次进入这个存档时由引擎创建
 //   world.configure {id, 同上的选项} → {world, created}：有则只改给出的选项（保留启用的包），无则创建

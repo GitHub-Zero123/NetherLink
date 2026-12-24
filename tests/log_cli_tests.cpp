@@ -106,9 +106,58 @@ void testLogs() {
     io.call([&] { link->stop(); return 0; });
     io.stop();
 }
+
+// 一次删多个存档：逐个发给手机，失败的不影响其他。
+void testRemoveWorlds() {
+    nl::test::DaemonFixture daemon(NETHERLINK_VERSION);
+    nl::test::IoThread io;
+    auto registry = nl::link::makeDefaultTransportRegistry(io.io());
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    std::vector<std::string> removed;
+    (*methods)["agent.status"] = [](const json&, const nl::link::RpcReply& reply) { reply(json::object()); };
+    (*methods)["world.remove"] = [&removed](const json& params, const nl::link::RpcReply& reply) {
+        const auto id = params.value("id", "");
+        if (id == "busy") {
+            reply(nl::makeError(nl::ErrorCode::game_world_not_ready, "The game is using world busy"));
+            return;
+        }
+        removed.push_back(id);
+        reply(json{{"id", id}, {"removed_paths", json::array()}, {"removed_packs", json::array()}});
+    };
+    nl::agent::PcLinkOptions options;
+    options.endpoints = {daemon.endpoint};
+    options.token = "phone-token";
+    options.deviceId = "phone0000000000001";
+    options.deviceName = "Test Phone";
+    auto link = nl::agent::PcLink::create(io.io(), registry, options, methods);
+    io.call([&] { link->start(); return 0; });
+    CHECK(daemon.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}).ok);
+    const nl::cli::Environment env{[&](std::string_view name) -> std::optional<std::string> {
+        const auto path = daemon.home.u8string();
+        return name == "NLK_HOME" ? std::optional(std::string(path.begin(), path.end())) : std::nullopt;
+    }};
+    const auto run = [&](std::vector<std::string> args, int expected) {
+        args.insert(args.begin(), {"world", "--json"});
+        std::ostringstream out, err;
+        CHECK(nl::cli::run(args, out, err, env) == expected);
+        return json::parse(out.str());
+    };
+    const auto all = run({"remove", "a", "b", "a"}, 0);
+    CHECK(all["ok"] == true && all["data"]["results"].size() == 2); // 重复的 id 只删一次
+    CHECK((removed == std::vector<std::string>{"a", "b"}));
+    removed.clear();
+    const auto partial = run({"remove", "busy", "c"}, 4);
+    CHECK(partial["ok"] == false && (removed == std::vector<std::string>{"c"}));
+    CHECK(partial["error"]["message"].get<std::string>().starts_with("1 of 2 worlds failed: busy"));
+    CHECK(partial.dump().find("nlk stop && nlk world remove busy") != std::string::npos);
+    CHECK(run({"create", "a", "b"}, 2)["error"]["code"] == "invalid_argument");
+    io.call([&] { link->stop(); return 0; });
+    io.stop();
+}
 } // namespace
 
 int main() {
+    testRemoveWorlds();
     testLogs();
     return nl::test::finish("log_cli_tests");
 }

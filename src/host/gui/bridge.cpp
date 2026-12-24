@@ -4,6 +4,7 @@
 #include "netherlink/host/control.hpp"
 #include "netherlink/host/daemon.hpp"
 #include "netherlink/common/file_tree.hpp"
+#include <algorithm>
 #include <sstream>
 #include <utility>
 #ifdef _WIN32
@@ -80,8 +81,10 @@ namespace nl::gui {
                 r.device = target_;
             }
             r.command = args.front();
-            if (!r.device.empty()) args.insert(args.end(), {"--device", r.device});
-            args.emplace_back("--json");
+            // Options go before a "--" that protects values read from the phone.
+            Args options{"--json"};
+            if (!r.device.empty()) options.insert(options.end(), {"--device", r.device});
+            args.insert(std::find(args.begin(), args.end(), "--"), options.begin(), options.end());
             auto begin = std::chrono::steady_clock::now();
             try {
                 // In-process argument vector: no shell, command line or script temporary file.

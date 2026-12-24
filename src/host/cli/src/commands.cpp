@@ -348,7 +348,11 @@ std::vector<CommandSpec> buildCommands() {
               valued("weather-cycle", "bool", "create: weather cycle (default true)", onOff),
               valued("mob-spawn", "bool", "create: spawn mobs (default true)", onOff)},
              {positional("action", "What to do", true, {"list", "create", "remove", "reset"}),
-              positional("id", "World id (letters, digits, '_', '-', '.')")},
+              [] {
+                  auto ids     = positional("id", "World id (letters, digits, '_', '-', '.'); remove and reset accept several");
+                  ids.variadic = true;
+                  return ids;
+              }()},
              "M3",
              session.world,
              session.humanWorld}

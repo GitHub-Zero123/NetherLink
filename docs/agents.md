@@ -96,16 +96,22 @@ nlk stop --json                                             # 结束游戏
   nlk pair --usb --json    # 未配对时：经 adb 把配对请求发到手机，按 user_steps 请用户在手机上点“确认连接”
   ```
   之后命令不变，全部流量走数据线；`nlk status` 显示 `(online, usb)`，`data.device.link.route` 是 `usb` 或 `lan`。拔线后自动回到局域网，插上后自动切回 USB。
-- **存档**：不同 Mod 的测试用不同存档，互不影响。
+- **存档会一直留在手机上，先复用，用完要删**。`--world` 写一个还不存在的 id 就会多出一个存档，所以：
+  - 平时用默认的 `netherlink_test`；同一个项目固定用一个 id，不要每次测试起一个新名字。
+  - 想要干净的环境，用 `nlk launch --fresh` 把同一个存档重新生成，不用换 id。
+  - 确实需要一次性存档时，id 用 `tmp_` 开头，测完在同一个任务里删掉。
   ```text
-  nlk world create titan --type flat --mode creative --json   # 只写设置，第一次进入时生成
+  nlk world list --json                                        # 各存档的设置、启用的包、in_use、size_bytes、last_played
+  nlk world create titan --type flat --mode creative --json    # 只写设置，第一次进入时生成
   nlk sync ./mods/Titan --world titan --json                   # titan 启用这个 Mod 的包
   nlk launch --world titan --json
   nlk launch --world titan --fresh --json                      # 删掉存档数据重新生成（游戏在这个存档里时先结束）
-  nlk world list --json                                        # 各存档的设置、启用的包、in_use
-  nlk world remove titan --json                                # 连同不再有存档使用的包一起删除
+  nlk world remove tmp_a tmp_b --json                          # 一次删多个；不再有存档使用的包一起删除
   ```
-  正在使用的存档不能 `remove` / `reset`（退出码 4，按 `error.then` 先 `nlk stop`）。
+  - 删除不能恢复。自己在本次任务里建的直接删；其他存档先把清单（id、名称、大小、最后游玩时间）给用户确认。
+    `configured: false` 的存档没有经过 NetherLink 配置，可能是用户在游戏里自己建的，不要主动删。
+  - 正在使用的存档不能 `remove` / `reset`（退出码 4，按 `error.then` 先 `nlk stop`）。删多个时一个失败不影响其他，逐项结果在 `data.results`。
+  - `size_bytes`、`last_played`（毫秒时间戳）需要新版 APK，没有这两个字段时不要据此判断。
 - **截图**：`nlk shot --json` 把当前游戏画面存到本机，`data.path` 是图片路径，用你自己的文件工具打开看。
   - 默认长边 960 像素（1080p 横屏得到 960×432），够看清界面又不占太多上下文；只想确认大致状态时用 `--max-edge 480` 更省。
   - 看局部用 `--region 左,上,宽,高`（占整个画面的比例，0–1）：先按原始分辨率裁剪再缩放，所以放大看局部时细节最多，

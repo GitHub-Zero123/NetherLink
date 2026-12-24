@@ -189,7 +189,7 @@ namespace nl::gui {
         if (command == "test") return "运行测试";
         if (command == "observe") return "读取画面";
         if (command == "status") return "设备状态";
-        if (command == "world") return "存档列表";
+        if (command == "world") return second == "remove" ? "删除存档" : "存档列表";
         if (command == "pair") return "配对设备";
         return command;
     }
@@ -211,6 +211,26 @@ namespace nl::gui {
             report.state   = Report::State::Warn;
             report.summary = "请在安卓设备上完成配对或确认，再重试";
             report.detail  = str(error, "message");
+            return report;
+        }
+        // 一次删多个存档时，失败也带逐项结果。
+        if (command == "world" && child(data, "results").is_array()) {
+            std::size_t done = 0, failed = 0;
+            for (const auto& item : child(data, "results")) {
+                if (flag(item, "ok")) {
+                    ++done;
+                    line(report.detail, "已删除  " + str(item, "id"));
+                } else {
+                    ++failed;
+                    line(report.detail, "失败    " + str(item, "id") + "：" + str(child(item, "error"), "message"));
+                }
+            }
+            report.summary = "已删除 " + std::to_string(done) + " 个存档";
+            if (failed) {
+                report.summary += " · " + std::to_string(failed) + " 个失败";
+                report.state = Report::State::Failed;
+                report.open  = true;
+            }
             return report;
         }
         if (!error.is_null() || (code != 0 && data.is_null())) {
@@ -243,7 +263,11 @@ namespace nl::gui {
             report.summary = "截图已更新";
             report.detail  = str(data, "path");
         } else if (command == "pair") report.summary = "配对请求已完成";
-        else if (command == "world") {
+        else if (command == "world" && str(data, "action") == "remove") {
+            const auto packs = count(data, "removed_packs");
+            report.summary   = "已删除存档 " + str(data, "id");
+            if (packs) report.summary += " · 回收 " + std::to_string(packs) + " 个包";
+        } else if (command == "world") {
             report.summary = std::to_string(count(data, "worlds")) + " 个存档";
             for (const auto& world : child(data, "worlds"))
                 line(

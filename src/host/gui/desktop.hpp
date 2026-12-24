@@ -78,7 +78,13 @@ namespace nl::gui {
             double      started = 0;
         };
         Task        task_;
-        std::string submitted_, rawOutput_;
+        std::string rawOutput_;
+        bool        quietInFlight_ = false; // a background read holds the bridge; operations queue behind it
+        // Worlds on the selected phone and the ones ticked for deletion.
+        Json                  worlds_ = Json::array();
+        std::set<std::string> picked_;
+        std::string           defaultWorld_;
+        bool                  listingWorlds_ = false, worldsStale_ = false;
         // Severity filter of the log page (empty shows everything) and the record in the side panel.
         std::string           level_, recordCopy_;
         std::filesystem::path recordFile_;
@@ -110,6 +116,12 @@ namespace nl::gui {
         void                  renderOutput();
         void                  showRecord(const VirtualList& list);
         void                  closeRecord();
+        void                  loadWorlds();
+        void                  showWorlds(const Json& data);
+        void                  renderWorlds();
+        void                  removeWorlds();
+        // Names of the projects whose target is this world.
+        std::string           projectsUsing(const std::string& world) const;
         // A file named by a log line, only if it lies inside an enabled Mod directory.
         std::filesystem::path modFile(const std::string& name) const;
         void                  finishTask(const Report& report, const std::string& raw = {});
