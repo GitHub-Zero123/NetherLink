@@ -408,8 +408,7 @@ class Angle:
                     self.gl.glDeleteBuffers(1, ct.byref(old[0]))
                 self.gl.glVertexAttribPointer(I(a), I(b), I(c), I(d), I(stride), P(address))
             else:
-                base = next((start for start in reversed(h.allocations) if start <= address), 0)
-                size = h.allocations.get(base, 0) - (address - base)
+                size = h.heap.remaining(address)
                 if not 0 < size <= 16 << 20:
                     raise RuntimeError("unknown client vertex array extent")
                 if key in self.client_arrays:

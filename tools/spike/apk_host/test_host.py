@@ -15,12 +15,14 @@ if not __package__:
     __package__ = "apk_host"
 
 from .assets import install
+from .heap import BASE as HEAP
+from .heap import INITIAL as HEAP_SIZE
 from .java_security import Verifier
 from .loader import load
 from .native import render
 from .package_info import package_hash, signature_hash
 from .run import run
-from .runtime import HEAP, HEAP_SIZE, Host
+from .runtime import Host
 
 
 class HostTest(unittest.TestCase):
@@ -252,6 +254,174 @@ class HostTest(unittest.TestCase):
         s.spawn(h.trap("gettid"), 0)
         third = s.spawn(h.trap("gettid"), 0)
         self.assertEqual(s.choose(after=2).tid, third)
+
+    def test_guest_heap_grows_in_chunks(self):
+        h = Host()
+        h.heap.alloc(HEAP_SIZE)
+        self.assertGreater(h.heap.end, HEAP + HEAP_SIZE)
+        p = h.heap.malloc(512)
+        h.uc.mem_write(p, b"ok")
+        self.assertEqual(h.read(p, 2), b"ok")
+
+    def test_guest_heap_reuse_and_bounds(self):
+        h = Host()
+        # malloc/free may recycle blocks, but must not recycle JNI references.
+        sentinel = h.blob(b"keep")
+        p = h.heap.malloc(37)
+        h.uc.mem_write(p, b"x" * 37)
+        self.assertEqual(h.heap.remaining(p + 7), 30)
+        self.assertEqual(h.heap.remaining(p + 37), 0)
+        h.heap.free(p)
+        self.assertEqual(h.heap.remaining(p), 0)
+        with self.assertRaisesRegex(RuntimeError, "invalid guest free"):
+            h.heap.free(p)
+        q = h.heap.malloc(42, clear=True)
+        self.assertEqual(q, p)
+        self.assertEqual(h.read(q, 42), bytes(42))
+        h.uc.mem_write(q, b"test")
+        r = h.heap.realloc(q, 1024)
+        self.assertEqual(h.read(r, 4), b"test")
+        self.assertEqual(h.heap.remaining(q), 0)
+        self.assertEqual(h.read(sentinel, 4), b"keep")
+        self.assertEqual(h.heap.stats()["live_malloc_bytes"], 1024)
+        self.assertEqual(h.heap.malloc(13, align=256) % 256, 0)
+        top = h.heap.top
+        with self.assertRaisesRegex(RuntimeError, "heap exhausted"):
+            h.heap.malloc(1 << 32)
+        self.assertEqual(h.heap.top, top)
+
+    def test_loading_progress_covers_work_after_reading(self):
+        h = Host()
+        s = h.scheduler
+        before = s.activity()
+        p = h.heap.malloc(128)
+        self.assertNotEqual(s.activity(), before)
+        h.heap.free(p)
+        after = s.activity()
+        p = h.heap.malloc(128)
+        h.heap.free(p)
+        self.assertEqual(s.activity(), after)
+        h.asset_reads.append(("file", 42))
+        self.assertNotEqual(s.activity(), after)
+
+    def test_frame_clock_does_not_double_count(self):
+        s = Host().scheduler
+        start = s.now
+        s.finish_frame(start)
+        self.assertEqual(s.now, start + 1_000_000_000 // 60)
+        s.now = start + 100_000_000
+        s.finish_frame(start)
+        self.assertEqual(s.now, start + 100_000_000)
+
+    def test_loading_conversions(self):
+        h = Host()
+        self.assertEqual(h.dispatch("wctob", 65, 0, 0, 0), 65)
+        data = h.blob(b"abc\0")
+        ptr = h.blob(struct.pack("<Q", data))
+        buf = h.alloc(48)
+        self.assertEqual(h.dispatch("mbsrtowcs", buf, ptr, 2, 0), 2)
+        self.assertEqual(h.read(buf, 8), "ab".encode("utf-32-le"))
+        self.assertEqual(h.read(ptr, 8), struct.pack("<Q", data + 2))
+        self.assertEqual(h.dispatch("mbsrtowcs", buf, ptr, 2, 0), 1)
+        self.assertEqual(h.read(ptr, 8), bytes(8))
+        # Integer precision and double value are stored in separate AAPCS64 save areas.
+        gp = h.blob(struct.pack("<Q", 3))
+        fp = h.blob(struct.pack("<d", 1.23456))
+        args = h.blob(struct.pack("<QQQii", 0, gp + 8, fp + 16, -8, -16))
+        self.assertEqual(h.dispatch("vsnprintf", buf, 48, h.blob(b"%.*g\0"), args), 4)
+        self.assertEqual(h.cstr(buf), b"1.23")
+
+    @unittest.skipUnless(os.getenv("NL_NATIVE_LIBC"), "set NL_NATIVE_LIBC to the optional DLL")
+    def test_native_fallback_and_short_calls(self):
+        h = Host(native_libc=os.environ["NL_NATIVE_LIBC"])
+        self.addCleanup(h.native_libc.close)
+
+        def call(name, *args):
+            return h.call(name, h.trap(name), *args)
+
+        # Native register handling still uses exactly the host allocator.
+        address = call("malloc", 32)
+        self.assertEqual(h.heap.remaining(address), 32)
+        address = call("realloc", address, 384)
+        self.assertEqual(h.heap.remaining(address), 384)
+        call("free", address)
+        self.assertEqual(h.heap.remaining(address), 0)
+        self.assertEqual(h.native_libc.counts()["malloc"], 1)
+        with self.assertRaisesRegex(RuntimeError, "invalid guest free"):
+            call("free", address)
+        a = h.blob(b"abZ\0")
+        b = h.blob(b"abc\0")
+        self.assertEqual(call("strcmp", a, b), (1 << 64) - 1)
+        self.assertEqual(call("strncmp", a, b, 2), 0)
+        self.assertEqual(call("memchr", b, 99, 3), b + 2)
+        self.assertEqual(call("memmove", b + 1, b, 2), b + 1)
+        self.assertEqual(h.cstr(b), b"aab")
+        tail = HEAP + HEAP_SIZE - 2
+        h.uc.mem_write(tail, b"a\0")
+        self.assertEqual(call("strlen", tail), 1)
+        self.assertEqual(h.native_libc.counts()["strlen"], 1)
+        big = h.alloc(8192)
+        self.assertEqual(call("memset", big, 42, 8192), big)
+        self.assertEqual(h.read(big, 8192), b"*" * 8192)
+        self.assertEqual(h.calls["memset"], 1)
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            call("missing")
+
+    def test_engine_ready_requires_structured_runtime_event(self):
+        h = Host()
+        j = h.jni
+        j.runtime_message("engineIsReady")
+        j.runtime_message('{"debug":"event:engineIsReady()"}')
+        j.runtime_message('{"native_call_rn":"event:engineIsReadyLater()"}')
+        self.assertIsNone(j.ready_at)
+        j.ticks = 57
+        owner = j.clazz("com/mojang/minecraftpe/MainActivity")
+        method = j.dispatch(
+            "jni:33", j.env, owner, h.blob(b"setRuntimeMsg\0"), h.blob(b"(Ljava/lang/String;)V\0")
+        )
+        message = j.string('{"native_call_rn":"event:engineIsReady()","patch":""}')
+        gp = h.blob(struct.pack("<Q", message))
+        va = h.blob(struct.pack("<QQQii", gp, 0, 0, 0, 0))
+        h.call("setRuntimeMsg", h.trap("jni:62"), j.env, j.activity, method, va)
+        self.assertEqual(j.ready_at, 57)
+        j.ticks = 70
+        j.runtime_message('{"native_call_rn":"event:engineIsReady()","top_screen":"test"}')
+        self.assertEqual(j.top_screen, "test")
+        self.assertEqual(j.ready_at, 57)
+        self.assertEqual(h.logs.count(("MainActivity", "event:engineIsReady()")), 1)
+
+    def test_worker_readiness_yields_to_host(self):
+        from unicorn.arm64_const import (
+            UC_ARM64_REG_X1,
+            UC_ARM64_REG_X2,
+            UC_ARM64_REG_X3,
+        )
+
+        h = Host()
+        h.until_ready = True
+        j = h.jni
+        owner = j.clazz("com/mojang/minecraftpe/MainActivity")
+        method = j.dispatch(
+            "jni:33", j.env, owner, h.blob(b"setRuntimeMsg\0"), h.blob(b"(Ljava/lang/String;)V\0")
+        )
+        message = j.string('{"native_call_rn":"event:engineIsReady()"}')
+        stack = h.blob(struct.pack("<Q", message))
+        va = h.blob(struct.pack("<QQQii", stack, 0, 0, 0, 0))
+        h.call("park", h.trap("gettid"))
+        h.scheduler.spawn(h.trap("jni:62"), j.env)
+        h.uc.reg_write(UC_ARM64_REG_X1, j.activity)
+        h.uc.reg_write(UC_ARM64_REG_X2, method)
+        h.uc.reg_write(UC_ARM64_REG_X3, va)
+        h.resume_worker()
+        self.assertEqual(h.thread, 1)
+        self.assertTrue(h.scheduler.pause)
+        self.assertEqual(j.ready_at, 0)
+
+    def test_until_ready_is_a_separate_goal(self):
+        with self.assertRaisesRegex(ValueError, "--until-ready"):
+            run("not-used", "engine", until_ready=True)
+        with self.assertRaisesRegex(ValueError, "--until-ready"):
+            run("not-used", "engine", angle="not-used", ticks=1, until_ready=True)
 
     def test_reject_non_elf(self):
         apk = BytesIO()

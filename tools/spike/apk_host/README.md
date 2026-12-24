@@ -72,11 +72,106 @@ $r.filesystem
 python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs -v
 ```
 
-`--ticks` 取 1–32，计数的是收到的 Java 回调，不是世界 tick、FPS 或换帧数。
+`--ticks` 取 1–1200，计数的是收到的 Java 回调，不是世界 tick、FPS 或换帧数。
 `--frame` 在有成功的交换时将最后一次交换前读回的 RGBA 缓冲写为 PNG，不覆盖已有文件。
 `graphics.uniform` 为真表示所有像素都一样。`blocked` 记录未支持的接口或执行错误，
 `paused` 表示正常停在探测预算或指定 tick 目标。`logs` 中部分日志保留原始格式串。
 测试中的 APK 和 ANGLE 用例只在显式设置对应环境变量后运行。
+
+### 复现更深的资源加载
+
+不加 `--ticks` 或 `--until-ready` 时仍然只做 40 轮探测。33% 是这一预算下的画面，不是固定的启动故障。
+继续用上面的 PowerShell 环境运行：
+
+```powershell
+$frame = Join-Path $work "deep-$(Get-Date -Format yyyyMMdd-HHmmss).png"
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --ticks 180 --frame $frame > "$work/deep.json"
+$r = Get-Content -Raw "$work/deep.json" | ConvertFrom-Json
+$r | Format-List paused,blocked,ticks,guest_ms,heap,graphics
+```
+
+在 3.10.100.301421 上，冷启动到第 162 次回调时画面为 61%，第 180 次为 70%（165 次交换、
+2,964 次绘制）。中间的 UI 解析很慢，单次回调可能耗时数分钟。调度器在有资源请求或堆状态改变时
+延长单轮预算，最多 8,192 个时间片。离屏换帧按 60 Hz 补足虚拟时钟，不重复计入已执行的时间片。
+`guest_ms` 是客端时间，不代表实际用时。
+
+[GuestHeap](heap.py) 对可释放的 C 分配按 16 字节对齐尺寸复用，JNI 句柄另按会话生命周期分配。
+初始映射 128 MiB，按需扩展，最高 416 MiB。本次 180 tick 复用 4,597,737 次，映射 240 MiB，
+存活的 malloc 请求约 124 MiB。这不含引擎 ELF、GPU、Python 元数据等，不是整个进程的工作集。
+
+### 可选 Win64 原生短调用模块
+
+Windows x64 + MSVC，使用已安装的 Unicorn 2.1.4 wheel 的头文件及同一份 DLL。
+模块处理短 memcpy/memmove、memset、memcmp、memchr、strlen、strcmp、strncmp，
+并为 malloc/free 直接转发参数，复用同一个客端堆，不另设第二个分配器。
+超出范围和其他接口仍由 Python 处理。只传入自己构建的可信 DLL。
+
+```powershell
+$uc = python -c "from pathlib import Path; import unicorn; print(Path(unicorn.__file__).parent)"
+cmake -S "$src/win64" -B "$work/win64" -A x64 "-DUNICORN_DIR=$uc"
+cmake --build "$work/win64" --config Release
+$env:NL_NATIVE_LIBC = Join-Path $work 'win64/Release/nl_guest_libc.dll'
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --ticks 32 --native-libc $env:NL_NATIVE_LIBC > "$work/native.json"
+python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs -v
+```
+
+`native_calls` 是 Win64 处理的次数，已包含在 `calls` 总数里。本机启用后，174 tick 时仍为 70%，约 1,444 万次内存和字符串调用在 C++ 完成。
+另有 `heap_fast_dispatch` 统计的是单独走原生参数转发的堆操作，不是原生分配器调用。可选桥使用固定版本绑定的
+`_uch` 取得同一引擎实例；升级 Unicorn 要重新验证 ABI。没有 DLL 时不传此选项。
+
+### 等引擎回调，而不是猜进度
+
+```powershell
+$frame = Join-Path $work "ready-$(Get-Date -Format yyyyMMdd-HHmmss).png"
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-ready --progress --frame $frame > "$work/ready.json"
+$r = Get-Content -Raw "$work/ready.json" | ConvertFrom-Json
+$r | Format-List engine_ready,ready_at_tick,top_screen,paused,blocked,heap
+```
+
+`--until-ready` 和 `--ticks` 二选一。前者在第 180 次 tick 后给资源线程更长的 CPU 时间片，
+最多轮询 4,096 次。只在收到 `MainActivity.setRuntimeMsg` 的 JSON 字段
+`native_call_rn == "event:engineIsReady()"` 时置 `engine_ready`。这是 Android 版
+[OfflineLauncher](../../../android/app/src/main/java/dev/netherlink/game/OfflineLauncher.java)
+开始尝试 Python 桥的时机，并不表示 Python 桥、登录或存档已就绪。
+`ready_at_tick` 记录当时已完成的 tick 数，`top_screen` 只保留最近一次界面名，不输出其他业务消息。
+`--progress` 向 stderr 输出时间、回调和资源请求计数等，便于区分单轮资源解析和停滞；
+stdout 仍是最终 JSON。ANGLE 也可能向 stderr 写入编译器警告。
+
+本机一次完整冷启动（启用 Win64 模块）：`paused="engine ready"`、`engine_ready=true`、
+`ready_at_tick=599`，585 次换帧、10,944 次绘制、20 个客端线程。最后一帧为 **72%**；
+进度条不是协议状态。客端时间 12.569 秒，实际约 8 分钟。工作集超过 2 GiB，
+客端堆映射已达 400 MiB，接近 416 MiB 上限。这个版本只证明能收到事件，
+还不能据此推断可以稳定运行后续脚本或持续加载世界。
+
+### Windows 运行时体积与分层
+
+本机按文件字节数测算，单位 MiB，不含游戏 APK、解压缓存、调试符号、工作台 UI 和系统库：
+
+| 项目 | 大小 | 口径 |
+| --- | ---: | --- |
+| Unicorn DLL | 9.15 | wheel 中的多架构版本 |
+| ANGLE EGL + GLESv2 | 12.36 | 本机 D3D11 路线，使用 Windows 自带的 D3D 编译器 |
+| 可选 Win64 短调用模块 | 0.11 | MSVC Release |
+| 便携 Python 实验目录 | 50.35 | 已包含上述三项和 Python、扩展、标准库；ZIP 约 19.37 |
+| 原生 agent_core 链接小样 | 约 1.1 | 单独实测，不是完整宿主，不能直接当作最终增量 |
+
+便携实验用本机 CPython 3.13 x64 的解释器、按导入依赖筛选的模块和私有 DLL，
+已跑通 32 tick 游戏探测。该样本 EXE 和 DLL 共 33.59 MiB，加上 .pyd 为 45.57 MiB。
+这不是发布包；单独复制 EXE 和 DLL 会漏掉 .pyd 和 Python 模块。
+PyInstaller 直接生成的目录约 53.66 MiB，但本机调用 Unicorn 时异常退出，未采用。
+
+`engine` 模式只读游戏 APK。`agent` 只是独立的兼容测试，不是 Windows 运行游戏的依赖。
+建议 Windows 直接链接 [NetherLink::agent_core](../../../src/agent/core/CMakeLists.txt)，复用会话、
+存储、RPC 和 RuntimeHub；Android 生命周期、离线启动和客端回调仍需适配。静态 .lib 不随成品分发。
+保留当前转译和图形后端时，原生运行时可先按 **25–35 MiB** 预算，另带 d3dcompiler_47.dll
+约加 4.69 MiB。该范围为设计估算，未构建出全 C++ 宿主。
+
+本机另用 MSVC x64 Release 小程序静态链接上述业务模块，不加载 Android agent，
+在临时目录里调用了 `world.configure` 和 `world.list`，验证配置可写回、可枚举。
+列表中的 `configured=true` 不等于 `created=true`。实际接入建议让 Windows 原生进程负责控制面，
+单独的转译进程负责游戏。关键约束是 [StoreOptions](../../../src/agent/core/include/netherlink/agent/mod_store.hpp)
+的 `filesDir/worldRoots` 使用真实文件系统路径；必须与游戏客端挂载共享同一份内容。
+当前默认的进程内内存卷并不提供这种跨进程共享。
 
 ## 实测与结论
 
@@ -104,17 +199,18 @@ import os
 from tools.spike.apk_host import MemoryVolume, app_filesystem
 from tools.spike.apk_host.run import run
 
+
 class WorldVolume(MemoryVolume):
     def open(self, path, mode):
         # path 是相对挂载点的 PurePosixPath，mode 不含平台标志或客端地址。
         print("world file:", path, mode)
         return super().open(path, mode)
 
+
 fs = app_filesystem()
 worlds = WorldVolume(capacity=64 << 20)
 fs.mount("/data/files/games/com.netease/minecraftWorlds", worlds)
-result = run(os.environ["NL_ENGINE_APK"], "engine",
-             angle=os.environ["NL_ANGLE"], ticks=25, fs=fs)
+result = run(os.environ["NL_ENGINE_APK"], "engine", angle=os.environ["NL_ANGLE"], ticks=25, fs=fs)
 print(worlds.space(), result["filesystem"])
 ```
 
@@ -168,6 +264,6 @@ print(worlds.space(), result["filesystem"])
 - [mappings.py](mappings.py) 分离匿名地址保留和实际页分配；8 GiB 的 PROT_NONE 请求
   不会立即消耗同等物理内存。不是文件映射实现。
 - [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
-  Python 跳板、单调分配堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
+  Python 跳板、有界堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-加载画面不是进入世界的证明。下一步应跟踪后台资源任务和加载阶段状态，并按业务需求提供持久化存档卷。
+下一步是通过与 Android 端相同的生命周期接口验证引擎的 Python 桥，再由原生业务层驱动离线存档。

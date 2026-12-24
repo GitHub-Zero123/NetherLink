@@ -33,10 +33,13 @@ from unicorn.arm64_const import (
 from .assets import ApkAssets, AssetProvider, asset_path
 from .file_api import IMPORTS as FILE_IMPORTS
 from .file_api import FileAPI
+from .heap import INITIAL as HEAP_SIZE
+from .heap import GuestHeap
 from .jni import Jni
 from .loader import MASK, PAGE
 from .mappings import Mappings
 from .memory_volume import app_filesystem
+from .native_libc import NativeLibc
 from .polling import Polling
 from .scheduler import Scheduler
 from .vfs import FileSystem
@@ -45,8 +48,6 @@ TRAPS = 0x100000
 RETURN = 0x200000
 STACK = 0x1000000
 STACK_SIZE = 8 << 20
-HEAP = 0x2000000
-HEAP_SIZE = 128 << 20
 
 
 def virtual_cpu_file(path):
@@ -62,15 +63,18 @@ def virtual_cpu_file(path):
 
 class Host:
     def __init__(
-        self, overrides=(), *, fs: FileSystem | None = None, assets: AssetProvider | None = None
+        self,
+        overrides=(),
+        *,
+        fs: FileSystem | None = None,
+        assets: AssetProvider | None = None,
+        native_libc=None,
     ):
         cpu = self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         cpu.mem_map(STACK, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
-        cpu.mem_map(HEAP, HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+        self.heap = GuestHeap(cpu)
         cpu.mem_map(TRAPS, RETURN - TRAPS + PAGE, UC_PROT_READ | UC_PROT_EXEC)
-        self.top = HEAP
         self.mappings = Mappings(cpu)
-        self.allocations = {}
         self.traps = {}
         self.names = {}
         self.calls = Counter()
@@ -79,7 +83,11 @@ class Host:
         self.logs = []
         self.keys = {}
         self.rng = random.Random(1)
-        self.locale = self.blob(struct.pack("<Q", self.blob(b".\0")) + bytes(120))
+        # C locale: lconv contains ten non-null strings, even for absent separators.
+        decimal = self.blob(b".\0")
+        self.locale = self.blob(
+            struct.pack("<10Q", decimal, *([decimal + 1] * 9)) + b"\x7f" * 14 + bytes(2)
+        )
         self.files = {}
         self.asset_dirs = {}
         self.asset_reads = []
@@ -98,22 +106,20 @@ class Host:
         self.events = []
         self.surface = self.alloc(8)
         self.window = self.alloc(8)
+        self.until_ready = False
+        self.native_libc = None
         self.jni = Jni(self)
         streams = self.alloc(PAGE)
         self.data_symbols = {"__sF": streams, "environ": self.blob(struct.pack("<Q", self.alloc(8)))}
         for i, name in enumerate(("stdin", "stdout", "stderr")):
             self.data_symbols[name] = self.blob(struct.pack("<Q", streams + i * 152))
-        cpu.hook_add(UC_HOOK_INTR, self.interrupt)
+        if native_libc is not None:
+            self.native_libc = NativeLibc(self, native_libc, TRAPS, (RETURN - TRAPS) // 8)
+        else:
+            cpu.hook_add(UC_HOOK_INTR, self.interrupt)
 
     def alloc(self, size, align=16):
-        if align <= 0 or align & (align - 1):
-            raise RuntimeError("invalid guest allocation alignment")
-        address = (self.top + align - 1) & -align
-        self.top = address + max(1, size)
-        if self.top > HEAP + HEAP_SIZE:
-            raise RuntimeError("guest heap exhausted")
-        self.allocations[address] = size
-        return address
+        return self.heap.alloc(size, align)
 
     def blob(self, data):
         address = self.alloc(len(data))
@@ -150,6 +156,8 @@ class Host:
             self.uc.mem_write(address, struct.pack("<II", 0xD4000001, 0xD65F03C0))  # svc #0; ret
             self.traps[name] = address
             self.names[address] = name
+            if self.native_libc:
+                self.native_libc.bind(address, name)
         return self.traps[name]
 
     def table(self, prefix, count):
@@ -273,7 +281,7 @@ class Host:
             return self.file_io(name, a, b, c, d)
         if name == "syscall" and a == 178:
             return self.thread
-        if name in ("free", "__cxa_atexit", "sigaction", "freelocale"):
+        if name in ("__cxa_atexit", "sigaction", "freelocale"):
             return 0
         if name == "dlerror":
             error = getattr(self, "link_error", 0)
@@ -481,17 +489,49 @@ class Host:
             if not hasattr(thread, "tm"):
                 thread.tm = self.alloc(56)
             return self.dispatch(name + "_r", a, thread.tm, 0, 0)
+        if name == "atof":
+            return self.dispatch("strtod", a, 0, 0, 0)
+        if name == "mbsrtowcs":
+            (ptr,) = struct.unpack("<Q", self.read(b, 8))
+            try:
+                text = self.cstr(ptr).decode("utf8")
+            except UnicodeDecodeError:
+                return self.io.error(84)
+            if not a:
+                return len(text)
+            part = text[:c]
+            done = len(part) < c
+            write(a, (part + ("\0" if done else "")).encode("utf-32-le"))
+            write(b, struct.pack("<Q", 0 if done else ptr + len(part.encode())))
+            return len(part)
+        if name == "wcslen":
+            for offset in range(0, 1 << 20, 4):
+                if self.read(a + offset, 4) == bytes(4):
+                    return offset // 4
+            raise RuntimeError("unterminated wide string")
+        if name in ("iswspace_l", "iswspace", "isspace"):
+            return int(a in (9, 10, 11, 12, 13, 32))
+        if name in ("iswdigit_l", "isdigit"):
+            return int(48 <= a <= 57)
+        if name == "towupper_l":
+            return a - 32 if 97 <= a <= 122 else a
+        if name == "towlower_l":
+            return a + 32 if 65 <= a <= 90 else a
+        if name in ("wctob", "btowc"):
+            return a if a < 128 else -1
         if name == "getpid":
             return 1
-        if name in ("malloc", "calloc", "memalign", "realloc"):
-            if name == "memalign":
-                return self.alloc(b, a)
-            if name == "realloc":
-                new = self.alloc(b)
-                if a:
-                    write(new, self.read(a, min(self.allocations[a], b)))
-                return new
-            return self.alloc(a * b if name == "calloc" else a)
+        if name == "malloc":
+            return self.heap.malloc(a)
+        if name == "calloc":
+            return self.heap.malloc(a * b, clear=True)
+        if name == "memalign":
+            return self.heap.malloc(b, align=a)
+        if name == "realloc":
+            return self.heap.realloc(a, b)
+        if name == "free":
+            self.heap.free(a)
+            return 0
         if name in ("__memcpy_chk", "__memmove_chk", "__memset_chk") and c > d:
             raise RuntimeError(f"{name}: guest buffer too small")
         if name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk"):
@@ -524,7 +564,7 @@ class Host:
             return self.alloc(256)
         if name == "uselocale":
             return MASK
-        if name == "mbtowc":
+        if name in ("mbtowc", "mbrtowc"):
             if not b:
                 return 0
             ch = self.read(b, 1)[0]
@@ -575,7 +615,7 @@ class Host:
             write(a, data + b"\0")
             return len(data)
         if name == "time":
-            now = int(time.time())
+            now = (self.scheduler.now + self.scheduler.epoch) // 1_000_000_000
             if a:
                 write(a, struct.pack("<q", now))
             return now
@@ -587,7 +627,7 @@ class Host:
         if name == "rand":
             return self.rng.randrange(1 << 31)
         if name == "posix_memalign":
-            write(a, struct.pack("<Q", self.alloc(c, b)))
+            write(a, struct.pack("<Q", self.heap.malloc(c, align=b)))
             return 0
         if name == "strerror_r":
             # Minimal C-locale fallback.
@@ -635,7 +675,17 @@ class Host:
                 if b > d:
                     raise RuntimeError("vsnprintf: guest buffer too small")
                 c, d = self.uc.reg_read(UC_ARM64_REG_X0 + 4), self.uc.reg_read(UC_ARM64_REG_X0 + 5)
-            output = self.format_args(self.cstr(c), self.varargs(d))
+            fmt = self.cstr(c)
+            if fmt == b"%.*g":
+                stack, _, top, gp, fp = struct.unpack("<QQQii", self.read(d, 32))
+                precision = self.first_vararg(d) & 0xFFFFFFFF
+                if precision > 999:
+                    raise RuntimeError("oversized float precision")
+                addr = top + fp if fp < 0 else stack + (8 if gp >= 0 else 0)
+                (value,) = struct.unpack("<d", self.read(addr, 8))
+                output = fmt % (precision, value)
+            else:
+                output = self.format_args(fmt, self.varargs(d))
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)

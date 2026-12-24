@@ -51,6 +51,7 @@ class Scheduler:
         self.epoch = time.time_ns() - self.now
         self.pause = False
         self.cursor = None
+        self.progress = None
 
     def spawn(self, entry, arg):
         tid = len(self.threads) + 1
@@ -154,6 +155,15 @@ class Scheduler:
         self.ui_task = (entry, args)
         self.block("ui", 1)
 
+    def activity(self):
+        # Do not count repeated malloc/free pairs as progress.
+        return len(self.host.asset_reads), len(self.host.heap.sizes), self.host.heap.top
+
+    def finish_frame(self, previous):
+        # A pbuffer swap has no display vsync. Only advance the guest clock
+        # for time not already consumed by the scheduler.
+        self.now = max(self.now, previous + 1_000_000_000 // 60)
+
     def run(self, address=None):
         cpu = self.cpu
         self.pause = False
@@ -166,15 +176,35 @@ class Scheduler:
             self.activate(self.choose(self.cursor))
         # Time slicing is needed even without an explicit yield: the engine
         # spins on a child thread's atomic startup flag.
-        for _ in range(512):
+        # Parsing the vanilla UI can take several billion instructions in a
+        # single tick. Both asset reads and heap activity can indicate progress.
+        limit = 512
+        activity = self.activity()
+        for step in range(8192):
+            if step == limit:
+                if address is not None or self.activity() == activity:
+                    break
+                activity = self.activity()
+                limit += 512
             t = self.current
+            if self.progress:
+                self.progress(self.host)
             if t.resume_lock:
                 addr, t.resume_lock = t.resume_lock, 0
                 self.lock(addr)
             if not t.wait:
                 t.slices += 1
                 self.now += 500_000
-                cpu.emu_start(cpu.reg_read(UC_ARM64_REG_PC), self.stop_pc, count=500_000)
+                # A long readiness probe is throughput-oriented: give resource
+                # workers a longer CPU turn between renders, never a fake tick.
+                background = self.host.until_ready and t.tid > 2 and self.host.jni.ticks >= 180
+                cpu.emu_start(
+                    cpu.reg_read(UC_ARM64_REG_PC),
+                    self.stop_pc,
+                    count=8_000_000 if background else 500_000,
+                )
+                if self.host.native_libc:
+                    self.host.native_libc.check()
                 if cpu.reg_read(UC_ARM64_REG_PC) == self.stop_pc:
                     if t.tid == 1:
                         t.wait = ("host", 0)
@@ -209,6 +239,6 @@ class Scheduler:
 
     def states(self):
         return {
-            t.tid: {"entry": hex(t.entry), "slices": t.slices, "wait": t.wait}
+            t.tid: {"entry": hex(t.entry), "name": t.name, "slices": t.slices, "wait": t.wait}
             for t in self.threads.values()
         }

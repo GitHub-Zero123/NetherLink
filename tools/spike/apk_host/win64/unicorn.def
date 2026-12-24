@@ -1,0 +1,8 @@
+LIBRARY unicorn.dll
+EXPORTS
+    uc_hook_add
+    uc_hook_del
+    uc_reg_read
+    uc_reg_write
+    uc_mem_read
+    uc_mem_write

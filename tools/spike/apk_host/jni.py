@@ -1,5 +1,6 @@
 """JNI invocation / native interface slots used by the two target APKs."""
 
+import json
 import secrets
 import struct
 import uuid
@@ -82,6 +83,8 @@ class Jni:
         self.methods = {}
         self.invoked = []
         self.ticks = 0
+        self.ready_at = None
+        self.top_screen = None
         self.natives = {}
         self.fields = {}
         self.strings = {}
@@ -103,6 +106,25 @@ class Jni:
             if handle == ref:
                 return name
         raise RuntimeError(f"unknown jclass {handle:#x}")
+
+    def runtime_message(self, message):
+        # Only retain the two lifecycle signals. Other messages can contain
+        # arbitrary game data and should not be echoed in the probe report.
+        try:
+            status = json.loads(message)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(status, dict):
+            return
+        if self.ready_at is None and status.get("native_call_rn") == "event:engineIsReady()":
+            self.ready_at = self.ticks
+            self.host.logs.append(("MainActivity", "event:engineIsReady()"))
+            if self.host.until_ready and self.host.scheduler.threads[1].wait == ("host", 0):
+                self.host.scheduler.pause = True
+                self.host.uc.emu_stop()
+        screen = status.get("top_screen")
+        if isinstance(screen, str):
+            self.top_screen = screen
 
     def invoke(self, slot, receiver, method_id, args):
         method = next((k for k, v in self.methods.items() if v == method_id), None)
@@ -201,6 +223,8 @@ class Jni:
                 "com/mojang/minecraftpe/CocosUIKeyboard",
                 "com/mojang/minecraftpe/CocosWebView",
                 "com/mojang/minecraftpe/CocosUIMTextFont",
+                "com/mojang/minecraftpe/CCLive",
+                "com/mojang/minecraftpe/Photo",
             )
         ):
             if owner not in self.singletons:
@@ -272,9 +296,10 @@ class Jni:
                     count = 0
                 self.host.asset_copies.append((src, dest, count))
                 return int(bool(count))
-            if slot == 53 and (name, sig) == (
-                "calculateAvailableDiskFreeSpace",
-                "(Ljava/lang/String;)J",
+            if (
+                slot == 53
+                and name in ("calculateAvailableDiskFreeSpace", "getUsableSpace")
+                and sig == "(Ljava/lang/String;)J"
             ):
                 path = self.strings[self.host.first_vararg(args)]
                 try:
@@ -306,6 +331,11 @@ class Jni:
                     return (clock.now - clock.start) // 1000000
                 if name == "getNtesAppInitStartTime":
                     return (clock.start + clock.epoch) // 1000000
+            if slot == 62 and (name, sig) == ("setRuntimeMsg", "(Ljava/lang/String;)V"):
+                ref = self.host.first_vararg(args)
+                if ref:
+                    self.runtime_message(self.strings[ref])
+                return 0
             if slot == 62 and (name, sig) == ("tick", "()V"):
                 self.ticks += 1
                 return 0
@@ -325,6 +355,24 @@ class Jni:
             if slot == 38 and (name, sig) == ("supportsTTSLanguage", "(Ljava/lang/String;)Z"):
                 return 0
             if slot == 62 and (name, sig) == ("stopTextToSpeech", "()V"):
+                return 0
+            if slot == 38 and (name, sig) == ("supportsSizeQuery", "(Ljava/lang/String;)Z"):
+                path = self.strings[self.host.first_vararg(args)]
+                try:
+                    self.host.fs.space(path)
+                except OSError:
+                    return 0
+                return 1
+            if slot == 62 and (name, sig) == ("setTTSLanguage", "(Ljava/lang/String;)V"):
+                self.tts_language = self.strings[self.host.first_vararg(args)]
+                return 0
+            if slot == 62 and (name, sig) == (
+                "updateLocalization",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+            ):
+                argv = self.host.varargs(args)
+                self.language = self.strings[next(argv)]
+                self.country = self.strings[next(argv)]
                 return 0
             if slot == 50 and sig == "()I" and name in MAIN_INTS:
                 return MAIN_INTS[name]

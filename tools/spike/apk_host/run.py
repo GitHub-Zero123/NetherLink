@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -30,6 +31,9 @@ TRACY = {
     "_ZN5tracy21SetThreadNameWithHintEPKci",
 }
 
+MAX_TICKS = 1200
+POLL_BUDGET = 40
+
 PROFILES = {
     "engine": (
         "libminecraftpe.so",
@@ -55,9 +59,14 @@ def run(
     *,
     fs: FileSystem | None = None,
     assets: AssetProvider | None = None,
+    native_libc=None,
+    until_ready=False,
+    progress=None,
 ):
-    if ticks is not None and (not angle or not 1 <= ticks <= 32):
-        raise ValueError("--ticks requires --angle and a target in 1..32")
+    if until_ready and (not angle or ticks is not None):
+        raise ValueError("--until-ready requires --angle and cannot be combined with --ticks")
+    if ticks is not None and (not angle or not 1 <= ticks <= MAX_TICKS):
+        raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
     if frame and not angle:
         raise ValueError("--frame requires --angle")
     if angle:
@@ -67,7 +76,19 @@ def run(
     with ZipFile(apk) as archive:
         graphics = Angle(angle) if angle else None
         try:
-            result = bootstrap(archive, profile, activity, probe, graphics, ticks, fs=fs, assets=assets)
+            result = bootstrap(
+                archive,
+                profile,
+                activity,
+                probe,
+                graphics,
+                ticks,
+                fs=fs,
+                assets=assets,
+                native_libc=native_libc,
+                until_ready=until_ready,
+                progress=progress,
+            )
             if graphics and frame and graphics.frame:
                 with Path(frame).open("xb") as out:
                     out.write(png(graphics.frame, WIDTH, HEIGHT))
@@ -78,12 +99,32 @@ def run(
                 graphics.close()
 
 
-def bootstrap(apk, profile, activity, probe, graphics=None, ticks=None, *, fs=None, assets=None):
-    host = Host(TRACY if probe else (), fs=fs, assets=assets)
+def bootstrap(
+    apk,
+    profile,
+    activity,
+    probe,
+    graphics=None,
+    ticks=None,
+    *,
+    fs=None,
+    assets=None,
+    native_libc=None,
+    until_ready=False,
+    progress=None,
+):
+    host = Host(TRACY if probe else (), fs=fs, assets=assets, native_libc=native_libc)
+    host.until_ready = until_ready
+    if progress:
+        host.scheduler.progress = progress
     try:
         return _bootstrap(host, apk, profile, activity, probe, graphics, ticks)
     finally:
-        host.file_api.close_all()
+        try:
+            if host.native_libc:
+                host.native_libc.close()
+        finally:
+            host.file_api.close_all()
 
 
 def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
@@ -149,13 +190,25 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
                 fn = jni.natives["com/google/androidgamesdk/GameActivity", event, signature]
                 host.call(event, fn, jni.env, jni.activity, result["activity"], *params)
                 result["lifecycle"].append(event)
-            for _ in range(40):
+            # Empty ALooper polls are not Android ticks. Allow startup slack but
+            # bound the run if the activity never begins calling tick().
+            budget = 4096 if host.until_ready else POLL_BUDGET + (ticks or 0)
+            for _ in range(budget):
+                previous = host.scheduler.now
+                swaps = graphics.info["swaps"] if graphics else 0
                 host.resume_worker()
+                if graphics and graphics.info["swaps"] > swaps:
+                    host.scheduler.finish_frame(previous)
+                if host.until_ready and jni.ready_at is not None:
+                    result["paused"] = "engine ready"
+                    break
                 if ticks is not None and jni.ticks >= ticks:
                     result["paused"] = "tick target reached"
                     break
             else:
                 result["paused"] = "poll budget"
+                if host.until_ready:
+                    raise RuntimeError("engine readiness not observed")
                 if ticks is not None:
                     raise RuntimeError("tick target not reached")
         except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:
@@ -173,10 +226,19 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
         }
         result["events"] = host.events
         result["ticks"] = jni.ticks
+        result["engine_ready"] = jni.ready_at is not None
+        result["ready_at_tick"] = jni.ready_at
+        result["top_screen"] = jni.top_screen
+        result["heap"] = host.heap.stats()
+        result["guest_ms"] = (host.scheduler.now - host.scheduler.start) // 1_000_000
         result["signature_checks"] = jni.verification_results
         result["assets"] = host.asset_reads
         result["asset_opens"] = sum(size is not None for _, size in host.asset_reads)
         result["threads"] = host.scheduler.states()
+    if host.native_libc:
+        result["native_calls"] = host.native_libc.counts()
+        host.calls.update(result["native_calls"])
+        result["heap_fast_dispatch"] = sum(result["native_calls"].get(k, 0) for k in ("malloc", "free"))
     result.update(
         method_lookups=len(jni.methods),
         distinct_calls=len(set(jni.invoked)),
@@ -187,6 +249,31 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
         calls=host.calls,
     )
     return result
+
+
+class Progress:
+    """Rate-limited status even when a single activity tick parses hundreds of files."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.start = self.next_at = time.monotonic()
+
+    def __call__(self, host):
+        now = time.monotonic()
+        if now < self.next_at:
+            return
+        self.next_at = now + 10
+        self.emit(
+            {
+                "elapsed_s": int(now - self.start),
+                "ticks": host.jni.ticks,
+                "thread": host.thread,
+                "assets": len(host.asset_reads),
+                "swaps": host.angle.info["swaps"] if host.angle else 0,
+                "heap_reuses": host.heap.reused,
+                "engine_ready": host.jni.ready_at is not None,
+            }
+        )
 
 
 if __name__ == "__main__":
@@ -202,12 +289,32 @@ if __name__ == "__main__":
     parser.add_argument("--angle", help="trusted directory of Windows x64 ANGLE DLLs; implies --probe")
     parser.add_argument("--frame", help="save latest offscreen frame as a new PNG")
     parser.add_argument(
-        "--ticks", type=int, help="stop after N MainActivity.tick callbacks (1..32, requires --angle)"
+        "--ticks",
+        type=int,
+        help=f"stop after N MainActivity.tick callbacks (1..{MAX_TICKS}, requires --angle)",
     )
+    parser.add_argument("--native-libc", help="trusted Win64 guest libc accelerator DLL")
+    parser.add_argument(
+        "--until-ready",
+        action="store_true",
+        help="run until setRuntimeMsg reports engineIsReady (requires --angle)",
+    )
+    parser.add_argument("--progress", action="store_true", help="periodic JSON status on stderr")
     args = parser.parse_args()
     try:
         report = run(
-            args.apk, args.profile, args.activity, args.probe, args.angle, args.frame, args.ticks
+            args.apk,
+            args.profile,
+            args.activity,
+            args.probe,
+            args.angle,
+            args.frame,
+            args.ticks,
+            native_libc=args.native_libc,
+            until_ready=args.until_ready,
+            progress=Progress(lambda item: print(json.dumps(item), file=sys.stderr, flush=True))
+            if args.progress
+            else None,
         )
         print(json.dumps(report, indent=2))
         if "blocked" in report:
