@@ -1,5 +1,6 @@
 #pragma once
 #include "bridge.hpp"
+#include "task.hpp"
 #include "virtual_list.hpp"
 #include <deque>
 #include <memory>
@@ -11,21 +12,25 @@ namespace nl::gui {
     public:
         Desktop(HWND window, Rml::Context& context, Rml::ElementDocument& doc, Preview& preview, bool demo);
         ~Desktop() override;
-        void        ProcessEvent(Rml::Event& e) override;
-        void        action(const std::string& id);
-        void        dispatch();
-        void        receive();
-        void        update(float dpi);
-        bool        key(WPARAM key);
-        bool        mouse(UINT msg, int x, int y);
-        int         hit(int x, int y);
-        void        cancelDrag();
-        void        clearDropHint();
-        void        theme();
-        void        dismissPopups();
-        void        visible(bool show);
-        void        tick();
-        void        stress();
+        void ProcessEvent(Rml::Event& e) override;
+        void action(const std::string& id);
+        void dispatch();
+        void receive();
+        void update(float dpi);
+        bool key(WPARAM key);
+        bool mouse(UINT msg, int x, int y);
+        int  hit(int x, int y);
+        void cancelDrag();
+        void clearDropHint();
+        void theme();
+        void dismissPopups();
+        void visible(bool show);
+        void tick();
+        void stress();
+        // Task bar entry points; public so the smoke test can drive them without a device.
+        void        beginTask(const std::string& title, const std::string& stage);
+        void        result(Reply r);
+        bool        taskRunning() const { return task_.running; }
         std::size_t logBindings() const { return logs_.bindings; }
         std::size_t logViews() const { return logs_.views(); }
 
@@ -65,6 +70,16 @@ namespace nl::gui {
         std::size_t                                      frames_ = 0;
         std::size_t                                      unseen_ = 0;
         std::string                                      activityId_;
+        struct Task {
+            std::string title, detail, raw;
+            bool        running = false;
+            double      started = 0;
+        };
+        Task        task_;
+        std::string submitted_, rawOutput_;
+        Args        queued_;
+        bool        showRaw_ = false;
+        double      aspect_  = 0;
         struct MenuItem {
             std::string label, action, icon, hint;
             bool        checked = false;
@@ -85,7 +100,12 @@ namespace nl::gui {
         void                  text(const std::string& id, const std::string& v);
         void                  show(const std::string& id, bool visible);
         bool                  confirm(const std::string& question);
-        void                  output(const std::string& title, const std::string& body);
+        void                  output(const std::string& title, const std::string& body, const std::string& raw = {});
+        void                  renderOutput();
+        void                  finishTask(const Report& report, const std::string& raw = {});
+        void                  taskBusy(bool busy);
+        void                  send(Args args);
+        void                  fitStage();
         void                  notice(const std::string& message);
         void                  persist();
         void                  layout();
@@ -112,7 +132,6 @@ namespace nl::gui {
         void inspect(const Json& data);
         void replacePreview(Preview next);
         void code();
-        void result(Reply r);
         void schedule();
     };
 } // namespace nl::gui

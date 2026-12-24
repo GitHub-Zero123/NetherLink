@@ -31,7 +31,7 @@ target_include_directories(nl_gui_backend SYSTEM PUBLIC "${backends}")
 target_include_directories(nl_gui_backend PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(nl_gui_backend PUBLIC RmlUi::Core imm32)
 
-add_library(nl_gui_model STATIC workspace.cpp)
+add_library(nl_gui_model STATIC workspace.cpp task.cpp)
 netherlink_target_defaults(nl_gui_model)
 target_include_directories(nl_gui_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nl_gui_model PUBLIC NetherLink::host_core)

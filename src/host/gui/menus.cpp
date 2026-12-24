@@ -27,7 +27,7 @@ namespace nl::gui {
         button->Focus();
         button->SetClass("active", true);
         menuAnchor_       = anchor;
-        int         width = 204;
+        int         width = 240;
         std::string title;
         if (anchor == "theme") {
             title      = "外观";
@@ -38,7 +38,7 @@ namespace nl::gui {
             };
         } else if (anchor == "devices") {
             title = devices_.empty() ? "没有已配对的设备" : "调试设备";
-            width = 284;
+            width = 320;
             for (const auto& d : devices_) {
                 auto id   = d.at("id").get<std::string>();
                 auto name = d.value("name", id);
@@ -53,18 +53,9 @@ namespace nl::gui {
             }
             menuItems_.push_back({"刷新设备", "reloadDevices", "refresh", ""});
             menuItems_.push_back({"配对新设备", "pair", "add", ""});
-        } else if (anchor == "pageMenu") {
-            title      = "工作页";
-            menuItems_ = {
-                {"日志", "tab0", "logs", "Alt 2", page_ == 0},
-                {"UI 调试", "tab1", "inspect", "Alt 5", page_ == 1},
-                {"代码执行", "tab2", "code", "Alt 6", page_ == 2},
-                {"性能调试", "tab3", "performance", "Alt 3", page_ == 3},
-                {"运行记录", "tab4", "runs", "Alt 4", page_ == 4}
-            };
         } else {
             title      = "设备操作";
-            width      = 212;
+            width      = 240;
             menuItems_ = {{"设备状态", "do:status", "phone", ""}, {"存档列表", "do:list", "folder", ""}};
             if (workspace_.current()) {
                 menuItems_.push_back({"检查同步差异", "do:check", "search", ""});
@@ -81,9 +72,6 @@ namespace nl::gui {
             const auto& entry = menuItems_[i];
             rml += "<button class='menu-item" + std::string(entry.checked ? " checked" : "") + "' id='menuItem"
                  + std::to_string(i) + "'>";
-            if (anchor == "theme") {
-                rml += "<div class='swatch " + entry.icon + "'><div/></div>";
-            } else rml += "<img class='glyph' sprite='" + entry.icon + "'/>";
             rml += "<div class='grow'>" + encode(entry.label) + "</div>";
             if (!entry.hint.empty()) rml += "<div class='menu-hint'>" + encode(entry.hint) + "</div>";
             if (entry.checked) rml += "<img class='glyph tick' sprite='check'/>";
@@ -93,7 +81,7 @@ namespace nl::gui {
         auto*       popup = el("popup");
         const auto  pos   = button->GetAbsoluteOffset(Rml::BoxArea::Border);
         const auto  size  = context_.GetDimensions();
-        const float w = width * dpi_, h = std::min(369.f, 45.f + 36.f * menuItems_.size()) * dpi_;
+        const float w = width * dpi_, h = std::min(440.f, 40.f + 34.f * menuItems_.size()) * dpi_;
         const bool  toSide = anchor == "moreActions";
         const float x = toSide ? (workspace_.right ? pos.x - w - 6 * dpi_ : pos.x + button->GetOffsetWidth() + 6 * dpi_)
                                : pos.x + button->GetOffsetWidth() - w;

@@ -89,4 +89,30 @@ renderer_replace("RecreateSwapchain();" "if (status == VK_ERROR_OUT_OF_DATE_KHR)
 renderer_replace("RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, \"failed to vkQueuePresentKHR\");"
     "m_image_index = failedFrame;")
 renderer_replace("m_memory_pool.Initialize(kVideoMemoryForAllocation," "m_memory_pool.Initialize(4 * kVideoMemoryForAllocation,")
+# The sample renders with one sample per pixel, which leaves every rounded corner
+# jagged. Render into a 4x target (guaranteed by the spec) and resolve on present.
+renderer_replace("info_multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;"
+    "info_multisample.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;")
+renderer_replace("VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;"
+    "VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; info.samples = VK_SAMPLE_COUNT_4_BIT;")
+renderer_replace("Create_DepthStencilImageViews();" "Create_DepthStencilImageViews(); CreateMultisampleTarget(m_p_device, m_p_allocator, m_swapchain_format.format, m_width, m_height);")
+renderer_replace("Rml::Array<VkImageView, 2> attachments;" "Rml::Array<VkImageView, 3> attachments;")
+renderer_replace("attachments[0] = p_view;" "attachments[0] = multisample.view; attachments[2] = p_view;")
+renderer_replace("m_texture_depthstencil.m_p_vk_image_view = nullptr;"
+    "m_texture_depthstencil.m_p_vk_image_view = nullptr; DestroyMultisampleTarget(m_p_device, m_p_allocator);")
+renderer_replace("Rml::Array<VkAttachmentDescription, 2> attachments = {};"
+    "Rml::Array<VkAttachmentDescription, 3> attachments = {};")
+renderer_replace("attachments[1].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;" [=[
+attachments[1].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    attachments[2] = attachments[0];
+    attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[0].samples = VK_SAMPLE_COUNT_4_BIT;
+    attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachments[1].samples = VK_SAMPLE_COUNT_4_BIT;
+    const VkAttachmentReference resolve{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};]=])
+renderer_replace("subpass.pResolveAttachments = nullptr;" "subpass.pResolveAttachments = &resolve;")
+# Declared where the call sites are member functions of the renderer.
+string(REPLACE "void RenderInterface_VK::CreateSwapchainFrameBuffers("
+    "#include \"multisample.inl\"\nvoid RenderInterface_VK::CreateSwapchainFrameBuffers(" renderer "${renderer}")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp" CONTENT "#include <stdexcept>\n${renderer}")

@@ -65,6 +65,28 @@ namespace nl::gui {
             }
             return result;
         }
+        std::string lower(std::string s) {
+            for (auto& ch : s)
+                if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            return s;
+        }
+        // Buttons that would start another command while one is running.
+        constexpr const char* kCommandButtons[] = {
+            "sync",
+            "launch",
+            "python",
+            "shot",
+            "applyModules",
+            "run",
+            "inspectTree",
+            "more",
+            "find",
+            "observe",
+            "inspect",
+            "wait",
+            "click",
+            "execute"
+        };
         std::string labelFor(const Args& args) {
             std::string result = "nlk";
             for (const auto& a : args) result += " " + (a.find(' ') == std::string::npos ? a : "\"" + a + "\"");
@@ -91,13 +113,16 @@ namespace nl::gui {
                 notice(std::string("无法加载工作区，本次修改不会保存：") + e.what());
             }
         }
-        choices_ = {
-            {"日志", "tab0"},        {"UI 调试", "tab1"},          {"代码执行", "tab2"},      {"性能调试", "tab3"},
-            {"运行记录", "tab4"},    {"新建测试环境", "new"},      {"编辑测试环境", "edit"},  {"侧栏换边", "swap"},
-            {"还原布局", "reset"},   {"日志搜索", "filterFocus"},  {"主题切换", "theme"},     {"GitHub 仓库", "github"},
-            {"连接设备", "connect"}, {"Python 热更", "op:python"}, {"重进存档", "op:world"},  {"资源重载", "op:addons"},
-            {"游戏截图", "op:shot"}, {"检查差异", "op:check"},     {"启动存档", "op:launch"}, {"同步 Mod", "op:sync"}
-        };
+        choices_ = {{"日志", "tab0"},          {"UI 调试", "tab1"},
+                    {"代码执行", "tab2"},      {"性能调试", "tab3"},
+                    {"运行记录", "tab4"},      {"新建测试环境", "new"},
+                    {"编辑测试环境", "edit"},  {"侧栏换边", "swap"},
+                    {"还原布局", "reset"},     {"日志搜索", "filterFocus"},
+                    {"主题切换", "theme"},     {"GitHub 仓库", "github"},
+                    {"连接设备", "connect"},   {"Python 热更", "op:python"},
+                    {"重进存档", "op:world"},  {"资源重载", "op:addons"},
+                    {"游戏截图", "op:shot"},   {"检查差异", "op:check"},
+                    {"启动存档", "op:launch"}, {"同步并重载", "op:sync"}};
         layout();
         theme();
         environments();
@@ -106,6 +131,7 @@ namespace nl::gui {
     }
     Desktop::~Desktop() {
         KillTimer(window_, 1);
+        KillTimer(window_, 2);
         for (auto type : {"click", "change", "scroll"}) context_.RemoveEventListener(type, this, true);
     }
     Rml::Element* Desktop::el(const std::string& id) const {
@@ -132,15 +158,62 @@ namespace nl::gui {
         text("noticeText", message.substr(0, 300));
         show("notice", !message.empty());
     }
-    void Desktop::output(const std::string& title, const std::string& body) {
+    void Desktop::output(const std::string& title, const std::string& body, const std::string& raw) {
         show("execute", false);
         previewArgs_.clear();
         lastOutput_ = body;
+        rawOutput_  = raw;
+        showRaw_    = false;
         text("resultTitle", "  " + title);
-        auto end = std::min<std::size_t>(body.size(), 16384);
+        renderOutput();
+        show("results", true);
+    }
+    void Desktop::renderOutput() {
+        const auto& body = showRaw_ ? rawOutput_ : lastOutput_;
+        auto        end  = std::min<std::size_t>(body.size(), 16384);
         while (end < body.size() && end && (static_cast<unsigned char>(body[end]) & 192) == 128) --end;
         value("output", body.substr(0, end) + (end < body.size() ? "\n… 复制可获取完整内容" : ""));
-        show("results", true);
+        show("raw", !rawOutput_.empty());
+        text("raw", showRaw_ ? "返回摘要" : "原始 JSON");
+    }
+    void Desktop::taskBusy(bool busy) {
+        for (auto id : kCommandButtons) el(id)->SetClass("off", busy);
+    }
+    void Desktop::beginTask(const std::string& title, const std::string& stage) {
+        task_ = {title, "", "", true, Rml::GetSystemInterface()->GetElapsedTime()};
+        for (auto state : {"done", "warn", "failed"}) el("task")->SetClass(state, false);
+        text("taskTitle", title);
+        text("taskSummary", stage);
+        text("taskTime", "");
+        show("taskDetail", false);
+        show("taskClose", false);
+        show("taskTrack", true);
+        show("task", true);
+        show("results", false);
+        notice("");
+        taskBusy(true);
+        if (visible_) SetTimer(window_, 2, 40, nullptr);
+    }
+    void Desktop::finishTask(const Report& report, const std::string& raw) {
+        KillTimer(window_, 2);
+        const auto seconds = Rml::GetSystemInterface()->GetElapsedTime() - task_.started;
+        task_.running      = false;
+        task_.detail       = report.detail;
+        task_.raw          = raw;
+        queued_.clear();
+        el("task")->SetClass("done", report.state == Report::State::Done);
+        el("task")->SetClass("warn", report.state == Report::State::Warn);
+        el("task")->SetClass("failed", report.state == Report::State::Failed);
+        text("taskSummary", report.summary);
+        std::ostringstream time;
+        time << std::fixed << std::setprecision(1) << seconds << " s";
+        text("taskTime", time.str());
+        show("taskTrack", false);
+        show("taskDetail", !report.detail.empty() || !raw.empty());
+        show("taskClose", true);
+        show("task", true);
+        taskBusy(false);
+        if (report.open) output(task_.title, report.detail, raw);
     }
     bool Desktop::confirm(const std::string& q) {
         // The modal loop may deliver a device snapshot while the user decides.
@@ -183,19 +256,20 @@ namespace nl::gui {
         show("sidebar", !workspace_.collapsed);
         show("divider", !workspace_.collapsed);
         el("shell")->SetClass("right", workspace_.right);
-        el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 184, 400)) + "dp");
-        el("sideIcon")->SetAttribute("sprite", workspace_.right ? "right" : "left");
+        el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 220, 420)) + "dp");
     }
     void Desktop::environments() {
         std::string rows;
         for (std::size_t i = 0; i < workspace_.environments.size(); ++i) {
             const auto& env = workspace_.environments[i];
             std::string n   = std::to_string(i);
+            const auto  packs =
+                std::count_if(env.dirs.begin(), env.dirs.end(), [](const auto& dir) { return dir.enabled; });
             rows += "<div id='item" + n + "' class='flex envrow" + (i == workspace_.selected ? " active" : "")
-                  + "'><button class='plain grow' id='env" + n + "'><img class='glyph' sprite='"
-                  + (i == workspace_.selected ? "check" : "environment") + "'/>" + "<div class='grow'>" + esc(env.name)
-                  + "<br/><span class='mono dim'>" + esc(env.world)
-                  + "</span></div></button><div class='handle' id='grip" + n
+                  + "'><button class='plain grow' id='env" + n + "'><div class='name'>" + esc(env.name)
+                  + "</div><div class='world'>" + esc(env.world)
+                  + (packs ? " · " + std::to_string(packs) + " 个 Mod 路径" : std::string(" · 仅启动存档"))
+                  + "</div></button><div class='handle' id='grip" + n
                   + "'><img class='glyph' sprite='grip'/></div></div>";
         }
         show("setup", rows.empty());
@@ -204,15 +278,22 @@ namespace nl::gui {
         show("moduleBox", false);
         el("environmentList")->SetInnerRML(rows);
         const auto* env = workspace_.current();
+        text("syncLabel", env && env->reload == "none" ? "同步 Mod" : "同步并重载");
         show("chosen", env != nullptr);
         if (env) {
             std::string paths;
             int         on = 0;
             for (const auto& dir : env->dirs) {
                 if (dir.enabled) ++on;
-                paths += "<div class='dir" + std::string(dir.enabled ? "" : " dim")
-                       + "'><img class='glyph' sprite='folder'/>" + (dir.enabled ? "" : "[停用] ") + esc(dir.path)
-                       + "</div>";
+                // The folder name is what tells packs apart; its parent is context.
+                auto path = dir.path;
+                while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) path.pop_back();
+                const auto slash  = path.find_last_of("/\\");
+                const auto leaf   = slash == std::string::npos ? path : path.substr(slash + 1);
+                const auto parent = slash == std::string::npos ? std::string() : path.substr(0, slash);
+                paths += "<div class='dir" + std::string(dir.enabled ? "" : " disabled")
+                       + "'><img class='glyph' sprite='folder'/><div class='text'><div class='leaf'>" + esc(leaf)
+                       + "</div><div class='parent'>" + (dir.enabled ? esc(parent) : "停用") + "</div></div></div>";
             }
             text("dirCount", "Mod 路径 · " + std::to_string(on));
             el("paths")->SetInnerRML(paths.empty() ? "<div class='dim'>仅启动存档</div>" : paths);
@@ -271,6 +352,7 @@ namespace nl::gui {
         page_ = n;
         for (int i = 0; i < 5; ++i) {
             show("page" + std::to_string(i), i == n);
+            if (i != 3) show("tools" + std::to_string(i), i == n);
             el("tab" + std::to_string(i))->SetClass("active", i == n);
         }
         show("results", false);
@@ -303,8 +385,10 @@ namespace nl::gui {
         }
         if (!q.empty()) choices_.emplace_back("在日志中查找：" + q, "logSearch");
         matches_.clear();
+        const auto needle = lower(q);
         for (std::size_t i = 0; i < choices_.size() && matches_.size() < 9; ++i)
-            if (q.empty() || choices_[i].first.find(q) != std::string::npos) matches_.push_back(std::to_string(i));
+            if (q.empty() || lower(choices_[i].first).find(needle) != std::string::npos)
+                matches_.push_back(std::to_string(i));
         renderChoice();
     }
 
@@ -341,13 +425,14 @@ namespace nl::gui {
             if (str(d, "id") == device_) name = str(d, "name");
         text("deviceName", name);
         pendingSync_.clear();
+        if (!queued_.empty()) finishTask({Report::State::Warn, "设备已切换，操作未执行"});
         screen_.clear();
         selectedPath_.clear();
         treeArgs_.clear();
         next_ = -1;
         replacePreview({});
         el("controls")->SetInnerRML("");
-        text("nodeInfo", "读取控件树后，点选节点查看位置与路径");
+        text("nodeInfo", "未读取");
         if (target().empty()) live_ = false;
         schedule();
         show("results", false);
@@ -387,6 +472,8 @@ namespace nl::gui {
     }
     void Desktop::visible(bool showWindow) {
         visible_ = showWindow;
+        if (!showWindow) KillTimer(window_, 2);
+        else if (task_.running) SetTimer(window_, 2, 40, nullptr);
         if (showWindow && page_ == 0 && pull_) readLogs();
         schedule();
     }
@@ -467,19 +554,23 @@ namespace nl::gui {
         runs_.data.append({timeOf(event.value("time", std::int64_t{})), status, actor, std::move(cmd)});
     }
     void Desktop::stats() {
-        std::string html =
-            "<div class='brand'>桌面工作台 · 实际计数</div><div class='dim'>本机视图与命令耗时，不代表手机帧率。</div>";
-        html += "<div class='mono'>Vulkan 提交    " + std::to_string(frames_) + "</div>";
+        auto row = [](const std::string& key, const std::string& value) {
+            return "<div class='stat'><div class='k'>" + esc(key) + "</div><div class='v'>" + value + "</div></div>";
+        };
+        std::string html = "<div class='stat-title'>尚无游戏性能采样</div><div "
+                           "class='dim'>以下是桌面端自身的计数，不代表手机帧率。</div>"
+                           "<div class='stat-group'>";
+        html += row("Vulkan 提交", std::to_string(frames_));
         for (auto* list : {&logs_, &runs_}) {
-            html += "<div class='mono'>" + std::string(list == &logs_ ? "日志" : "记录") + "   "
-                  + std::to_string(list->data.size()) + " 条    " + std::to_string(list->views()) + " 行视图    "
-                  + std::to_string(list->bindings) + " 次绑定</div>";
+            html +=
+                row(list == &logs_ ? "日志" : "运行记录",
+                    std::to_string(list->data.size()) + " 条 / " + std::to_string(list->views()) + " 行视图");
         }
-        double max = 1;
-        for (auto& t : timings_) max = std::max(max, t.second);
-        for (auto& [key, ms] : timings_) {
-            html += "<div class='mono'>" + esc(key) + "    " + std::to_string(int(ms))
-                  + " ms</div><div class='bar' style='width:" + std::to_string(int(ms / max * 100)) + "%'></div>";
+        html += "</div>";
+        if (!timings_.empty()) {
+            html += "<div class='stat-group'>";
+            for (auto& [key, ms] : timings_) html += row(key, std::to_string(int(ms)) + " ms");
+            html += "</div>";
         }
         el("stats")->SetInnerRML(html);
     }
@@ -487,10 +578,29 @@ namespace nl::gui {
         if (!bridge_) throw std::runtime_error("当前无法连接 daemon");
         const bool local = args.front() == "pair" || args.front() == "devices";
         if (!local && target().empty()) throw std::runtime_error("请先在标题栏选择在线设备");
-        if (!bridge_->submit(std::move(args), local ? "" : device_))
-            throw std::runtime_error("已有命令执行中，请稍后再试");
-        notice("");
+        if (quietCommand(args.front())) {
+            if (!bridge_->submit(args, local ? "" : device_)) throw std::runtime_error("已有命令执行中，请稍后再试");
+            submitted_ = args.front();
+            notice("");
+        } else {
+            if (task_.running) throw std::runtime_error("上一个操作还在执行");
+            beginTask(taskTitle(args), "执行中…");
+            send(std::move(args));
+        }
         schedule();
+    }
+    void Desktop::send(Args args) {
+        // Live log reads share the bridge; an explicit operation waits for them instead of failing.
+        if (bridge_->busy() && quietCommand(submitted_)) {
+            queued_ = std::move(args);
+            return;
+        }
+        const auto command = args.front();
+        if (!bridge_->submit(std::move(args), command == "pair" ? "" : device_)) {
+            finishTask({Report::State::Failed, "已有命令执行中，请稍后再试"});
+            return;
+        }
+        submitted_ = command;
     }
     void Desktop::operate(const std::string& op, Mode mode) {
         if (mode != Mode::Preview && op != "pair" && target().empty()) {
@@ -498,14 +608,12 @@ namespace nl::gui {
             return;
         }
         Args args;
-        bool write = false;
         if (op == "list") args = {"world", "list"};
         else if (op == "shot" || op == "status" || op == "pair") args = {op};
         else {
             auto* env = workspace_.current();
             if (!env) throw std::runtime_error("请先创建测试环境");
-            args  = plan(*env, op, world(), el("moduleBox")->IsClassSet("hidden") ? "" : value("modules"));
-            write = op != "check";
+            args = plan(*env, op, world(), el("moduleBox")->IsClassSet("hidden") ? "" : value("modules"));
         }
         if (mode == Mode::Preview) {
             output("操作预览 · 未执行", (target().empty() ? "未选择在线设备" : target()) + "\n" + labelFor(args));
@@ -519,27 +627,30 @@ namespace nl::gui {
             throw std::runtime_error("设备、环境或参数已改变，请重新预览。");
         show("execute", false);
         if (op == "sync") {
+            // Read the plan first: it decides whether anything would be removed from the phone.
+            const auto apply = args;
             args.push_back("--dry-run");
-            request(args);
-            args.pop_back();
-            pendingSync_ = args;
+            request(std::move(args));
+            pendingSync_ = apply;
             syncTarget_  = target();
+            task_.title  = taskTitle(apply);
+            text("taskTitle", task_.title);
+            text("taskSummary", "正在检查差异…");
             return;
         }
-        if (write && !confirm(target() + "\n\n" + labelFor(args) + "\n\n执行此操作？")) return;
+        if (op == "stop" && !confirm(target() + "\n\n停止手机上正在运行的游戏？")) return;
         request(std::move(args));
     }
     void Desktop::code() {
         auto method = value("method");
         if (value("code").empty()) throw std::runtime_error("请输入代码");
         if (target().empty()) throw std::runtime_error("请先选择在线设备");
-        if (!confirm(target() + "\n" + method + " · " + value("side") + "\n\n在此设备执行编辑器中的 Python？")) return;
         Args args{method, "--side", value("side"), "-c", value("code")};
         if (method == "test") args.insert(args.end(), {"--repeat", value("repeat")});
         request(std::move(args));
     }
     void Desktop::replacePreview(Preview next) {
-        el("canvas")->SetInnerRML("");
+        el("canvas")->SetInnerRML("<div class='hint'>读取控件树或截图后显示画面</div>");
         Rml::ReleaseTexture("?device");
         preview_ = std::move(next);
     }
@@ -568,14 +679,19 @@ namespace nl::gui {
             }
         }
         el("controls")->SetInnerRML(list);
-        el("canvas")->SetInnerRML(boxes);
+        aspect_ = !preview_.rgba.empty() && preview_.height ? double(preview_.width) / preview_.height
+                : w > 0 && h > 0                            ? w / h
+                                                            : 0;
+        el("canvas")->SetInnerRML("<div id='stage'>" + boxes + "</div>");
         text("nodeInfo", screen_ + "  /  " + std::to_string(i) + " 个控件");
         show("more", next_ >= 0);
         show("results", false);
     }
     void Desktop::result(Reply r) {
+        const bool quiet = quietCommand(r.command);
         if (!r.device.empty() && r.device != device_) {
             pendingSync_.clear();
+            if (!quiet) finishTask({Report::State::Warn, "设备已切换，未显示原设备的结果"});
             return;
         }
         if (r.command != "logs") {
@@ -583,51 +699,53 @@ namespace nl::gui {
             if (timings_.size() > 6) timings_.pop_front();
             if (page_ == 3) stats();
         }
-        const auto& data = r.payload["data"];
-        if (r.code != 0) {
-            pendingSync_.clear();
-            if (r.command == "logs") live_ = false;
-            if (r.code == 10) {
-                notice("请在安卓设备上完成配对或确认，再重试。");
+        if (quiet) {
+            if (r.code != 0) {
+                if (r.command == "logs") live_ = false;
+                notice(describe(r.command, r.code, r.payload).summary);
+            } else if (r.command == "logs") appendLogs(r.payload.at("data"));
+            else setDevices(r.payload.at("data").at("devices"));
+            return;
+        }
+        if (r.command == "sync" && !pendingSync_.empty() && r.code == 0) {
+            auto args = std::exchange(pendingSync_, {});
+            if (editing_ || !workspace_.current() || target() != syncTarget_
+                || plan(*workspace_.current(), "sync", world()) != args) {
+                finishTask({Report::State::Warn, "设备或环境已改变，未写入手机"});
                 return;
             }
-            if (r.payload.contains("error")) notice(str(r.payload["error"], "message"));
-            output(r.command + " · exit " + std::to_string(r.code), dump(r.payload));
+            const auto removed = destructiveChanges(r.payload.at("data"));
+            if (!removed.empty()) {
+                // Time spent reading the dialog is not part of the operation.
+                const auto asked = Rml::GetSystemInterface()->GetElapsedTime();
+                if (!confirm(syncTarget_ + "\n\n同步会从手机上移除以下内容：\n" + removed + "\n\n继续同步？")) {
+                    finishTask({Report::State::Warn, "已取消，手机内容未改动"});
+                    return;
+                }
+                task_.started += Rml::GetSystemInterface()->GetElapsedTime() - asked;
+            }
+            text("taskSummary", "正在上传并重载…");
+            send(std::move(args));
             return;
         }
-        if (r.command == "logs") {
-            appendLogs(data);
-            return;
+        pendingSync_.clear();
+        if (r.code == 0) {
+            const auto& data = r.payload.at("data");
+            if (r.command == "ui" && data.contains("controls")) {
+                replacePreview(std::move(r.preview));
+                inspect(data);
+            } else if (r.command == "shot" && !r.preview.rgba.empty()) {
+                replacePreview(std::move(r.preview));
+                switchPage(1);
+                inspect(Json{{"controls", Json::array()}, {"screen", "截图"}});
+                text("nodeInfo", str(data, "path"));
+            }
         }
-        if (r.command == "devices") {
-            setDevices(data.at("devices"));
-            return;
-        }
-        if (r.command == "ui" && data.contains("controls")) {
-            replacePreview(std::move(r.preview));
-            inspect(data);
-            return;
-        }
-        if (r.command == "shot" && !r.preview.rgba.empty()) {
-            replacePreview(std::move(r.preview));
-            switchPage(1);
-            inspect(Json{{"controls", Json::array()}, {"screen", "截图"}});
-            text("nodeInfo", str(data, "path"));
-            return;
-        }
-        if (r.command == "sync" && !pendingSync_.empty()) {
-            auto args = std::exchange(pendingSync_, {});
-            output("差异预览", dump(data));
-            if (!editing_ && workspace_.current() && target() == syncTarget_
-                && plan(*workspace_.current(), "sync", world()) == args
-                && confirm(
-                    syncTarget_ + "\n\n" + labelFor(args) + "\n\n" + dump(data).substr(0, 1200)
-                    + "\n\n确认将这些目录作为完整包集合提交？"
-                ))
-                request(std::move(args));
-            return;
-        }
-        output("nlk " + r.command + " · exit 0", dump(data));
+        finishTask(describe(r.command, r.code, r.payload), dump(r.payload));
+        // Show what the game printed while handling the operation.
+        const bool ran = r.command == "sync" || r.command == "launch" || r.command == "reload" || r.command == "exec"
+                      || r.command == "test";
+        if (ran && (r.code == 0 || r.code == 6)) pull_ = true;
     }
     void Desktop::receive() {
         if (!bridge_) return;
@@ -639,11 +757,14 @@ namespace nl::gui {
             }
             if (auto r = bridge_->result()) {
                 result(std::move(*r));
+                if (!queued_.empty() && !bridge_->busy()) send(std::exchange(queued_, {}));
                 if (pull_ && page_ == 0 && visible_ && !bridge_->busy()) readLogs();
                 schedule();
             }
         } catch (const std::exception& e) {
-            notice(e.what());
+            // Never leave the task bar spinning after a failure while handling the reply.
+            if (task_.running && !bridge_->busy()) finishTask({Report::State::Failed, e.what()});
+            else notice(e.what());
         }
     }
 
@@ -705,6 +826,9 @@ namespace nl::gui {
             schedule();
             return;
         }
+        if (task_.running
+            && std::find(std::begin(kCommandButtons), std::end(kCommandButtons), id) != std::end(kCommandButtons))
+            return;
         if (id.starts_with("menuItem")) {
             const auto i = index(8);
             if (i >= menuItems_.size()) return;
@@ -715,7 +839,7 @@ namespace nl::gui {
             action(cmd);
             return;
         }
-        if (id == "theme" || id == "devices" || id == "pageMenu" || id == "moreActions") {
+        if (id == "theme" || id == "devices" || id == "moreActions") {
             toggleMenu(id);
             return;
         }
@@ -770,10 +894,10 @@ namespace nl::gui {
             layout();
             environments();
             persist();
-        } else if (id == "toggle" || id == "collapse" || id == "swap" || id == "reset") {
+        } else if (id == "toggle" || id == "swap" || id == "reset") {
             if (id == "reset") {
                 workspace_.right     = false;
-                workspace_.sidebar   = 222;
+                workspace_.sidebar   = Workspace{}.sidebar;
                 workspace_.collapsed = false;
             } else if (id == "swap") workspace_.right = !workspace_.right;
             else workspace_.collapsed = !workspace_.collapsed;
@@ -852,7 +976,17 @@ namespace nl::gui {
             value("side", test ? "server" : "client");
             show("repeat", test);
         } else if (id == "hideResult") show("results", false);
-        else if (id == "copy") Rml::GetSystemInterface()->SetClipboardText(lastOutput_);
+        else if (id == "copy") Rml::GetSystemInterface()->SetClipboardText(showRaw_ ? rawOutput_ : lastOutput_);
+        else if (id == "raw") {
+            showRaw_ = !showRaw_;
+            renderOutput();
+        } else if (id == "taskDetail") {
+            output(task_.title, task_.detail, task_.raw);
+            if (task_.detail.empty() && !task_.raw.empty()) {
+                showRaw_ = true;
+                renderOutput();
+            }
+        } else if (id == "taskClose") show("task", false);
         else if (id == "observe") request({"observe"});
         else if (id == "inspectTree" || id == "more" || id == "find") {
             Args args;
@@ -977,6 +1111,7 @@ namespace nl::gui {
         else if (alt && k == 'D') actions_.push_back("swap");
         else if (alt && k == 'N') actions_.push_back("new");
         else if (!alt && k == VK_F4) actions_.push_back("edit");
+        else if (!alt && k == VK_F5) actions_.push_back("sync");
         else return false;
         return true;
     }
@@ -1013,9 +1148,9 @@ namespace nl::gui {
         }
         if (drag_.empty()) return false;
         if (msg == WM_MOUSEMOVE && drag_ == "divider") {
-            int maxWidth = std::max(184, std::min(400, int(context_.GetDimensions().x / dpi_) - 510));
+            int maxWidth = std::max(220, std::min(420, int(context_.GetDimensions().x / dpi_) - 510));
             workspace_.sidebar =
-                std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 184, maxWidth);
+                std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 220, maxWidth);
         }
         if (msg == WM_MOUSEMOVE && drag_ == "dock") {
             const auto width = context_.GetDimensions().x;
@@ -1101,14 +1236,13 @@ namespace nl::gui {
             {"toggle", "显示或隐藏测试环境   Alt 1"},
             {"theme", "切换主题"},
             {"github", "打开 GitHub 仓库"},
-            {"pageMenu", "切换工作页"},
             {"refresh", "刷新日志"},
             {"localSearch", "在日志中查找   Ctrl F"},
-            {"collapse", "收起侧栏"},
+            {"inspectTree", "读取手机上当前界面的控件"},
             {"dock", "拖动换边，或单击切换停靠位置"},
             {"divider", "拖动调整宽度"},
             {"live", "开启或停止实时读取"},
-            {"sync", "先检查差异，再确认同步"},
+            {"sync", "同步改动并自动重载；有删除时先确认   F5"},
             {"python", "重载手机上的模块，不上传本地文件"},
             {"launch", "启动或复用当前存档，不自动同步"}
         };
@@ -1183,11 +1317,35 @@ namespace nl::gui {
             show("latest", !logs_.following());
             if (!logs_.following()) text("latest", unseen_ ? "回到最新 +" + std::to_string(unseen_) : "回到最新");
         }
+        if (task_.running) {
+            const auto elapsed = std::max(0.0, Rml::GetSystemInterface()->GetElapsedTime() - task_.started);
+            text("taskTime", std::to_string(int(elapsed)) + " s");
+            el("taskBar")->SetProperty("left", std::to_string(int(std::fmod(elapsed, 1.4) / 1.4 * 128) - 28) + "%");
+        }
+        if (page_ == 2) text("runTarget", target().empty() ? "未选择在线设备" : "执行于 " + target());
         if (page_ == 0) logs_.prepare(dpi);
         if (page_ == 4) runs_.prepare(dpi);
         context_.Update();
         if ((page_ == 0 && logs_.sync(dpi)) || (page_ == 4 && runs_.sync(dpi))) context_.Update();
+        if (page_ == 1) fitStage();
         hint();
+    }
+    // Screenshot and control boxes keep the phone's aspect ratio inside whatever space the panel has.
+    void Desktop::fitStage() {
+        auto* stage = doc_.GetElementById("stage");
+        if (!stage || aspect_ <= 0) return;
+        auto*       canvas = el("canvas");
+        const float inset  = std::round(10 * dpi_); // keeps the picture inside the rounded card
+        const float cw = canvas->GetClientWidth() - 2 * inset, ch = canvas->GetClientHeight() - 2 * inset;
+        if (cw <= 0 || ch <= 0) return;
+        const float w = std::floor(std::min(cw, float(ch * aspect_))), h = std::floor(float(w / aspect_));
+        if (std::abs(stage->GetOffsetWidth() - w) < 1 && std::abs(stage->GetOffsetHeight() - h) < 1) return;
+        auto px = [](float n) { return std::to_string(int(n)) + "px"; };
+        stage->SetProperty("width", px(w));
+        stage->SetProperty("height", px(h));
+        stage->SetProperty("left", px(inset + (cw - w) / 2));
+        stage->SetProperty("top", px(inset + (ch - h) / 2));
+        context_.Update();
     }
     void Desktop::stress() {
         workspace_.environments = {

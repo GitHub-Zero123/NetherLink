@@ -1,4 +1,5 @@
 #include "feed.hpp"
+#include "task.hpp"
 #include "workspace.hpp"
 #include "test_support.hpp"
 #include "netherlink/host/local_machine.hpp"
@@ -96,8 +97,55 @@ namespace {
         CHECK(load(file).current()->dirs.size() == 3);
         std::filesystem::remove(file);
     }
+    void reports() {
+        CHECK(taskTitle({"sync", "C:/a", "--world", "w", "--reload", "auto"}) == "同步并重载");
+        CHECK(taskTitle({"sync", "C:/a", "--reload", "none"}) == "同步 Mod");
+        CHECK(taskTitle({"sync", "C:/a", "--reload", "auto", "--dry-run"}) == "检查同步差异");
+        CHECK(taskTitle({"reload", "python"}) == "Python 热更");
+        CHECK(quietCommand("logs") && !quietCommand("sync"));
+
+        Json plan = {
+            {"packs", {{{"source", "ShopBP"}, {"upload", {"scripts/a.py"}}, {"remove", Json::array()}}}},
+            {"removed_packs", Json::array()},
+            {"upload_files", 1},
+            {"remove_files", 0}
+        };
+        CHECK(destructiveChanges(plan).empty());
+        Json done      = plan;
+        done["reload"] = {{"kind", "python"}, {"updated", {{{"module", "shop.a"}}}}, {"failed", Json::array()}};
+        auto ok        = describe("sync", 0, {{"data", done}});
+        CHECK(ok.state == Report::State::Done && !ok.open);
+        CHECK(ok.summary == "上传 1 个文件 · Python 热更 1 个模块");
+
+        done["reload"]["failed"] = {{{"module", "shop.b"}, {"message", "SyntaxError"}, {"traceback", "line 3"}}};
+        auto broken              = describe("sync", 6, {{"data", done}});
+        CHECK(broken.state == Report::State::Failed && broken.open);
+        CHECK(broken.detail.find("line 3") != std::string::npos);
+
+        plan["packs"][0]["remove"] = {"scripts/old.py"};
+        plan["remove_files"]       = 1;
+        plan["removed_packs"]      = {{{"type", "resource"}, {"name", "abc"}}};
+        const auto removed         = destructiveChanges(plan);
+        CHECK(removed.find("ShopBP/scripts/old.py") != std::string::npos);
+        CHECK(removed.find("abc") != std::string::npos);
+
+        auto thrown = describe(
+            "exec",
+            6,
+            {{"data",
+              {{"stdout", ""}, {"value", nullptr}, {"exception", {{"traceback", "Traceback\nValueError: x\n"}}}}}}
+        );
+        CHECK(thrown.state == Report::State::Failed && thrown.summary == "ValueError: x");
+
+        auto offline = describe("launch", 3, {{"error", {{"message", "device offline"}, {"code", "device_offline"}}}});
+        CHECK(offline.state == Report::State::Failed && offline.summary == "device offline" && offline.open);
+        CHECK(describe("sync", 10, Json::object()).state == Report::State::Warn);
+        // Fields can be null while the game is still loading; a summary must not throw.
+        CHECK(describe("launch", 0, {{"data", {{"world_id", nullptr}}}}).summary == "已进入存档");
+    }
 } // namespace
 int main() {
+    reports();
     largeFeed();
     environments();
     return nl::test::finish("gui");

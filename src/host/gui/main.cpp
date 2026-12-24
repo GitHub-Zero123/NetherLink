@@ -305,6 +305,10 @@ namespace {
                 ui->tick();
                 return 0;
             }
+            if (ui && wp == 2) { // task progress; only armed while an operation runs
+                win.dirty = true;
+                return 0;
+            }
             break;
         case nl::gui::messageData:
             if (ui) ui->receive();
@@ -360,8 +364,8 @@ namespace {
         const UINT dpi = GetDpiForSystem();
         RECT       work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        const int       width  = std::min<int>(MulDiv(1160, dpi, 96), work.right - work.left);
-        const int       height = std::min<int>(MulDiv(738, dpi, 96), work.bottom - work.top);
+        const int       width  = std::min<int>(MulDiv(1200, dpi, 96), work.right - work.left);
+        const int       height = std::min<int>(MulDiv(760, dpi, 96), work.bottom - work.top);
         constexpr DWORD style  = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         w.handle               = CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -402,17 +406,22 @@ namespace {
         if (!Rml::Initialise()) throw std::runtime_error("RmlUi 初始化失败");
         wchar_t dir[MAX_PATH]{};
         GetWindowsDirectoryW(dir, MAX_PATH);
-        auto font = [&](const char* name, const char* family, bool bold = false, bool fallback = false) {
+        auto font = [&](const char* name, const char* family, bool bold = false, bool fallback = false, int face = 0) {
             return Rml::LoadFontFace(
                 RmlWin32::ConvertToUTF8(dir) + "/Fonts/" + name,
                 family,
                 Rml::Style::FontStyle::Normal,
                 bold ? Rml::Style::FontWeight::Bold : Rml::Style::FontWeight::Normal,
-                fallback
+                fallback,
+                face
             );
         };
-        font("segoeui.ttf", "ui");
-        font("segoeuib.ttf", "ui", true);
+        // One family for Latin and Chinese: face 1 of msyh*.ttc is "Microsoft YaHei UI", which has a real bold.
+        const bool yahei = font("msyh.ttc", "ui", false, false, 1) && font("msyhbd.ttc", "ui", true, false, 1);
+        if (!yahei) {
+            font("segoeui.ttf", "ui");
+            font("segoeuib.ttf", "ui", true);
+        }
         font("consola.ttf", "code");
         if (!font("msyh.ttc", "chinese", false, true)) font("simsun.ttc", "chinese", false, true);
         font("seguisym.ttf", "symbol", false, true);
@@ -434,6 +443,23 @@ namespace {
             checkFrame(w, *doc);
             w.desktop->stress();
             w.draw();
+            {
+                auto task = doc->GetElementById("task");
+                auto sync = doc->GetElementById("sync");
+                w.desktop->beginTask("同步并重载", "正在上传并重载…");
+                w.draw();
+                if (task->IsClassSet("hidden") || !sync->IsClassSet("off"))
+                    throw std::runtime_error("Running task is not visible");
+                nl::gui::Reply reply;
+                reply.command = "sync";
+                reply.payload = {
+                    {"data", {{"upload_files", 2}, {"remove_files", 0}, {"reload", {{"kind", "addons"}}}}}
+                };
+                w.desktop->result(std::move(reply));
+                w.draw();
+                if (w.desktop->taskRunning() || sync->IsClassSet("off") || !task->IsClassSet("done"))
+                    throw std::runtime_error("Finished task did not restore the actions");
+            }
             auto*      view   = doc->GetElementById("logView");
             const auto extent = view->GetScrollHeight() - view->GetClientHeight();
             if (extent < 2000000 || std::abs(view->GetScrollTop() - extent) > 1)
@@ -443,7 +469,7 @@ namespace {
             auto baseline = w.desktop->logBindings();
             auto count    = w.desktop->logViews();
             for (int i = 0; i < 60; ++i) {
-                view->SetScrollTop(view->GetScrollTop() + std::round(25.f * GetDpiForWindow(w.handle) / 96));
+                view->SetScrollTop(view->GetScrollTop() + std::round(28.f * GetDpiForWindow(w.handle) / 96));
                 w.draw();
             }
             const auto changed = w.desktop->logBindings() - baseline;
@@ -518,8 +544,7 @@ namespace {
             click("launch");
             if (!menuVisible()) throw std::runtime_error("Missing device selection on offline launch");
             w.desktop->key(VK_ESCAPE);
-            click("pageMenu");
-            click("menuItem2");
+            click("tab2");
             if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
             click("tab0");
             click("localSearch");

@@ -20,7 +20,7 @@ namespace nl::gui {
     };
     struct Workspace {
         int                      version = 1;
-        int                      sidebar = 222;
+        int                      sidebar = 272;
         bool                     right = false, collapsed = false;
         std::string              theme = "system";
         std::vector<Environment> environments;

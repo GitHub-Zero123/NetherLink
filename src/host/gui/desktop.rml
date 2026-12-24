@@ -36,214 +36,259 @@
  source: 192px 144px 48px 48px;
 }
 * { box-sizing:border-box; }
+
+/* Cards on a tinted canvas. Type: 14 body, 12 secondary, 13 log. Radius: 14 card, 8 inside it. */
 body {
- --paper: #ffffff; --panel: #f5f6f9; --rule: #e2e4eb; --fg: #262934; --dim: #62687a;
- --hover: #e9ebf2; --float: #ffffff; --press: #dde1ee; --disabled:#9ca1b1;
- --pick: #e7e9fc; --hot: #4853be; --green: #147354; --red: #bc3647; --errorbg: #fff1f2; --warn: #956011;
- width: 100%; height: 100%; margin: 0; color: var(--fg); background-color: var(--paper);
- font-family: ui; font-size: 13dp; line-height: 1.45; display: flex; flex-direction: column;
+ --bg:#eeeeee; --card:#ffffff; --sub:#f5f5f5; --float:#ffffff; --rule:#ebebeb; --edge:#dedede;
+ --fg:#1c1c1c; --dim:#686868; --faint:#919191; --hover:#eeeeee; --press:#e3e3e3; --pick:#ebebeb;
+ --solid:#1f1f1f; --solidhover:#3a3a3a; --onsolid:#ffffff; --focus:#8e8e8e;
+ --green:#178255; --red:#c4313b; --errorbg:#fdeeef; --warn:#8a5a0a; --warnbg:#fdf5e4;
+ width:100%; height:100%; margin:0; color:var(--fg); background-color:var(--bg);
+ font-family:ui; font-size:14dp; line-height:1.4; display:flex; flex-direction:column;
 }
 body.dark {
- --paper: #1d1f24; --panel: #26282f; --rule: #343741; --fg: #e4e6ef; --dim: #a5acbc;
- --hover: #333641; --float: #2b2e37; --press: #3f4350; --disabled:#797e8b;
- --pick: #393d5b; --hot: #b4baff; --green: #70d5ab; --red: #ff9096; --errorbg: #38292e; --warn: #e7b267;
+ --bg:#101010; --card:#1a1a1a; --sub:#222222; --float:#252525; --rule:#272727; --edge:#383838;
+ --fg:#e4e4e4; --dim:#9d9d9d; --faint:#737373; --hover:#2a2a2a; --press:#353535; --pick:#2e2e2e;
+ --solid:#ececec; --solidhover:#ffffff; --onsolid:#141414; --focus:#717171;
+ --green:#5fbf8f; --red:#f27d7a; --errorbg:#2e1d1f; --warn:#dba74e; --warnbg:#2a2418;
 }
-div { display: block; }
-.flex { display: flex; align-items:center; gap:6dp; }
+div { display:block; }
+.flex { display:flex; align-items:center; gap:8dp; }
 .column { display:flex; flex-direction:column; }
 .grow { flex:1 1 0dp; min-width:0; min-height:0; }
-.mono, textarea { font-family: code; }
-.dim { color: var(--dim); font-size:12dp; }
+.mono, textarea { font-family:code; }
+.dim { color:var(--dim); font-size:12dp; }
+
+/* controls */
 button, input, textarea, select {
- display:block; height:30dp; color:var(--fg); background-color: var(--paper); border:1dp var(--rule);
- border-radius:5dp; padding:4dp 8dp; font-size:13dp; tab-index:auto;
+ display:block; height:32dp; color:var(--fg); background-color:var(--sub); border:1dp transparent;
+ border-radius:8dp; padding:5dp 12dp; font-size:14dp; tab-index:auto;
 }
+input, textarea { border-color:var(--edge); cursor:text; }
 button { white-space:nowrap; text-align:center; cursor:pointer; }
 button:hover, option:hover { background-color:var(--hover); }
 button:active { background-color:var(--press); }
-button:focus-visible, input:focus, textarea:focus, select:focus { border-color:#777fed; }
-button:disabled { color:var(--dim); }
-button.plain { border-color:transparent; background-color:transparent; }
-button.plain:hover { background-color:var(--hover); }
+button:focus-visible, input:focus, textarea:focus, select:focus { border-color:var(--focus); }
+button.plain { background-color:transparent; color:var(--dim); }
+button.plain:hover { background-color:var(--hover); color:var(--fg); }
 button.plain:active { background-color:var(--press); }
-body.motion button.plain, body.motion button.quick { transition:background-color 0.09s cubic-out; }
-button.plain.active { background-color:var(--pick); color:var(--hot); }
-button.primary { background-color:#555ec8; border-color:#555ec8; color:#ffffff; }
-button.primary:hover { background-color:#414abe; }
-button.active, button.active:hover, option:checked { color:var(--hot); background-color:var(--pick); }
-input, textarea { cursor:text; }
-textarea { white-space:pre-wrap; overflow:auto; }
-selection { background-color:#5866c9; color:white; }
+button.plain.active { background-color:var(--pick); color:var(--fg); }
+body.motion button { transition:background-color 0.1s cubic-out; }
+button.primary { background-color:var(--solid); color:var(--onsolid); font-weight:bold; }
+button.primary:hover, button.primary:active { background-color:var(--solidhover); }
+button.off, button.off:hover, button.off:active { opacity:0.4; cursor:arrow; }
+button.primary.off:hover, button.primary.off:active { background-color:var(--solid); }
+textarea { white-space:pre-wrap; overflow:auto; line-height:1.6; }
+selection { background-color:#6e6e6e; color:white; }
 select { padding:0; cursor:pointer; }
-select selectvalue { padding:4dp 6dp; white-space:nowrap; overflow:hidden; }
-select selectarrow { width:6dp; height:6dp; border-right:1dp var(--dim); border-bottom:1dp var(--dim); margin:9dp 9dp 0 0; transform:rotate(45deg); }
-select selectbox { margin-top:4dp; padding:5dp; background:var(--float); border:1dp var(--rule); border-radius:7dp; max-height:300dp; overflow:auto; }
-select option { display:block; padding:6dp; }
-scrollbarvertical { width:10dp; }
-scrollbarhorizontal { height:10dp; }
-scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#888ea380; border-radius:4dp; min-height:12dp; min-width:6dp; }
-scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#858ba3; }
+select selectvalue { padding:6dp 12dp; white-space:nowrap; overflow:hidden; }
+select selectarrow { width:6dp; height:6dp; border-right:1dp var(--dim); border-bottom:1dp var(--dim); margin:12dp 12dp 0 0; transform:rotate(45deg); }
+select selectbox { margin-top:6dp; padding:6dp; background:var(--float); border:1dp var(--edge); border-radius:12dp; max-height:320dp; overflow:auto; }
+select option { display:block; padding:6dp 10dp; border-radius:8dp; }
+option:checked { background-color:var(--pick); }
+scrollbarvertical { width:8dp; }
+scrollbarhorizontal { height:8dp; }
+scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#80808045; border-radius:4dp; min-height:28dp; min-width:6dp; }
+scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#80808090; }
 .glyph { width:16dp; height:16dp; vertical-align:middle; image-color:var(--dim); pointer-events:none; }
 button:hover .glyph { image-color:var(--fg); }
-button.active .glyph { image-color:var(--hot); }
-#header { height:52dp; padding:0 8dp 0 14dp; gap:6dp; background:var(--panel); border-bottom:1dp var(--rule); flex-shrink:0; }
+
+/* title bar */
+#header { height:52dp; padding:0 8dp; gap:8dp; flex-shrink:0; }
 .brand { font-weight:bold; font-size:15dp; margin-right:6dp; }
-.logo { width:24dp; height:24dp; margin-right:2dp; }
-#header .btn-icon { width:32dp; height:30dp; padding:5dp 0; flex-shrink:0; }
-#header .btn-icon .glyph { image-color:var(--fg); }
+#header .brand { margin-left:16dp; }
+#header .btn-icon { width:34dp; height:34dp; padding:7dp 0; flex-shrink:0; }
 #header #close:hover { background-color:#c93444; }
 #header #close:hover .glyph { image-color:white; }
-#searchBox { width:40%; max-width:560dp; background:var(--paper); height:34dp; padding:0 8dp 0 11dp; border:1dp var(--rule); border-radius:8dp; cursor:text; }
-#searchBox:focus-within { border-color:#777fed; }
-#query { padding:4dp 3dp; background-color:transparent; border:0; }
-.shortcut { font:11dp code; padding:2dp 6dp; background:var(--panel); border:1dp var(--rule); border-radius:4dp; color:var(--dim); pointer-events:none; }
-#actions { justify-content:flex-end; gap:1dp; }
-#header #theme { width:44dp; }
-#header .caret { width:12dp; height:12dp; margin-left:3dp; }
-#devices { display:flex; align-items:center; justify-content:flex-end; padding:0 5dp; gap:5dp; max-width:126dp; min-width:80dp; }
-#deviceName { font-size:12dp; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; pointer-events:none; }
-#deviceDot { width:7dp; height:7dp; border-radius:4dp; flex-shrink:0; background-color:var(--dim); pointer-events:none; }
+#searchBox { width:30%; max-width:480dp; height:34dp; padding:0 10dp 0 14dp; gap:8dp; background:var(--card); border:1dp var(--rule); border-radius:10dp; cursor:text; }
+#searchBox:focus-within { border-color:var(--focus); }
+#query { height:30dp; padding:4dp 2dp; background-color:transparent; border:0; }
+.shortcut { font:11dp code; color:var(--faint); background:var(--sub); border-radius:6dp; padding:2dp 7dp; pointer-events:none; }
+#actions { justify-content:flex-end; gap:2dp; }
+#header .caret { width:12dp; height:12dp; }
+#devices { display:flex; align-items:center; height:34dp; padding:0 12dp; gap:8dp; max-width:180dp; }
+#deviceName { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; pointer-events:none; }
+#deviceDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--faint); pointer-events:none; }
 #deviceDot.online { background-color:var(--green); }
-#winButtons { margin-left:4dp; padding-left:6dp; border-left:1dp var(--rule); gap:1dp; }
-/* The Vulkan backend doesn't implement the offscreen layers needed by box-shadow. */
-#popup, #choices { position:absolute; z-index:25; padding:5dp; border-radius:9dp; border:1dp #82859966; background:var(--float); }
-#popup { max-height:369dp; overflow-y:auto; }
-#popup.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #quickActions.hidden { display:none; }
-#popup .menu-title { font-size:12dp; padding:6dp 9dp; color:var(--dim); }
-#popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:36dp; width:100%; background:transparent; border:0; padding:0 9dp; }
+#winButtons { margin-left:8dp; gap:2dp; }
+
+/* floating layers; the Vulkan backend has no box-shadow, so they rely on the edge colour */
+#popup, #choices { position:absolute; z-index:25; padding:6dp; border-radius:12dp; border:1dp var(--edge); background:var(--float); }
+#popup { max-height:440dp; overflow-y:auto; }
+#popup .menu-title { font-size:12dp; padding:4dp 10dp; color:var(--faint); }
+#popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:34dp; width:100%; background:transparent; border:0; padding:0 10dp; }
 #popup .menu-item div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
 #popup .menu-item:hover, #popup .highlight { background:var(--hover); }
-#popup .checked { color:var(--hot); }
-#popup .tick { image-color:var(--hot); }
-#popup .menu-hint { font-size:12dp; color:var(--dim); max-width:94dp; }
-.swatch { width:21dp; height:16dp; border-radius:4dp; border:1dp #8c90a477; background:#fafafa; flex-shrink:0; }
-.swatch div { height:100%; width:5dp; background:#dadce6; }
-.swatch.dark { background:#202127; }
-.swatch.dark div { background:#45495a; }
-.swatch.system div { background:#303341; width:50%; }
-#tooltip { position:absolute; padding:5dp 8dp; background:var(--float); border:1dp var(--rule); color:var(--fg); border-radius:5dp; font-size:12dp; z-index:50; pointer-events:none; }
-#tooltip.hidden { display:none; }
-#shell { display:flex; flex:1 1 0dp; min-height:0; }
+#popup .tick { image-color:var(--fg); }
+#popup .menu-hint { font-size:12dp; color:var(--faint); max-width:110dp; }
+#choices { top:46dp; }
+#choices button { width:100%; height:34dp; text-align:left; background:transparent; }
+#choices button:hover, #choices button.active { background:var(--hover); color:var(--fg); }
+#tooltip { position:absolute; padding:5dp 10dp; background:var(--float); border:1dp var(--edge); border-radius:8dp; font-size:12dp; z-index:50; pointer-events:none; }
+
+/* shell and sidebar */
+#shell { display:flex; flex:1 1 0dp; min-height:0; padding:0 8dp 8dp; }
 #shell.right { flex-direction:row-reverse; }
-#sidebar { width:222dp; padding:8dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; background:var(--panel); }
-#sidebar .flex { gap:2dp; }
-#sidebar button { padding:4dp; }
-#sidebar .full, #environmentList, .envrow, #moduleBox input { width:100%; }
-#dock { cursor:move; padding:5dp 1dp; font-weight:bold; }
-#divider { width:8dp; margin:0 -4dp; position:relative; z-index:5; cursor:resize-horizontal; }
-#divider div { margin:auto; background:var(--rule); width:1dp; height:100%; pointer-events:none; }
-#divider:hover div, #divider.dragging div { background:var(--hot); width:2dp; }
-#new, #edit { color:var(--hot); font-size:12dp; }
-#new .glyph, #edit .glyph { width:14dp; height:14dp; image-color:var(--hot); margin-right:3dp; }
-#dock .glyph { margin-right:4dp; }
-.envrow { border-radius:5dp; height:48dp; margin-top:4dp; }
+#sidebar { width:272dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; }
+.card { background:var(--card); border:1dp var(--rule); border-radius:14dp; padding:6dp; margin-bottom:8dp; }
+.head { height:32dp; padding-left:10dp; }
+#dock { cursor:move; font-size:12dp; color:var(--dim); font-weight:bold; }
+#dock.marker { color:var(--fg); }
+#new, #edit { height:26dp; padding:3dp 10dp; font-size:12dp; }
+#environmentList, .envrow, #moduleBox input { width:100%; }
+.envrow { height:56dp; border-radius:8dp; margin-top:2dp; gap:0; }
 .envrow:hover { background:var(--hover); }
-.envrow.active, .envrow.active button:hover { background:var(--pick); }
+.envrow.active { background:var(--pick); }
 .envrow.dragging { opacity:0.55; }
-.envrow button { text-align:left; display:flex; align-items:center; gap:7dp; height:48dp; overflow:hidden; }
-.envrow.active .glyph { image-color:var(--hot); }
-.envrow .dim { line-height:1.55; }
-.handle { width:20dp; cursor:move; }
-.handle .glyph { opacity:0.6; }
-.envrow.before { border-top:2dp var(--hot); }
-.envrow.after { border-bottom:2dp var(--hot); }
-#dropHint { position:absolute; top:52dp; bottom:0; z-index:18; background:#777fed20; border:2dp var(--hot); pointer-events:none; }
-#dropHint.hidden {display:none;}
-.section { margin-top:10dp; padding:8dp 0; border-top:1dp var(--rule); }
-.dir { font-family:code; font-size:12dp; margin:5dp 1dp; word-break:break-all; }
-.dir .glyph { margin-right:5dp; width:15dp; height:15dp; }
-.noenv { color:var(--dim); padding:10dp 4dp; font-size:12dp; }
-#sideActions { padding:12dp 0; }
-#sideActions .group { padding:0 6dp 7dp; color:var(--dim); font-size:12dp; }
-#sidebar button.quick { display:flex; align-items:center; gap:8dp; height:33dp; width:100%; background:transparent; border:0; text-align:left; padding:0 8dp; }
+#sidebar .envrow button { display:flex; flex-direction:column; justify-content:center; align-items:stretch; gap:1dp; height:56dp; padding:0 0 0 10dp; background:transparent; text-align:left; overflow:hidden; color:var(--fg); }
+.envrow .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+.envrow.active .name { font-weight:bold; }
+.envrow .world { font-size:12dp; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+.handle { width:28dp; height:56dp; padding-top:19dp; cursor:move; visibility:hidden; text-align:center; }
+.envrow:hover .handle { visibility:visible; }
+.envrow.before { border-top:2dp var(--fg); }
+.envrow.after { border-bottom:2dp var(--fg); }
+#dirCount { font-size:12dp; font-weight:bold; }
+.dir { display:flex; gap:10dp; padding:6dp 10dp; }
+.dir .glyph { flex-shrink:0; margin-top:2dp; }
+.dir .text { flex:1 1 0dp; min-width:0; }
+.dir .leaf, .dir .parent { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dir .parent { font-size:12dp; color:var(--faint); }
+.dir.disabled { opacity:0.45; }
+#paths .dim { padding:4dp 10dp 8dp; }
+#setup { padding:2dp 0 0; }
+#setup button { width:100%; height:36dp; margin-bottom:4dp; }
+
+/* actions: one primary button and a grid of tiles */
+#quickActions, .tiles { display:flex; flex-wrap:wrap; gap:6dp; width:100%; }
+#quickActions { margin-bottom:6dp; }
+#sidebar button.primary { display:flex; align-items:center; justify-content:center; gap:10dp; width:100%; height:42dp; }
+#sidebar button.primary div { pointer-events:none; }
+#sidebar button.primary .glyph, #sidebar button.primary:hover .glyph { image-color:var(--onsolid); }
+.keyhint { font:11dp code; opacity:0.55; }
+#sidebar button.quick { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5dp; flex:1 1 0dp; height:60dp; padding:0; font-size:12dp; background:var(--sub); }
 #sidebar button.quick:hover { background-color:var(--hover); }
 #sidebar button.quick:active { background-color:var(--press); }
-#sideActions #launch .glyph { image-color:var(--green); }
+#sidebar button.quick.off:hover, #sidebar button.quick.off:active { background-color:var(--sub); }
 #sidebar .quick div { pointer-events:none; }
-#moduleBox { padding:4dp 6dp 6dp; }
-#moduleBox button { margin-top:5dp; }
-#setup { padding:6dp 3dp 2dp; }
-#setup button { width:100%; margin-bottom:6dp; }
-#setup .glyph { margin-right:4dp; }
-#sidebar .noenv { padding:9dp 5dp 5dp; }
-#sidebar #new .glyph { image-color:var(--hot); }
-#sidebar #new { padding:5dp; }
-#sidebar .handle { padding:7dp 0; }
-#sidebar .envrow button:hover { background-color:transparent; }
-#dock.marker { color:var(--hot); }
-#tabs { background:var(--panel); height:37dp; border-bottom:1dp var(--rule); gap:0; flex-shrink:0; }
-#tabs button { height:36dp; font-size:12dp; border-radius:0; border:0; border-right:1dp var(--rule); padding:8dp 13dp 6dp; background:transparent; }
-#tabs button:hover { background:var(--hover); }
-#tabs button:active { background:var(--press); }
-#tabs button.active { background:var(--paper); color:var(--fg); border-bottom:2dp #6973e7; }
-#tabs .glyph { margin-right:7dp; }
-#tabs #pageMenu { border:0; padding:8dp; }
-#tabs #pageMenu .glyph { margin:0; }
-#activity { text-align:right; margin-right:10dp; overflow:hidden; white-space:nowrap; }
-.toolbar { padding:7dp 10dp; border-bottom:1dp var(--rule); flex-shrink:0; }
-.toolbar select { width:102dp; }
-#logTools { height:40dp; padding:4dp 9dp; gap:4dp; }
-#logTools select { width:94dp; border-color:transparent; background-color:transparent; }
-#logTools select:hover { background-color:var(--panel); }
-#logTools select, #logTools button { font-size:12dp; }
-#logTools #localSearch { font-family:code; color:var(--dim); }
-#localSearch .glyph { margin-right:6dp; }
-#live .glyph { margin-right:4dp; }
-#errors { color:var(--red); }
-#errors.none { color:var(--dim); }
-#filterBar { padding:0 10dp 7dp; border-bottom:1dp var(--rule); }
-#filterBar.hidden, #execute.hidden, #latest.hidden { display:none; }
+#sidebar .quick .glyph { image-color:var(--fg); }
+#sidebar #launch .glyph { image-color:var(--green); }
+#moduleBox { padding:0 0 6dp; }
+#moduleBox .flex { margin-top:6dp; }
+#divider { width:8dp; position:relative; z-index:5; cursor:resize-horizontal; }
+#divider div { margin:40dp auto; background:transparent; width:2dp; height:80%; border-radius:1dp; pointer-events:none; }
+#divider:hover div, #divider.dragging div { background:var(--focus); }
+#dropHint { position:absolute; top:52dp; bottom:8dp; z-index:18; background:#80808022; border:1dp var(--focus); border-radius:14dp; pointer-events:none; }
+
+/* main card: pill tabs on the left, the current page's tools on the right; wraps when narrow */
+#main { background:var(--card); border:1dp var(--rule); border-radius:14dp; }
+#tabs { display:flex; flex-wrap:wrap; align-items:center; gap:2dp; padding:4dp 8dp; border-bottom:1dp var(--rule); flex-shrink:0; }
+#tabs .tab { height:32dp; margin:4dp 0; padding:5dp 12dp; background:transparent; color:var(--dim); }
+#tabs .tab:hover { background:var(--hover); color:var(--fg); }
+#tabs .tab.active { background:var(--pick); color:var(--fg); font-weight:bold; }
+#activity { flex:1 1 0dp; min-width:0; text-align:right; padding:0 8dp; overflow:hidden; white-space:nowrap; font-size:12dp; color:var(--faint); }
+.tools { display:flex; align-items:center; justify-content:flex-end; gap:6dp; height:40dp; flex:0 0 auto; margin-left:auto; }
+#source, #level { width:108dp; }
+#errors { color:var(--red); background:var(--errorbg); }
+#errors.none { color:var(--faint); background:var(--sub); }
+#refresh, #localSearch { width:32dp; padding:5dp 0; background:var(--sub); }
+#live { background:var(--sub); }
+#live.active { background:var(--solid); color:var(--onsolid); }
+#needle { width:200dp; }
+#method { width:122dp; }
+#side { width:94dp; }
+#repeat { width:48dp; }
+#runTarget { max-width:180dp; padding:0 4dp; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+/* logs and run history */
+#notice { color:var(--red); background:var(--errorbg); border-radius:8dp; margin:6dp 8dp 0; padding:3dp 6dp 3dp 12dp; }
+#noticeText { word-break:break-all; }
+#notice button { height:26dp; padding:2dp 6dp; }
+#filterBar { padding:6dp 8dp 0; }
 #page0 { position:relative; }
 .viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; }
+#logView, #runView { margin:6dp 8dp 8dp; }
 .track { position:relative; width:100%; height:0; }
-.row { display:flex; align-items:center; position:absolute; left:0; width:100%; padding:0 11dp; font:13dp code; white-space:pre; overflow:hidden; cursor:pointer; }
+.row { display:flex; align-items:center; position:absolute; left:0; width:100%; padding:0 10dp; font:13dp code; white-space:pre; overflow:hidden; cursor:pointer; border-top:1dp transparent; border-bottom:1dp transparent; border-radius:7dp; }
 .row div { white-space:pre; overflow:hidden; }
-.row .stamp { width:93dp; font-size:12dp; color:var(--dim); }
-.row .level { width:63dp; color:var(--green); }
-.row .source { width:94dp; color:var(--hot); }
+.row .stamp, .columns .stamp { width:108dp; flex-shrink:0; color:var(--faint); }
+.row .level, .columns .level { width:52dp; flex-shrink:0; color:var(--faint); }
+.row .source, .columns .source { width:66dp; flex-shrink:0; color:var(--dim); }
 .row .message { flex:1 1 0dp; }
-.row.bad { background:var(--errorbg); color:var(--red); }
-.row.bad .level { color:var(--red); }
+.row:hover { background:var(--hover); }
+.row.warn { background:var(--warnbg); }
 .row.warn .level { color:var(--warn); }
-.row:hover, .row.picked { background:var(--pick); }
-.empty { position:absolute; left:0; top:29%; width:100%; text-align:center; color:var(--dim); }
-.empty .lead { font-size:17dp; margin:14dp 0 5dp; font-weight:bold; color:var(--fg); }
-.empty .badge { width:54dp; height:54dp; margin:0 auto; border-radius:16dp; background:var(--pick); padding:13dp; }
-.empty .badge .glyph { width:28dp; height:28dp; image-color:var(--hot); }
-.empty .actions { margin-top:16dp; justify-content:center; }
-.empty button { padding:5dp 15dp; height:32dp; }
-.empty .actions.hidden { display:none; }
-.panel { padding:14dp; gap:10dp; }
-.panel input, .panel select { width:100%; }
-.label { font-size:12dp; color:var(--dim); }
-#notice { color:var(--red); background:var(--errorbg); padding:3dp 10dp; }
-#noticeText { word-break:break-all; }
-#results .flex { padding:2dp 7dp; }
-#results { height:170dp; border-top:1dp var(--rule); }
-#output { border-radius:0; padding:8dp 12dp; }
-#choices { top:45dp; width:40%; max-width:560dp; }
-#choices button { width:100%; text-align:left; }
-#editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#14182355; align-items:center; justify-content:center; z-index:30; }
-.dialog { width:610dp; max-height:90%; padding:18dp; gap:10dp; border:1dp var(--rule); border-radius:9dp; background:var(--paper); }
-#directories { max-height:240dp; overflow-y:auto; }
-#directories .flex { margin-bottom:5dp; }
-#editError { color:var(--red); }
-#controls { width:40%; overflow:auto; padding:6dp; }
-#controls button { width:100%; text-align:left; overflow:hidden; }
-#canvas { position:relative; background:var(--panel); border:1dp var(--rule); overflow:hidden; }
-.node { position:absolute; border:1dp var(--hot); background:#7081ff15; cursor:pointer; }
-.node:hover, .node.picked { border:2dp var(--green); background:#40dc7933; }
-.bar { height:8dp; background:var(--hot); }
+.row.bad { background:var(--errorbg); color:var(--red); }
+.row.bad .level, .row.bad .source { color:var(--red); }
+.row.picked { background:var(--pick); }
+.columns { display:flex; margin:8dp 8dp 0; padding:6dp 10dp; font-size:12dp; background:var(--sub); border-radius:8dp; color:var(--faint); }
+#latest { position:absolute; right:24dp; bottom:18dp; background:var(--float); border-color:var(--edge); }
+.empty { position:absolute; left:0; top:34%; width:100%; text-align:center; color:var(--dim); }
+.empty .badge { display:none; }
+.empty .lead { font-size:16dp; font-weight:bold; margin-bottom:6dp; color:var(--fg); }
+.empty .actions { margin-top:18dp; justify-content:center; }
+
+/* UI inspector, editor, stats */
+#controls { width:30%; overflow:auto; padding:6dp; margin:8dp 0 0 8dp; background:var(--sub); border-radius:10dp; }
+#controls button { width:100%; text-align:left; overflow:hidden; color:var(--fg); }
+#canvas { position:relative; background:var(--sub); overflow:hidden; margin:8dp 8dp 0; border-radius:10dp; }
+#canvas .hint { position:absolute; left:0; top:45%; width:100%; text-align:center; color:var(--faint); }
+#stage { position:absolute; left:0; top:0; width:100%; height:100%; }
+.node { position:absolute; border:1dp #4a9eff; background:#4a9eff14; border-radius:3dp; cursor:pointer; }
+.node:hover, .node.picked { border:2dp #ffb13d; background:#ffb13d24; }
+#nodeBar { padding:8dp 8dp 8dp 16dp; flex-shrink:0; gap:6dp; }
+#nodeInfo { font:12dp code; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#code { margin:8dp; padding:14dp 16dp; border-color:transparent; border-radius:10dp; }
+#code:focus { border-color:var(--edge); }
 #stats { padding:16dp; }
-#stats div { margin-bottom:6dp; }
-#stats .mono { margin-top:10dp; }
-.hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #editor.hidden, #choices.hidden, #results.hidden, #sidebar.hidden, #divider.hidden { display:none; }
+.stat-title { font-weight:bold; font-size:16dp; margin:0 4dp 2dp; }
+#stats > .dim { margin:0 4dp; }
+.stat-group { width:440dp; margin-top:12dp; padding:2dp 16dp; background:var(--sub); border-radius:10dp; }
+.stat { display:flex; padding:9dp 0; }
+.stat .k { flex:1 1 0dp; color:var(--dim); }
+.stat .v { font-family:code; }
+
+/* detail pane and task bar */
+#results { height:200dp; margin:0 8dp 8dp; background:var(--sub); border-radius:10dp; }
+#results .flex { height:36dp; padding:0 6dp 0 14dp; gap:2dp; flex-shrink:0; }
+#resultTitle { font-size:12dp; font-weight:bold; color:var(--dim); }
+#results button { height:28dp; padding:3dp 10dp; font-size:12dp; }
+#output { border:0; background:transparent; padding:2dp 14dp 10dp; font-size:13dp; }
+#task { flex-shrink:0; margin:0 8dp 8dp; background:var(--sub); border-radius:10dp; }
+#taskTrack { position:relative; height:2dp; margin:0 12dp -2dp; overflow:hidden; }
+#taskBar { position:absolute; top:0; height:2dp; width:28%; background:var(--fg); border-radius:1dp; }
+#taskRow { height:40dp; padding:0 6dp 0 14dp; gap:10dp; }
+#taskDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--fg); }
+#task.done #taskDot { background-color:var(--green); }
+#task.warn #taskDot { background-color:var(--warn); }
+#task.failed #taskDot { background-color:var(--red); }
+#task.failed #taskSummary { color:var(--red); }
+#taskTitle { font-weight:bold; white-space:nowrap; flex-shrink:0; }
+#taskSummary { color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#taskTime { font-size:12dp; color:var(--faint); white-space:nowrap; flex-shrink:0; }
+#taskRow button { height:28dp; padding:3dp 9dp; font-size:12dp; flex-shrink:0; }
+#taskClose .glyph { width:12dp; height:12dp; }
+
+/* environment dialog */
+#editor { position:absolute; left:0; top:0; width:100%; height:100%; background:#00000066; align-items:center; justify-content:center; z-index:30; }
+.dialog { width:600dp; max-height:92%; padding:22dp 24dp; gap:14dp; border:1dp var(--edge); border-radius:16dp; background:var(--card); }
+.dialog input, .dialog select, .dialog input.grow { height:34dp; }
+.dialog .brand { font-size:17dp; }
+.label { font-size:12dp; color:var(--dim); margin-bottom:5dp; }
+#directories { max-height:200dp; overflow-y:auto; }
+#directories .flex { margin-bottom:6dp; }
+#editError { color:var(--red); }
+
+.hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #sidebar.hidden, #divider.hidden, #popup.hidden, #choices.hidden,
+#tooltip.hidden, #dropHint.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #quickActions.hidden, #chosen.hidden, #filterBar.hidden,
+#execute.hidden, #latest.hidden, #results.hidden, #editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden,
+#taskDetail.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden, .tools.hidden, .empty .actions.hidden { display:none; }
 </style>
 </head>
 <body id="root">
 <div class="flex" id="header">
 <div class="flex grow">
-<img class="logo" sprite="brand"/><div class="brand">NetherLink</div>
+<div class="brand">NetherLink</div>
 <button class="btn-icon plain" id="toggle"><img class="glyph" sprite="panel"/></button>
 </div>
 <div id="searchBox" class="flex">
@@ -253,7 +298,7 @@ button.active .glyph { image-color:var(--hot); }
 </div>
 <div class="flex grow" id="actions">
 <button class="plain" id="devices"><div id="deviceDot"></div><div id="deviceName">选择设备</div><img class="glyph caret" sprite="down"/></button>
-<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/><img class="glyph caret" sprite="down"/></button>
+<button class="btn-icon plain" id="theme"><img class="glyph" sprite="theme"/></button>
 <button class="btn-icon plain" id="github"><img class="glyph" sprite="github"/></button>
 <div id="winButtons" class="flex">
 <button class="btn-icon plain" id="min"><img class="glyph" sprite="minimize"/></button>
@@ -268,92 +313,111 @@ button.active .glyph { image-color:var(--hot); }
 <div id="choices" class="hidden"></div>
 <div id="shell">
 <div id="sidebar">
-<div class="flex"><div id="dock" class="grow"><img class="glyph" sprite="grip"/>测试环境</div><button class="plain" id="new"><img class="glyph" sprite="add"/>新建</button><button id="collapse" class="plain"><img id="sideIcon" class="glyph" sprite="left"/></button></div>
+<div class="card">
+<div class="flex head"><div id="dock" class="grow">测试环境</div><button class="plain" id="new">新建</button></div>
 <div id="environmentList"></div>
 <div id="setup">
-<button id="createFirst"><img class="glyph" sprite="add"/>新建测试环境</button>
-<button class="plain" id="importFirst"><img class="glyph" sprite="folder"/>从 MCDevTool 导入</button>
+<button id="createFirst">新建测试环境</button>
+<button class="plain" id="importFirst">从 MCDevTool 导入</button>
 </div>
-<div id="chosen" class="section">
-<div class="flex"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit"><img class="glyph" sprite="edit"/>编辑</button></div>
+</div>
+<div class="card" id="chosen">
+<div class="flex head"><div class="grow dim" id="dirCount">Mod 路径</div><button class="plain" id="edit">编辑</button></div>
 <div id="paths"></div>
 </div>
-<div id="sideActions" class="section">
-<div class="group">快捷操作</div>
+<div class="card" id="sideActions">
 <div id="quickActions">
+<button class="primary" id="sync"><img class="glyph" sprite="refresh"/><div id="syncLabel">同步并重载</div><div class="keyhint">F5</div></button>
 <button class="quick" id="launch"><img class="glyph" sprite="execute"/><div>启动存档</div></button>
-<button class="quick" id="sync"><img class="glyph" sprite="refresh"/><div>同步 Mod</div></button>
 <button class="quick" id="python"><img class="glyph" sprite="code"/><div>Python 热更</div></button>
 </div>
 <div id="moduleBox" class="hidden">
 <input id="modules" type="text" placeholder="模块名，逗号分隔"/>
 <div class="flex"><button class="grow" id="applyModules">热更模块</button><button id="cancelModules">取消</button></div>
 </div>
+<div class="tiles">
 <button class="quick" id="shot"><img class="glyph" sprite="inspect"/><div>游戏截图</div></button>
-<button class="quick" id="moreActions"><img class="glyph" sprite="source"/><div class="grow">更多操作</div><img class="glyph" sprite="right"/></button>
+<button class="quick" id="moreActions"><img class="glyph" sprite="source"/><div>更多操作</div></button>
+</div>
 </div>
 </div>
 <div id="divider"><div/></div>
 <div id="main" class="column grow">
-<div class="flex" id="tabs">
-<button id="tab0"><img class="glyph" sprite="logs"/>日志</button>
-<button id="tab1"><img class="glyph" sprite="inspect"/>UI 调试</button>
-<button id="tab2"><img class="glyph" sprite="code"/>代码执行</button>
-<button id="tab3"><img class="glyph" sprite="performance"/>性能调试</button>
-<button id="tab4"><img class="glyph" sprite="runs"/>运行记录</button>
-<div class="dim grow" id="activity"></div>
-<button id="pageMenu"><img class="glyph" sprite="down"/></button>
+<div id="tabs">
+<button class="tab" id="tab0">日志</button>
+<button class="tab" id="tab1">UI 调试</button>
+<button class="tab" id="tab2">代码执行</button>
+<button class="tab" id="tab3">性能调试</button>
+<button class="tab" id="tab4">运行记录</button>
+<div id="activity"></div>
+<div class="tools" id="tools0">
+<select id="source"><option value="">全部会话</option></select>
+<select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
+<button id="errors" class="plain">0 错误</button>
+<button id="localSearch" class="plain"><img class="glyph" sprite="search"/></button>
+<button id="refresh" class="plain"><img class="glyph" sprite="refresh"/></button>
+<button id="live" class="plain"><span id="liveLabel">实时读取</span></button>
+</div>
+<div class="tools hidden" id="tools1">
+<input id="needle" type="text" placeholder="控件文字 / 路径"/>
+<button id="find" class="plain">查找</button>
+<button id="more" class="plain hidden">下一页</button>
+<button id="observe" class="plain">观察</button>
+<button id="inspectTree">读取控件树</button>
+</div>
+<div class="tools hidden" id="tools2">
+<div class="dim" id="runTarget"></div>
+<select id="method"><option value="exec">Python 执行</option><option value="test">运行测试</option></select>
+<select id="side"><option value="client">客户端</option><option value="server">服务端</option></select>
+<input id="repeat" type="text" value="1" size="4" class="hidden"/>
+<button id="run" class="primary">执行  Ctrl Enter</button>
+</div>
+<div class="tools hidden" id="tools4">
+<button id="runsLatest" class="plain">回到最新</button>
+</div>
 </div>
 <div id="notice" class="flex hidden"><div id="noticeText" class="grow"></div><button id="dismiss" class="plain"><img class="glyph" sprite="close"/></button></div>
 <div id="page0" class="column grow">
-<div class="flex toolbar" id="logTools">
-<select id="source"><option value="">全部会话</option></select>
-<select id="level"><option value="all">全部级别</option><option value="INFO">INFO</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="DEBUG">DEBUG</option></select>
-<button id="errors" class="plain">0 错误</button><div class="grow"></div>
-<button id="latest" class="hidden">回到最新</button>
-<button id="localSearch" class="plain"><img class="glyph" sprite="search"/>Ctrl F</button>
-<button id="refresh" class="plain"><img class="glyph" sprite="refresh"/></button>
-<button id="live" class="plain"><img class="glyph" sprite="latest"/><span id="liveLabel">实时读取</span></button>
-</div>
 <div class="flex hidden" id="filterBar">
 <input type="text" id="filter" class="grow" placeholder="在当前日志中查找"/>
 <button class="plain" id="clearFilter"><img class="glyph" sprite="close"/></button>
 </div>
 <div id="logView" class="grow viewport"><div class="track"></div></div>
+<button id="latest" class="hidden">回到最新</button>
 <div class="empty" id="empty">
 <div class="badge"><img class="glyph" id="emptyIcon" sprite="phone"/></div>
 <div class="lead" id="emptyTitle">连接安卓设备</div><div id="emptyHint">首次连接需要在手机端确认。</div>
-<div class="flex actions" id="emptyActions"><button class="primary" id="connect">配对设备</button><button id="reloadDevices">刷新列表</button></div>
-<button id="resetFilters" class="hidden" style="width:108dp;margin:12dp auto">清除筛选</button>
+<div class="flex actions" id="emptyActions"><button id="connect">配对设备</button><button class="plain" id="reloadDevices">刷新列表</button></div>
+<button id="resetFilters" class="hidden" style="width:96dp;margin:12dp auto">清除筛选</button>
 </div>
 </div>
 <div id="page1" class="column grow">
-<div class="flex toolbar"><button id="inspectTree">读取控件树</button><button id="more">下一页</button><input id="needle" class="grow" type="text" placeholder="控件文字 / 路径"/><button id="find">查找</button><button id="observe">观察</button></div>
-<div class="flex grow" style="align-items:stretch"><div id="controls" class="column"></div><div id="canvas" class="grow"></div></div>
-<div class="toolbar flex"><div class="grow" id="nodeInfo">读取控件树后，点选节点查看位置与路径</div><button id="inspect">检查</button><button id="wait">等待</button><button id="click">点击控件</button></div>
+<div class="flex grow" style="align-items:stretch; gap:0"><div id="controls" class="column"></div><div id="canvas" class="grow"><div class="hint">读取控件树或截图后显示画面</div></div></div>
+<div class="flex" id="nodeBar"><div class="grow" id="nodeInfo">未读取</div><button id="inspect" class="plain">检查</button><button id="wait" class="plain">等待</button><button id="click" class="plain">点击控件</button></div>
 </div>
 <div id="page2" class="column grow">
-<div class="flex toolbar"><select id="method"><option value="exec">Python 执行</option><option value="test">运行测试</option></select>
-<select id="side"><option value="client">客户端</option><option value="server">服务端</option></select>
-<input id="repeat" type="text" value="1" size="4" class="hidden"/><div class="grow"></div><button id="run" class="primary">执行   Ctrl Enter</button></div>
 <textarea id="code" class="grow" placeholder="输入 Python 代码"></textarea>
 </div>
 <div id="page3" class="column grow"><div id="stats"></div></div>
 <div id="page4" class="column grow">
-<div class="flex toolbar"><div class="grow dim">时间　　　　　状态　　　来源　　　　命令 / 耗时</div><button id="runsLatest">回到最新</button></div>
+<div class="columns"><div class="stamp">时间</div><div class="level">状态</div><div class="source">来源</div><div>命令 / 耗时</div></div>
 <div id="runView" class="grow viewport"><div class="track"></div></div>
 </div>
-<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="execute" class="primary hidden">执行此操作</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="close"/></button></div><textarea id="output" class="grow"></textarea></div>
+<div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow"></div><button id="execute" class="primary hidden">执行此操作</button><button id="raw" class="plain hidden">原始 JSON</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="close"/></button></div><textarea id="output" class="grow"></textarea></div>
+<div id="task" class="hidden">
+<div id="taskTrack"><div id="taskBar"></div></div>
+<div class="flex" id="taskRow"><div id="taskDot"></div><div id="taskTitle"></div><div id="taskSummary" class="grow"></div><div id="taskTime" class="mono"></div><button id="taskDetail" class="plain">详情</button><button id="taskClose" class="plain"><img class="glyph" sprite="close"/></button></div>
+</div>
 </div>
 </div>
 <div id="editor" class="column hidden"><div class="column dialog">
 <div class="flex"><div id="editTitle" class="brand grow">新建测试环境</div><button id="cancel" class="plain">×</button></div>
-<div class="flex"><div class="grow"><div class="label">环境名称</div><input style="width:100%" type="text" id="envName" maxlength="64"/></div>
+<div class="flex" style="gap:10dp"><div class="grow"><div class="label">环境名称</div><input style="width:100%" type="text" id="envName" maxlength="64"/></div>
 <div class="grow"><div class="label">目标存档 ID</div><input style="width:100%" type="text" id="world" maxlength="64"/></div></div>
-<div class="flex"><div class="grow">Mod 路径</div><button id="addDir">＋ 添加目录</button><button id="addPath">手动输入</button></div>
+<div class="flex"><div class="grow">Mod 路径</div><button id="addDir" class="plain">添加目录</button><button id="addPath" class="plain">手动输入</button></div>
 <div id="directories"></div>
-<div class="flex"><div class="grow">同步后</div><select id="reload" style="width:230dp"><option value="auto">自动选择重载方式</option><option value="none">不重载</option><option value="python">Python 热更</option><option value="addons">重载资源</option><option value="world">重进存档</option></select></div>
+<div class="flex"><div class="grow">同步后</div><select id="reload" style="width:200dp"><option value="auto">自动选择重载方式</option><option value="none">不重载</option><option value="python">Python 热更</option><option value="addons">重载资源</option><option value="world">重进存档</option></select></div>
 <div id="editError"></div>
-<div class="flex"><button id="import">导入 MCDevTool 配置</button><div class="grow"></div><button id="removeEnv">移除环境</button><button id="save" class="primary">保存并选用</button></div>
+<div class="flex"><button id="import" class="plain">导入 MCDevTool 配置</button><div class="grow"></div><button id="removeEnv" class="plain">移除环境</button><button id="save" class="primary">保存并选用</button></div>
 </div></div>
 </body></rml>

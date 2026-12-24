@@ -79,7 +79,7 @@ namespace nl::gui {
         return &data.at(i);
     }
     void VirtualList::prepare(float dpi) {
-        const int pitch = std::max(1, int(std::round(25 * dpi)));
+        const int pitch = std::max(1, int(std::round(28 * dpi)));
         if (pitch_ != pitch || heightRows_ != data.size()) {
             if (pitch_ != pitch) pool_.invalidate();
             pitch_      = pitch;
