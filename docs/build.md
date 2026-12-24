@@ -32,18 +32,18 @@ nlk version
 
 ## Windows 桌面工作台（预览版）
 
-使用上面的 MSVC x64 环境。RmlUi 6.3、FreeType 2.14.1 和 SDL 3.2 是 `third_party/` 下的子模块，先执行一次上面的 `git submodule update --init --recursive`。不需要单独安装 Vulkan SDK；运行需要支持 Vulkan 的显卡驱动。
+工作台和 CLI 由同一个预设构建。使用上面的 MSVC x64 环境。RmlUi 6.3、FreeType 2.14.1 和 SDL 3.2 是 `third_party/` 下的子模块，先执行一次上面的 `git submodule update --init --recursive`。不需要单独安装 Vulkan SDK；运行需要支持 Vulkan 的显卡驱动。
 
 ~~~powershell
 chcp 65001
-cmake --preset x64-msvc-gui-release
-cmake --build --preset x64-msvc-gui-release --parallel 8
-ctest --preset x64-msvc-gui-release
-cmake --install build/x64-msvc-gui-release --component desktop --prefix dist/nlk-gui-win64
+cmake --preset x64-msvc-release
+cmake --build --preset x64-msvc-release --parallel 8
+ctest --preset x64-msvc-release
+cmake --install build/x64-msvc-release --component desktop --prefix dist/nlk-gui-win64
 & .\dist\nlk-gui-win64\nlk-gui.exe
 ~~~
 
-请在配置和编译时使用相同的控制台编码，以便 Ninja 正确跟踪 MSVC 的头文件依赖。只构建工作台和配套 CLI 时加 `--target nlk_gui`（不会构建测试）。调试预设为 `x64-msvc-gui-debug`。两个程序请放在同一目录，使用同一用户的 `NLK_HOME`。
+请在配置和编译时使用相同的控制台编码，以便 Ninja 正确跟踪 MSVC 的头文件依赖。只构建工作台和配套 CLI 时加 `--target nlk_gui`，只要 CLI 时加 `--target nlk`（都不会构建测试）。调试预设为 `x64-msvc-debug`。两个程序请放在同一目录，使用同一用户的 `NLK_HOME`。
 
 可在构建目录运行 `src\host\cli\nlk-gui.exe --smoke` 验证 Win32 窗口边界、标题栏命中、Vulkan 渲染、十万行虚拟列表、菜单、切页、搜索、键盘导航和空闲停帧。用例还会检查主题切换没有重建交换链，以及系统缩放消息循环中的连续尺寸变化能否提交画面。使用隐藏窗口与合成数据，不读写个人配置或连接设备，结果写入当前目录的 `gui-smoke.log`。普通 CTest 不要求 GPU。
 
@@ -54,17 +54,17 @@ cmake --install build/x64-msvc-gui-release --component desktop --prefix dist/nlk
 窗口层是 SDL3 加 OpenGL，界面、逻辑与 Windows 版共用。需要下面命令行工具所列的环境和子模块。
 
 ~~~sh
-cmake --preset macos-gui-release
-cmake --build --preset macos-gui-release --parallel 8
-ctest --preset macos-gui-release
-open "$(find build/macos-gui-release -name NetherLink.app -type d | head -1)"
+cmake --preset macos-release
+cmake --build --preset macos-release --parallel 8
+ctest --preset macos-release
+open "$(find build/macos-release -name NetherLink.app -type d | head -1)"
 ~~~
 
-没有 Mac 时，可以在 Windows 上构建 `x64-msvc-gui-sdl-release` 预设预览 Mac 布局：左上角为系统红黄绿按钮留白，不画自己的最小化、最大化和关闭按钮，快捷键显示为 ⌘。`nlk-gui.exe --smoke <目录>` 会把各页面存成截图。日常在 Windows 上使用请构建 `x64-msvc-gui-release`。
+没有 Mac 时，可以在 Windows 上构建 `x64-msvc-sdl-release` 预设预览 Mac 布局：左上角为系统红黄绿按钮留白，不画自己的最小化、最大化和关闭按钮，快捷键显示为 ⌘。`nlk-gui.exe --smoke <目录>` 会把各页面存成截图。日常在 Windows 上使用请构建 `x64-msvc-release`。
 
 ## macOS 命令行工具（测试版）
 
-需要 Xcode 命令行工具、CMake 3.24+、Ninja 和 Python 3。目标系统 macOS 14+，按原生架构编译，无需 Android SDK 或 JDK。
+需要 Xcode 命令行工具、CMake 3.24+、Ninja 和 Python 3。目标系统 macOS 14+，按原生架构编译，无需 Android SDK 或 JDK。预设会连桌面工作台一起构建；只要命令行时给 `cmake --build` 加 `--target nlk`（跳过 `ctest`）。
 
 ```sh
 cmake --preset macos-release

@@ -201,7 +201,7 @@ AI / 人 → nlk.exe ── 原控制请求 + 可选操作标识 ──→ nlk d
 
 ## 4. 构建边界与交付顺序
 
-在 [顶层 CMake](../CMakeLists.txt) 的 Windows host 分支增设 `NETHERLINK_BUILD_GUI`，普通构建默认关。`x64-msvc-gui-debug/release` 预设开启 GUI，首版只编译 Vulkan。`nlk_gui` 目标输出 `nlk-gui.exe`，与同版 `nlk.exe` 一起分发。CLI、旧配对窗口、macOS 和 Android 不增加 Vulkan SDK 或 RmlUi 依赖。
+在 [顶层 CMake](../CMakeLists.txt) 的 Windows host 分支增设 `NETHERLINK_BUILD_GUI`，普通构建默认关。`x64-msvc-debug/release` 预设开启 GUI，首版只编译 Vulkan。`nlk_gui` 目标输出 `nlk-gui.exe`，与同版 `nlk.exe` 一起分发。CLI、旧配对窗口、macOS 和 Android 不增加 Vulkan SDK 或 RmlUi 依赖。
 
 - `src/host/core`：活动记录、快照与订阅；`src/host/cli`：关联 ID 和命令摘要；`src/host/gui`：Win32 外壳、视图模型、RML/RCSS、资源管理和 Vulkan 适配。GUI 不链接 CLI 命令处理器，不直接连手机。
 - 使用 [RmlUi 6.3](https://github.com/mikke89/RmlUi/releases/tag/6.3) 的 Win32 平台适配与 [Vulkan 渲染器](https://github.com/mikke89/RmlUi/blob/6.3/Backends/RmlUi_Renderer_VK.cpp)。[构建适配](../src/host/gui/Renderer.cmake) 修正样例后端的实例扩展链、同步和交换链处理。使用内附加载器与预编译着色器，不要求单独安装 Vulkan SDK。

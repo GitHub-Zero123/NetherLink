@@ -43,17 +43,12 @@ jobs:
           codesign --verify --strict "$extracted"
           "$extracted" version --json
           python3 tests/posix_cli_tests.py "$extracted"
-      - name: Build and test the desktop preview
-        run: |
-          cmake --preset macos-gui-release
-          cmake --build --preset macos-gui-release --parallel 3
-          ctest --preset macos-gui-release -R gui --timeout 60 --output-on-failure
       # Hosted runners may not offer an OpenGL context, so this reports without failing the run.
       - name: Draw the desktop and save screenshots
         continue-on-error: true
         timeout-minutes: 5
         run: |
-          app=$(find build/macos-gui-release -name NetherLink.app -type d | head -1)
+          app=$(find build/macos-release -name NetherLink.app -type d | head -1)
           mkdir -p gui-shots
           status=0
           "$app/Contents/MacOS/NetherLink" --smoke "$PWD/gui-shots" || status=$?

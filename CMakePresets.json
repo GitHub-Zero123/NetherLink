@@ -31,7 +31,8 @@
             "displayName": "x64 MSVC Debug",
             "inherits": "windows-msvc-base",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_BUILD_TYPE": "Debug",
+                "NETHERLINK_BUILD_GUI": "ON"
             }
         },
         {
@@ -40,23 +41,16 @@
             "inherits": "windows-msvc-base",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release",
-                "CMAKE_CXX_FLAGS_RELEASE": "/O1 /Ob1 /Gw /DNDEBUG"
+                "CMAKE_CXX_FLAGS_RELEASE": "/O1 /Ob1 /Gw /DNDEBUG",
+                "NETHERLINK_BUILD_GUI": "ON",
+                "NETHERLINK_BUILD_SPIKES": "OFF",
+                "NETHERLINK_BUILD_DEV_TOOLS": "OFF"
             }
         },
         {
-            "name": "x64-msvc-gui-release",
-            "inherits": "x64-msvc-release",
-            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON", "NETHERLINK_BUILD_SPIKES": "OFF", "NETHERLINK_BUILD_DEV_TOOLS": "OFF" }
-        },
-        {
-            "name": "x64-msvc-gui-debug",
-            "inherits": "x64-msvc-debug",
-            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON", "NETHERLINK_BUILD_SPIKES": "OFF", "NETHERLINK_BUILD_DEV_TOOLS": "OFF" }
-        },
-        {
-            "name": "x64-msvc-gui-sdl-release",
+            "name": "x64-msvc-sdl-release",
             "displayName": "x64 MSVC preview of the macOS desktop host (SDL3 + OpenGL)",
-            "inherits": "x64-msvc-gui-release",
+            "inherits": "x64-msvc-release",
             "cacheVariables": { "NETHERLINK_GUI_SDL": "ON" }
         },
         {
@@ -98,16 +92,11 @@
                 "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0",
                 "CMAKE_CXX_FLAGS_RELEASE": "-Os -DNDEBUG",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "NETHERLINK_BUILD_GUI": "ON",
                 "NETHERLINK_BUILD_SPIKES": "OFF",
                 "NETHERLINK_BUILD_DEV_TOOLS": "OFF",
                 "NETHERLINK_BUILD_TESTS": "ON"
             }
-        },
-        {
-            "name": "macos-gui-release",
-            "displayName": "macOS desktop workbench Release",
-            "inherits": "macos-release",
-            "cacheVariables": { "NETHERLINK_BUILD_GUI": "ON" }
         },
         {
             "name": "android-arm64-base",
@@ -141,11 +130,8 @@
         }
     ],
     "buildPresets": [
-        { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release" },
-        { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug" },
         { "name": "macos-release", "configurePreset": "macos-release" },
-        { "name": "macos-gui-release", "configurePreset": "macos-gui-release" },
-        { "name": "x64-msvc-gui-sdl-release", "configurePreset": "x64-msvc-gui-sdl-release" },
+        { "name": "x64-msvc-sdl-release", "configurePreset": "x64-msvc-sdl-release" },
         { "name": "x64-msvc-debug", "configurePreset": "x64-msvc-debug" },
         { "name": "x64-msvc-release", "configurePreset": "x64-msvc-release" },
         { "name": "x64-clang-debug", "configurePreset": "x64-clang-debug" },
@@ -154,10 +140,7 @@
         { "name": "android-arm64-release", "configurePreset": "android-arm64-release" }
     ],
     "testPresets": [
-        { "name": "x64-msvc-gui-release", "configurePreset": "x64-msvc-gui-release", "output": { "outputOnFailure": true } },
-        { "name": "x64-msvc-gui-debug", "configurePreset": "x64-msvc-gui-debug", "output": { "outputOnFailure": true } },
-        { "name": "x64-msvc-gui-sdl-release", "configurePreset": "x64-msvc-gui-sdl-release", "output": { "outputOnFailure": true } },
-        { "name": "macos-gui-release", "configurePreset": "macos-gui-release", "output": { "outputOnFailure": true } },
+        { "name": "x64-msvc-sdl-release", "configurePreset": "x64-msvc-sdl-release", "output": { "outputOnFailure": true } },
         {
             "name": "macos-release",
             "configurePreset": "macos-release",
