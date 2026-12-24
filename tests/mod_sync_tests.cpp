@@ -367,7 +367,9 @@ void packsBelongToWorlds() {
     fixture.sync("other", nullptr, fixture.mod / "BP");
     writeFile(fixture.external / "minecraftWorlds" / "titan" / "level.dat", "x");
     writeFile(fixture.external / "minecraftWorlds" / "titan" / "db" / "000001.ldb", "world data");
-    for (const auto& world : fixture.call("world.list", json::object()).value()["worlds"]) {
+    // 结果要先存下来：范围 for 里临时对象的成员引用活不过这一行。
+    const auto measured = fixture.call("world.list", json::object());
+    for (const auto& world : measured.value()["worlds"]) {
         if (world["id"] == "titan") {
             CHECK(world["size_bytes"] == 11); // 子目录里的文件也算
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
