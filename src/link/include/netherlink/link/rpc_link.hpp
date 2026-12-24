@@ -12,10 +12,10 @@ namespace nl::link {
 
 // 链路握手（PC 与 agent 共用的常量）。
 //
-// 设备拨号后，第一条消息必须是设备发出的请求 link.hello：
+// 首次配对发 link.hello；已配对路线先用 link.challenge 双向验证，hello 用 proof 代替 token。
 //   params {protocol, token, device: {id, name}, agent_version}
 //   result {protocol, pc: {id, name}, token?}
-// token 只在配对时出现：设备出示的是配对码或一次性令牌，PC 发放长期凭据，设备保存后用它重连。
+// 配对时：设备出示的是配对码或一次性令牌，PC 发放长期凭据，设备保存后用它重连。
 // 失败时 PC 回复错误后关闭连接：令牌不符为 device_not_paired（设备不应自动重试），
 // 协议版本不符为 protocol_error。握手完成之前，双方都不处理其他请求。
 //

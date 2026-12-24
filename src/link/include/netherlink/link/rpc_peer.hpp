@@ -48,6 +48,7 @@ public:
     // 以 reason 结束所有未完成的请求；之后的 call 立即以 reason 失败，收到的消息被忽略。
     virtual void shutdown(const Error& reason) = 0;
 
+    // 等待对端响应的请求和本端尚未回复的请求总数。
     [[nodiscard]] virtual std::size_t pending() const noexcept = 0;
 };
 

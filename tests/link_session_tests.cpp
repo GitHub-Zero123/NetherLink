@@ -8,6 +8,7 @@
 #include "netherlink/host/device_hub.hpp"
 #include "netherlink/link/mux_session.hpp"
 #include "netherlink/link/rpc_link.hpp"
+#include "netherlink/link/route_auth.hpp"
 #include "netherlink/link/rpc_peer.hpp"
 #include "netherlink/link/tcp_transport.hpp"
 #include "netherlink/link/transport_registry.hpp"
@@ -205,8 +206,14 @@ void muxIdleTimeout() {
 // ---- DeviceHub ↔ PcLink ----------------------------------------------------
 
 struct PcSide {
-    explicit PcSide(std::string token, std::uint16_t port = 0) : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
+    explicit PcSide(std::string token, std::uint16_t port = 0, std::string routeKey = {}) : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         nl::host::DeviceHubOptions options;
+        if (!routeKey.empty()) {
+            options.pairedKeys["phone"] = routeKey;
+            options.routeHosts = [] { return std::vector<std::string>{
+                "100.64.0.42", "192.168.1.42", "192.168.1.42", "8.8.8.8", "127.0.0.1", "malformed"
+            }; };
+        }
         options.listen       = loopback(port);
         options.token        = std::move(token);
         options.pcId         = "pc-test";
@@ -249,7 +256,8 @@ struct DeviceSide {
         : DeviceSide(std::vector<nl::link::Endpoint>{endpoint}, std::move(token), std::move(id), std::move(methods)) {}
 
     DeviceSide(std::vector<nl::link::Endpoint> endpoints, std::string token, std::string id = "device-1",
-               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr, std::chrono::milliseconds pairingTimeout = 0ms)
+               std::shared_ptr<nl::link::RpcMethodTable> methods = nullptr, std::chrono::milliseconds pairingTimeout = 0ms,
+               bool verify = false, bool automatic = true)
         : registry(nl::link::makeDefaultTransportRegistry(io.io())) {
         if (!methods) {
             methods = std::make_shared<nl::link::RpcMethodTable>();
@@ -267,6 +275,9 @@ struct DeviceSide {
         options.maxBackoff   = 200ms;
         options.helloTimeout = 1s;
         options.pairingTimeout = pairingTimeout;
+        options.verifyRoutes = verify;
+        options.automatic = automatic;
+        if (verify) options.probeInterval = 50ms;
         link = nl::agent::PcLink::create(io.io(), registry, options, methods);
         io.call([&] { link->start(); });
     }
@@ -371,6 +382,131 @@ void pairingDeadlineAndRecovery() {
     CHECK(waitUntil([&] { return device.state() == "online"; }));
     CHECK(device.status()["endpoint"] == nl::link::toUri(pc.endpoint));
     CHECK(device.status()["endpoints"] == json::array({nl::link::toUri(pc.endpoint), nl::link::toUri(alternate)}));
+}
+
+void pairedRouteSelection() {
+    CHECK(nl::link::isRouteAddress("100.64.0.1"));
+    CHECK(nl::link::isRouteAddress("100.127.255.254"));
+    CHECK(!nl::link::isRouteAddress("100.128.0.1"));
+    CHECK(!nl::link::isRouteAddress("198.18.0.1"));
+    const auto key = nl::link::routeNonce();
+    PcSide pc("", 0, key);
+    PcSide other("", 0, nl::link::routeNonce());
+    {
+        // 同一 IP 段中另一台电脑即使也运行着 nlk，也不能抢走当前连接。
+        DeviceSide phone({other.endpoint, pc.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        const auto status = phone.status();
+        CHECK(status["endpoints"] == json::array({nl::link::toUri(other.endpoint), nl::link::toUri(pc.endpoint)}));
+        const auto port = std::to_string(pc.endpoint.port);
+        CHECK(status["discovered"] == json::array({"nl+tcp://100.64.0.42:" + port, "nl+tcp://192.168.1.42:" + port}));
+        // 发现候选地址不会触发 Java 端重写已保存的名称、排序和停用项。
+        CHECK(!phone.io.call([&] { return phone.link->takeIssuedToken(); }));
+        CHECK(waitUntil([&] { return other.status().value("accepted_connections", 0) >= 2; }));
+        CHECK(other.deviceCount() == 0);
+        for (const auto& target : {pc.endpoint, other.endpoint}) {
+            std::promise<int> promise;
+            auto measured = promise.get_future();
+            phone.io.call([&] { phone.link->testRoute(target, [&](int ms) { promise.set_value(ms); }); });
+            CHECK((measured.get() >= 0) == (target == pc.endpoint));
+        }
+        CHECK(phone.status()["connects"] == 1);
+        CHECK(pc.request("echo", json::object()).ok());
+    }
+    {
+        DeviceSide phone({pc.endpoint}, key, "phone", nullptr, 0ms, true, false);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        CHECK(phone.status()["endpoints"].size() == 1);
+    }
+    {
+        DeviceSide phone({other.endpoint}, key, "phone", nullptr, 0ms, true, false);
+        CHECK(waitUntil([&] { return phone.status().value("attempts", 0) > 1; }));
+        CHECK(phone.status()["connects"] == 0);
+    }
+}
+
+void pairedRouteFailures() {
+    const auto key = nl::link::routeNonce();
+    PcSide forgotten("");
+    PcSide valid("", 0, key);
+    {
+        DeviceSide phone({forgotten.endpoint, valid.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        CHECK(phone.status()["attempts"] == 2);
+    }
+    {
+        auto unavailable = loopback(1);
+        DeviceSide phone({forgotten.endpoint, unavailable}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "rejected"; }));
+        CHECK(phone.status()["attempts"] == 2);
+        CHECK(phone.status()["last_error"]["code"] == "device_not_paired");
+    }
+    {
+        // 开发控制台 --token 模式也能进行挑战应答。
+        PcSide console(key);
+        DeviceSide phone({console.endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+    }
+
+    // 旧电脑只注册 hello，收到 challenge 时由真实 RPC 层返回 method_not_found。
+    IoThread legacy;
+    auto registry = nl::link::makeDefaultTransportRegistry(legacy.io());
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    int hellos = 0;
+    (*methods)["link.hello"] = [&](const json&, const nl::link::RpcReply& reply) {
+        ++hellos;
+        reply(json{{"pc", json::object()}, {"token", key}});
+    };
+    std::optional<nl::link::RpcLink> session;
+    auto endpoint = legacy.call([&] {
+        return registry.find(loopback(0)).value()->listen(loopback(0), [&](auto stream) {
+            if (stream) session = nl::link::openRpcLink(legacy.io(), std::move(stream).value(), methods, [](const auto&) {});
+        }).value();
+    });
+    {
+        DeviceSide phone({endpoint}, "123456", "phone", nullptr, 2s);
+        CHECK(waitUntil([&] { return phone.state() == "online"; }));
+        legacy.call([&] { session->close(nl::makeError(ErrorCode::device_offline, "restart")); });
+        CHECK(waitUntil([&] { return phone.state() == "upgrade_required"; }));
+    }
+    {
+        DeviceSide phone({endpoint, loopback(1)}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "upgrade_required"; }));
+        CHECK(phone.status()["last_error"]["code"] == "not_implemented");
+    }
+    {
+        DeviceSide phone({forgotten.endpoint, endpoint}, key, "phone", nullptr, 0ms, true);
+        CHECK(waitUntil([&] { return phone.state() == "rejected"; }));
+        CHECK(phone.status()["attempts"] == 2);
+    }
+    legacy.stop();
+    CHECK(hellos == 1); // 首次配对后绝不再回退到明文 hello。
+}
+
+void promoteOnlyWhenIdle() {
+    const auto key = nl::link::routeNonce();
+    auto preferred = std::make_unique<PcSide>("", 0, key);
+    const auto endpoint = preferred->endpoint;
+    preferred.reset();
+    PcSide fallback("", 0, key);
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    std::promise<nl::link::RpcReply> pending;
+    (*methods)["hold"] = [&](const json&, const nl::link::RpcReply& reply) { pending.set_value(reply); };
+    DeviceSide phone({endpoint, fallback.endpoint}, key, "phone", methods, 0ms, true);
+    CHECK(waitUntil([&] { return phone.state() == "online"; }));
+    auto task = std::async(std::launch::async, [&] { return fallback.request("hold", json::object(), "", 8s); });
+    auto future = pending.get_future();
+    if (future.wait_for(3s) != std::future_status::ready) {
+        CHECK(false);
+        return;
+    }
+    auto reply = future.get();
+    preferred = std::make_unique<PcSide>("", endpoint.port, key);
+    CHECK(waitUntil([&] { return preferred->status().value("accepted_connections", 0) >= 2; }));
+    CHECK(phone.status()["endpoint"] == nl::link::toUri(fallback.endpoint));
+    phone.io.call([&] { reply(json::object()); });
+    CHECK(task.get().ok());
+    CHECK(waitUntil([&] { return preferred->deviceCount() == 1; }));
 }
 
 void wrongTokenIsRejected() {
@@ -623,6 +759,9 @@ int main() {
     muxIdleTimeout();
     handshakeAndRequest();
     oversizedReplyFailsFast();
+    pairedRouteSelection();
+    pairedRouteFailures();
+    promoteOnlyWhenIdle();
     wrongTokenIsRejected();
     silentClientIsDropped();
     reconnectsAfterPcRestart();

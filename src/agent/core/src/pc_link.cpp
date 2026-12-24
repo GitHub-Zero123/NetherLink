@@ -2,6 +2,7 @@
 
 #include "netherlink/link/rpc_link.hpp"
 
+#include "netherlink/link/route_auth.hpp"
 #include <asio.hpp>
 
 #include <algorithm>
@@ -67,6 +68,29 @@ public:
         dial();
     }
 
+    void testRoute(link::Endpoint endpoint, std::function<void(int)> done) override {
+        auto transport = registry_.find(endpoint);
+        if (!transport || !options_.verifyRoutes || endpoint.scheme != link::EndpointScheme::tcp) {
+            done(-1);
+            return;
+        }
+        transport.value()->asyncDial(endpoint,
+            [weak = weak_from_this(), start = Clock::now(), done = std::move(done)]
+            (Result<std::unique_ptr<link::IByteStream>> stream) {
+                auto self = weak.lock();
+                if (!self || !stream || self->state_ == State::stopped) {
+                    done(-1);
+                    return;
+                }
+                auto probe = link::openRpcLink(self->io_, std::move(stream).value(), nullptr, [](const Error&) {});
+                self->verify(probe.rpc, [probe, start, done](Result<std::string> proof) {
+                    probe.close(makeError(ErrorCode::device_offline, "Route test completed"));
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+                    done(!proof ? -1 : static_cast<int>(ms.count()));
+                });
+            });
+    }
+
     void retryIfWaiting() override {
         if (state_ == State::backoff) {
             timer_.cancel();
@@ -80,6 +104,7 @@ public:
         state_ = State::stopped;
         timer_.cancel();
         probeTimer_.cancel();
+        closeProbe();
         pairingTimer_.cancel();
         if (online_ && options_.onOffline) {
             options_.onOffline();
@@ -111,9 +136,12 @@ public:
             endpoints.push_back(link::toUri(endpoint));
         }
         json value{
-            {"state", stateName(state_)},
+            {"state", options_.verifyRoutes && state_ == State::backoff && lastError_ &&
+                lastError_->code == ErrorCode::not_implemented
+                ? "upgrade_required" : stateName(state_)},
             {"endpoint", options_.endpoints.empty() ? json(nullptr) : json(link::toUri(current()))},
             {"endpoints", std::move(endpoints)},
+            {"discovered", discovered_},
             {"route", options_.endpoints.empty() ? json(nullptr) : json(routeOf(current()))},
             {"device_id", options_.deviceId},
             {"attempts", attempts_},
@@ -154,7 +182,10 @@ private:
 
     const link::Endpoint& current() const { return options_.endpoints[index_ % options_.endpoints.size()]; }
 
-    void beginRound() { roundSize_ = 0; }
+    void beginRound() {
+        roundSize_ = 0;
+        authFailure_.reset();
+    }
 
     void dial() {
         const auto& endpoint = current();
@@ -185,30 +216,83 @@ private:
     void handshake(std::unique_ptr<link::IByteStream> stream) {
         state_            = State::handshaking;
         const auto serial = ++linkSerial_;
-        link_             = link::openRpcLink(
-            io_, std::move(stream), methods_,
+        // 对端通过认证前，不能执行游戏方法，也不能发起上传。
+        auto gated = std::make_shared<link::RpcMethodTable>();
+        link_ = link::openRpcLink(
+            io_, std::move(stream), gated,
             [weak = weak_from_this(), generation = generation_, serial](const Error& reason) {
                 auto self = weak.lock();
                 if (self && generation == self->generation_ && serial == self->linkSerial_) {
                     self->onLinkClosed(reason);
                 }
             },
-            options_.mux, options_.acceptChannel
+            options_.mux, [weak = weak_from_this(), serial](auto mux, auto channel, const json& meta)
+                -> std::optional<link::ChannelHandlers> {
+                auto self = weak.lock();
+                if (!self || self->linkSerial_ != serial || !self->online_ || !self->options_.acceptChannel)
+                    return std::nullopt;
+                return self->options_.acceptChannel(mux, channel, meta);
+            }
         );
+        if (!options_.verifyRoutes) {
+            hello(gated, {});
+            return;
+        }
+        verify(link_->rpc, [weak = weak_from_this(), serial, gated](Result<std::string> proof) {
+            auto self = weak.lock();
+            if (!self || self->linkSerial_ != serial || self->state_ != State::handshaking || !self->link_) return;
+            if (!proof) {
+                self->link_->close(proof.error());
+            } else {
+                self->hello(gated, proof.value());
+            }
+        });
+    }
+
+    void verify(const std::shared_ptr<link::RpcPeer>& rpc, std::function<void(Result<std::string>)> done) {
+        auto nonce = link::routeNonce();
+        const auto& id = options_.deviceId;
+        rpc->call("link.challenge", json{{"id", id}, {"nonce", nonce}}, options_.helloTimeout,
+            [nonce, id, key = options_.token, done = std::move(done)](Result<json> result) {
+                if (!result) {
+                    done(result.error());
+                    return;
+                }
+                if (key.size() == 32 && result.value().is_object()) {
+                    const auto& data = result.value();
+                    if (data.contains("nonce") && data["nonce"].is_string() && data.contains("proof") && data["proof"].is_string()) {
+                        auto salt = data["nonce"].get<std::string>();
+                        if (salt.size() == 32 && link::constantTimeEquals(data["proof"].get<std::string>(),
+                                link::routeProof(key, "pc", id, nonce, salt))) {
+                            done(link::routeProof(key, "phone", id, nonce, salt));
+                            return;
+                        }
+                    }
+                }
+                done(makeError(ErrorCode::protocol_error, "Invalid PC identity proof"));
+            });
+    }
+
+    void hello(const std::shared_ptr<link::RpcMethodTable>& gated, const std::string& proof) {
+        const auto serial = linkSerial_;
         json params{
             {"protocol", link::kLinkProtocolVersion},
-            {"token", options_.token},
+            {options_.verifyRoutes ? "proof" : "token", options_.verifyRoutes ? proof : options_.token},
             {"device", {{"id", options_.deviceId}, {"name", options_.deviceName}}},
             {"agent_version", options_.agentVersion},
             {"endpoint", link::toUri(current())}, // PC 据此显示路线（USB / 局域网）
         };
         link_->rpc->call(
             std::string(link::kHelloMethod), std::move(params), options_.helloTimeout,
-            [weak = weak_from_this(), generation = generation_, serial](Result<json> result) {
+            [weak = weak_from_this(), generation = generation_, serial, gated](Result<json> result) {
                 auto self = weak.lock();
                 if (!self || generation != self->generation_ || serial != self->linkSerial_) {
                     return;
                 }
+                if (result && (!result.value().is_object() || !result.value().contains("pc") || !result.value()["pc"].is_object())) {
+                    result = makeError(ErrorCode::protocol_error, "Invalid PC response");
+                }
+                if (result && self->methods_) *gated = *self->methods_;
                 self->onHello(std::move(result));
             }
         );
@@ -225,7 +309,7 @@ private:
                     previous.close(error);
                 }
                 // 回环端点可能是别的电脑的 adb reverse：只跳过它，换下一个端点；只有一个端点时照旧停止
-                if (options_.endpoints.size() > 1 && isLoopbackHost(current().host)) {
+                if (options_.verifyRoutes || (options_.endpoints.size() > 1 && isLoopbackHost(current().host))) {
                     nextEndpoint(std::move(error));
                     return;
                 }
@@ -248,17 +332,37 @@ private:
         since_   = Clock::now();
         pc_      = result.value().value("pc", json::object());
         // 配对成功：PC 发放了长期凭据，之后都用它重连（配对码只在 PC 的配对窗口内有效）
-        if (const auto issued = result.value().find("token"); issued != result.value().end() && issued->is_string()
+        if (const auto issued = result.value().find("token"); !options_.verifyRoutes && issued != result.value().end() && issued->is_string()
             && !issued->get<std::string>().empty()) {
             options_.token = issued->get<std::string>();
             issuedToken_   = options_.token;
+            // 即使签发凭据的旧电脑未上报地址，后续重连也必须验证身份。
+            options_.verifyRoutes = options_.token.size() == 32;
+        }
+        discovered_ = json::array();
+        if (options_.verifyRoutes && result.value().contains("routes") && result.value()["routes"].is_array()) {
+            collectDiscovered(result.value()["routes"]);
         }
         backoff_ = options_.minBackoff;
         lastError_.reset();
         ++connects_;
         online_    = true;
         switching_ = false;
-        scheduleUsbProbe();
+        scheduleProbe();
+    }
+
+    // 电脑可能同时上报 WSL、虚拟机等不可达地址。只展示候选，不改变拨号列表或触发凭据写回。
+    void collectDiscovered(const json& advertised) {
+        for (const auto& item : advertised) {
+            if (discovered_.size() >= 12) break;
+            if (!item.is_string()) continue;
+            auto parsed = link::parseEndpoint(item.get<std::string>());
+            if (!parsed || parsed.value().scheme != link::EndpointScheme::tcp ||
+                parsed.value().port != current().port || !link::isRouteAddress(parsed.value().host)) continue;
+            const auto uri = link::toUri(parsed.value());
+            if (std::find(discovered_.begin(), discovered_.end(), uri) == discovered_.end())
+                discovered_.push_back(uri);
+        }
     }
 
     // 二维码中的备选地址只在配对时尝试，不把长期凭据轮流发送给所有网卡。
@@ -295,59 +399,82 @@ private:
         return nullptr;
     }
 
-    void scheduleUsbProbe() {
-        if (options_.usbProbeInterval.count() <= 0 || isLoopbackHost(current().host) || !usbEndpoint()) {
-            return;
-        }
-        probeTimer_.expires_after(options_.usbProbeInterval);
-        probeTimer_.async_wait([weak = weak_from_this(), generation = generation_, serial = linkSerial_](const asio::error_code& error) {
+    // 自动模式轮询更高优先级的地址。探测只验证电脑，不发送 hello 或触发设备替换。
+    void scheduleProbe() {
+        if (!options_.automatic || options_.probeInterval.count() <= 0 || index_ == 0) return;
+        probeTimer_.expires_after(options_.probeInterval);
+        probeTimer_.async_wait([weak = weak_from_this(), serial = linkSerial_](const asio::error_code& error) {
             auto self = weak.lock();
-            if (error || !self || generation != self->generation_ || serial != self->linkSerial_) {
-                return;
-            }
-            self->probeUsb();
+            if (!error && self && self->state_ == State::online && serial == self->linkSerial_) self->probe();
         });
     }
 
-    void probeUsb() {
-        if (state_ != State::online || Clock::now() < probeSuppressedUntil_) {
-            scheduleUsbProbe();
+    void probe() {
+        if (Clock::now() < probeSuppressedUntil_) {
+            scheduleProbe();
             return;
         }
-        const auto* endpoint = usbEndpoint();
-        if (!endpoint) {
+        const auto candidate = probeIndex_++ % index_;
+        const auto endpoint = options_.endpoints[candidate];
+        if (!options_.verifyRoutes && !isLoopbackHost(endpoint.host)) {
+            scheduleProbe();
             return;
         }
-        auto transport = registry_.find(*endpoint);
+        auto transport = registry_.find(endpoint);
         if (!transport) {
+            scheduleProbe();
             return;
         }
-        transport.value()->asyncDial(
-            *endpoint,
-            [weak = weak_from_this(), generation = generation_, serial = linkSerial_](Result<std::unique_ptr<link::IByteStream>> stream) {
+        transport.value()->asyncDial(endpoint,
+            [weak = weak_from_this(), serial = linkSerial_, candidate](Result<std::unique_ptr<link::IByteStream>> stream) {
                 auto self = weak.lock();
-                if (!self || generation != self->generation_ || serial != self->linkSerial_ || self->state_ != State::online) {
-                    if (stream) {
-                        stream.value()->close();
-                    }
-                    return;
-                }
+                if (!self || serial != self->linkSerial_ || self->state_ != State::online) return;
                 if (!stream) {
-                    self->scheduleUsbProbe(); // 线没插或电脑没开 USB 路线
+                    self->scheduleProbe();
                     return;
                 }
-                stream.value()->close();
-                // 回环端点有人监听：断开局域网连接，下一轮从回环端点开始（PC 端看到同一设备的新连接会替换旧的）
-                self->switching_ = true;
-                if (self->link_) {
-                    self->link_->close(makeError(ErrorCode::device_offline, "Switching to the USB route"));
+                if (!self->options_.verifyRoutes) {
+                    stream.value()->close();
+                    self->promote(candidate);
+                    return;
                 }
-            }
-        );
+                self->probeLink_ = link::openRpcLink(self->io_, std::move(stream).value(), nullptr, [](const Error&) {});
+                self->verify(self->probeLink_->rpc, [weak, serial, candidate](Result<std::string> proof) {
+                    if (auto owner = weak.lock()) asio::post(owner->io_, [weak, serial, candidate, ok = proof.ok()] {
+                        auto live = weak.lock();
+                        if (!live || serial != live->linkSerial_ || live->state_ != State::online) return;
+                        live->closeProbe();
+                        if (ok) live->promote(candidate);
+                        else live->scheduleProbe();
+                    });
+                });
+            });
+    }
+
+    void closeProbe() {
+        if (probeLink_) {
+            auto probe = std::move(*probeLink_);
+            probeLink_.reset();
+            probe.close(makeError(ErrorCode::device_offline, "Route probe completed"));
+        }
+    }
+
+    void promote(std::size_t candidate) {
+        // 探测期间仍可能开始同步或执行测试，断开前再检查一次，并避开连续命令间的短暂停顿。
+        const auto stats = link_->mux->stats();
+        if (stats.activeChannels || stats.queuedBytes || link_->rpc->pending() ||
+            Clock::now() - stats.lastActivity < options_.probeInterval) {
+            scheduleProbe();
+            return;
+        }
+        switching_ = true;
+        preferred_ = candidate;
+        link_->close(makeError(ErrorCode::device_offline, "Switching to a preferred route"));
     }
 
     void onLinkClosed(const Error& reason) {
         probeTimer_.cancel();
+        closeProbe();
         link_.reset();
         if (state_ == State::stopped || state_ == State::rejected) {
             return;
@@ -358,7 +485,7 @@ private:
             }
             // 在线后断开：下一轮从头开始（优先 USB）；改走 USB 时立即重连，否则先退避一下
             online_ = false;
-            index_  = 0;
+            index_ = switching_ ? preferred_ : 0;
             beginRound();
             if (switching_) {
                 lastError_ = reason;
@@ -373,19 +500,32 @@ private:
 
     // 当前端点不通（或回环端点拒绝）：换下一个；整轮都试过才退避。
     void nextEndpoint(Error reason) {
-        if (switching_ && isLoopbackHost(current().host)) {
+        if (switching_) {
             // 改走 USB 没成功（例如别的电脑的 adb reverse）：回到局域网，一段时间内不再试
             switching_            = false;
             probeSuppressedUntil_ = Clock::now() + std::chrono::seconds(60);
         }
+        // 可能碰到别的电脑的 USB 转发。先尝试所有地址，保留明确的认证错误，不让超时覆盖它。
+        if (options_.verifyRoutes && (reason.code == ErrorCode::device_not_paired ||
+            (reason.code == ErrorCode::not_implemented && !authFailure_))) {
+            authFailure_ = reason;
+        }
         ++roundSize_;
         lastError_ = reason;
         if (roundSize_ < options_.endpoints.size()) {
-            ++index_;
+            index_ = (index_ + 1) % options_.endpoints.size();
             dial();
             return;
         }
         index_ = 0;
+        if (authFailure_) {
+            if (authFailure_->code == ErrorCode::device_not_paired) {
+                lastError_ = authFailure_;
+                state_ = State::rejected;
+                return;
+            }
+            reason = makeError(ErrorCode::not_implemented, "PC does not support link.challenge", "Upgrade nlk on the PC");
+        }
         beginRound();
         retryLater(std::move(reason));
     }
@@ -412,6 +552,9 @@ private:
     asio::steady_timer                         probeTimer_;
     asio::steady_timer                         pairingTimer_;
     Clock::time_point                          probeSuppressedUntil_{};
+    std::optional<link::RpcLink>               probeLink_;
+    std::size_t                                probeIndex_ = 0;
+    std::size_t                                preferred_ = 0;
     bool                                       switching_ = false;
     std::optional<link::RpcLink>               link_;
     State                                      state_      = State::idle;
@@ -420,7 +563,9 @@ private:
     std::chrono::milliseconds                  backoff_{};
     std::uint64_t                              attempts_ = 0;
     std::uint64_t                              connects_ = 0;
+    std::optional<Error>                       authFailure_;
     std::optional<Error>                       lastError_;
+    json                                       discovered_ = json::array();
     json                                       pc_ = nullptr;
     std::optional<std::string>                 issuedToken_;
     Clock::time_point                          since_{};

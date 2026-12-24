@@ -62,6 +62,9 @@ struct MuxSessionStats {
     std::uint64_t                            bytesIn   = 0;
     std::uint64_t                            bytesOut  = 0;
     std::optional<std::chrono::milliseconds> rtt;
+    std::size_t activeChannels = 0;
+    std::size_t queuedBytes = 0;
+    std::chrono::steady_clock::time_point lastActivity{}; // 不含心跳
 };
 
 class MuxSession {

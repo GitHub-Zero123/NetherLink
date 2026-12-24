@@ -69,6 +69,7 @@ final class Format {
             case "handshaking": return "正在握手";
             case "backoff": return "等待重试";
             case "timed_out": return "配对超时";
+            case "upgrade_required": return "请升级电脑端";
             case "rejected": return "被电脑拒绝";
             case "stopped": return "已断开";
             default: return "未配置";
@@ -77,6 +78,7 @@ final class Format {
 
     static String linkTitle(String state) {
         switch (state) {
+            case "upgrade_required": return "请升级电脑端";
             case "handshaking": return "正在与电脑握手";
             case "backoff": return "电脑暂时离线，等待重试";
             case "timed_out": return "配对超时";
@@ -86,6 +88,9 @@ final class Format {
 
     static String linkDetail(JSONObject link) {
         String state = link.optString("state");
+        if ("upgrade_required".equals(state)) {
+            return "电脑端 nlk 不支持新版身份验证。请升级并重启电脑端，手机会自动重连，无需重新配对。";
+        }
         if ("timed_out".equals(state)) {
             return "15 秒内未能连接。请检查网络和电脑地址，运行 nlk pair 后重新配对。";
         }
