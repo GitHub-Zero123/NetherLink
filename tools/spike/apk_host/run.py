@@ -3,9 +3,12 @@
 import argparse
 import json
 import sys
-from zipfile import BadZipFile
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
+from angle import HEIGHT, WIDTH, Angle
 from loader import load
+from native import png
 from runtime import Host
 from unicorn import UcError
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
@@ -13,6 +16,7 @@ from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
 # Omit optional profiler startup and its consumers together, in guest relocations only.
 TRACY = {
     "_ZN5tracy15StartupProfilerEv",
+    "_ZN5tracy11GetProfilerEv",
     "_ZN5tracy16ShutdownProfilerEv",
     "_ZN5tracy13SetThreadNameEPKc",
     "_ZN5tracy21SetThreadNameWithHintEPKci",
@@ -32,10 +36,32 @@ PROFILES = {
 }
 
 
-def run(apk, profile, activity=False, probe=False):
+def run(apk, profile, activity=False, probe=False, angle=None, frame=None, ticks=None):
+    if ticks is not None and (not angle or not 1 <= ticks <= 32):
+        raise ValueError("--ticks requires --angle and a target in 1..32")
+    if frame and not angle:
+        raise ValueError("--frame requires --angle")
+    if angle:
+        probe = True
     if (activity or probe) and profile != "engine":
         raise ValueError("activity and probe require engine profile")
+    with ZipFile(apk) as archive:
+        graphics = Angle(angle) if angle else None
+        try:
+            result = bootstrap(archive, profile, activity, probe, graphics, ticks)
+            if graphics and frame and graphics.frame:
+                with Path(frame).open("xb") as out:
+                    out.write(png(graphics.frame, WIDTH, HEIGHT))
+                result["frame"] = str(frame)
+            return result
+        finally:
+            if graphics:
+                graphics.close()
+
+
+def bootstrap(apk, profile, activity, probe, graphics=None, ticks=None):
     host = Host(TRACY if probe else ())
+    host.angle = graphics
     jni = host.jni
     name, owner, methods = PROFILES[profile]
     libraries = load(host, apk, name)
@@ -61,18 +87,64 @@ def run(apk, profile, activity=False, probe=False):
             "initializeNativeCode", entry, jni.env, jni.activity, *paths, jni.assets, 0, jni.config
         )
         result["registered"] = [list(key) for key in jni.natives]
-        if not result["activity"] or not host.worker_context:
+        if (
+            not result["activity"]
+            or 2 not in host.scheduler.threads
+            or not host.scheduler.threads[2].slices
+        ):
             raise RuntimeError("activity did not complete its worker handshake")
-        result["worker"] = hex(host.worker[0])
+        result["worker"] = hex(host.scheduler.threads[2].entry)
     if probe:
+        result["lifecycle"] = []
+        jni.ui_entry = lib.exports.get(
+            "Java_com_mojang_minecraftpe_MainActivity_nativeRunNativeCallbackOnUiThread"
+        )
         try:
+            # The ordinary onCreate calls these static native registration methods.
+            for cls in ("CocosUIKeyboard", "CocosUIMTextFont", "CocosWebView", "Photo", "CCLive"):
+                method = "nativeRegisterClass" if cls == "CocosUIMTextFont" else "NativeRegisterClass"
+                symbol = f"Java_com_mojang_minecraftpe_{cls}_{method}"
+                if symbol in lib.exports:
+                    host.call(
+                        symbol, lib.exports[symbol], jni.env, jni.clazz("com/mojang/minecraftpe/" + cls)
+                    )
             host.resume_worker()
+            for event, signature, params in [
+                ("onStartNative", "(J)V", ()),
+                ("onResumeNative", "(J)V", ()),
+                ("onSurfaceCreatedNative", "(JLandroid/view/Surface;)V", (host.surface,)),
+                (
+                    "onSurfaceChangedNative",
+                    "(JLandroid/view/Surface;III)V",
+                    (host.surface, 1, 1280, 720),
+                ),
+                ("onWindowFocusChangedNative", "(JZ)V", (1,)),
+            ]:
+                fn = jni.natives["com/google/androidgamesdk/GameActivity", event, signature]
+                host.call(event, fn, jni.env, jni.activity, result["activity"], *params)
+                result["lifecycle"].append(event)
+            for _ in range(40):
+                host.resume_worker()
+                if ticks is not None and jni.ticks >= ticks:
+                    result["paused"] = "tick target reached"
+                    break
+            else:
+                result["paused"] = "poll budget"
+                if ticks is not None:
+                    raise RuntimeError("tick target not reached")
         except (RuntimeError, UcError, KeyError) as exc:
             result["blocked"] = str(exc)
             result["pc"] = hex(host.uc.reg_read(UC_ARM64_REG_PC))
             result["lr"] = hex(host.uc.reg_read(UC_ARM64_REG_LR))
         result["overrides"] = sorted(name for name in host.overrides if host.calls[name])
+        if graphics:
+            result["graphics"] = graphics.info
+        result["asset_copies"] = host.mounts.copies
+        result["events"] = host.events
+        result["ticks"] = jni.ticks
         result["assets"] = host.asset_reads
+        result["asset_opens"] = sum(size is not None for _, size in host.asset_reads)
+        result["threads"] = host.scheduler.states()
     result.update(
         method_lookups=len(jni.methods),
         distinct_calls=len(set(jni.invoked)),
@@ -95,9 +167,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--probe", action="store_true", help="continue worker until first unsupported operation"
     )
+    parser.add_argument("--angle", help="trusted directory of Windows x64 ANGLE DLLs; implies --probe")
+    parser.add_argument("--frame", help="save latest offscreen frame as a new PNG")
+    parser.add_argument(
+        "--ticks", type=int, help="stop after N MainActivity.tick callbacks (1..32, requires --angle)"
+    )
     args = parser.parse_args()
     try:
-        report = run(args.apk, args.profile, args.activity, args.probe)
+        report = run(
+            args.apk, args.profile, args.activity, args.probe, args.angle, args.frame, args.ticks
+        )
         print(json.dumps(report, indent=2))
         if "blocked" in report:
             sys.exit(2)

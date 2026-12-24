@@ -1,12 +1,12 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**不是通用 APK 启动器，也还不能运行游戏到首帧**。
+独立实验，不接入发布包或 `nlk`。**真实引擎已能在 Windows 上通过 ANGLE 提交清屏帧，尚未显示游戏内容**。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
 ## 复现（在仓库根目录执行）
 
-Windows x64，实测 Python 3.13 x64。运行只需要两个 Python 包；使用下面的隔离目录，不写全局 Python 环境。
+Windows x64，实测 Python 3.13 x64。基础运行环境需要三个 Python 包；使用下面的隔离目录，不写全局 Python 环境。
 
 ```powershell
 $work = New-Item -ItemType Directory -Force .tmp/apk-host
@@ -43,16 +43,39 @@ python "$src/run.py" agent $env:NL_AGENT_APK
 python "$src/run.py" engine $env:NL_ENGINE_APK --activity
 python "$src/run.py" engine $env:NL_ENGINE_APK --probe > "$work/report.json"
 $LASTEXITCODE   # 当前样本预期为 2：工作线程遇到尚未实现的调用
-Get-Content -Raw "$work/report.json" | ConvertFrom-Json | Format-List blocked,lr,assets,overrides,distinct_calls
+Get-Content -Raw "$work/report.json" | ConvertFrom-Json | Format-List blocked,lr,lifecycle,asset_opens,distinct_calls
 python "$src/test_host.py" -v
 ```
 
-测试中的三个 APK 用例只在设置对应环境变量后启用。引擎回归用例验证当前样本的已达边界，
-不是把工作线程阻塞当成启动成功。其他版本可能需要更新方法签名、依赖和断言。
-`engine` 不带选项只运行构造、主库 `JNI_OnLoad` 和两个版本查询；`--activity` 还会等到
-GameActivity 工作线程就绪后返回。`--probe` 在此基础上继续调度工作线程，输出首个阻塞点，
-并且仅这个模式会在 ELF 重定位时替换可选 Tracy 分析器的启动、关闭和线程命名调用。
-`logs` 保存原始格式串，`methods` 是查过的 ID，`invoked` 才是实际尝试的 Java 方法。
+不带选项的 `engine` 只运行构造、主库 `JNI_OnLoad` 和版本查询；`--activity` 还会等到
+GameActivity 工作线程就绪后返回。`--probe` 运行引擎工作线程、事件循环与启动回调。不指定
+图形后端时，当前开发版在首次调用 `eglGetDisplay` 时停下，不会用假句柄继续跑。
+
+### 启用真实的 EGL / GLES 离屏渲染
+
+`--angle` 隐含 `--probe`，参数是**可信的 x64 ANGLE DLL 目录**。这里复用 SDK 中现有的
+`libEGL.dll`、`libGLESv2.dll` 及其依赖，不启动 emulator，不加载系统镜像，也不分发 DLL。
+Windows 动态库在宿主进程中运行，不要将参数指向 APK 解包目录。
+
+```powershell
+$env:NL_ANGLE = Join-Path $env:ANDROID_HOME 'emulator/lib64/gles_angle'
+$frame = Join-Path $work "engine-$(Get-Date -Format yyyyMMdd-HHmmss).png"
+# 有界冒烟：到达两次客端 MainActivity.tick 后退出，成功返回 0。
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --ticks 2 --frame $frame > "$work/smoke.json"
+$LASTEXITCODE
+# 继续到第一个未支持的接口（退出码 2）或 40 次外层空轮询。
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE > "$work/engine.json"
+$r = Get-Content -Raw "$work/engine.json" | ConvertFrom-Json
+$r | Format-List blocked,paused,ticks,asset_opens,lifecycle
+$r.graphics
+python "$src/test_host.py" -v
+```
+
+`--ticks` 取 1–32，计数的是收到的 Java 回调，不是世界 tick、FPS 或换帧数。
+`--frame` 在有成功的交换时将最后一次交换前读回的 RGBA 缓冲写为 PNG，不覆盖已有文件。
+`graphics.uniform` 为真表示所有像素都一样。`blocked` 记录未支持的接口或执行错误，
+`paused` 表示正常停在探测预算或指定 tick 目标。`logs` 中部分日志保留原始格式串。
+测试中的 APK 和 ANGLE 用例只在显式设置对应环境变量后运行。
 
 ## 实测与结论
 
@@ -60,10 +83,17 @@ GameActivity 工作线程就绪后返回。`--probe` 在此基础上继续调度
 - 开发版 3.10.100.301421：APK 内只有 ARM64 库。递归装入主库和 8 个包内依赖，执行
   1,002,794 条重定位和 1,519 个构造函数。主库 JNI 1.4，两个版本方法返回
   `1.21.130` / `3.10.100.301421`。GameActivity 动态注册 24 个方法，创建工作线程并完成就绪握手。
-- 继续执行时出现原生 `android_main starting` 日志，读到 APK 的
-  `assets/assets/bootstrap.json`（290 字节）。截至首次阻塞，查询过 292 个不同的方法 ID，
-  实际尝试调用 35 种方法（含未实现的 `HardwareInformation.getSecureId()Ljava/lang/String;`）。
-  不读取 Windows 设备标识。没有观察到游戏首帧、进世界或 `nlk` 上线。
+- 无图形后端也能从 APK 读取 `assets/assets/bootstrap.json` 并进入 `android_main`。
+  实际调用动态注册的 start、resume、surface created/changed、focus 五个方法。
+  通过客端管道收到了 `0b 0c 01 03 07`，不是仅在宿主记录五次调用。
+- 本机 Intel Arc B390 + ANGLE D3D11：EGL 1.5、OpenGL ES 3.0、1280×720 pbuffer。
+  引擎发出 `The graphics context was gained`、`MinecraftGame::init && MinecraftGame::setSize!`，
+  两次交换均为深灰清屏（最后一帧 RGBA 30/30/31/255），没有菜单或世界画面。
+- 本次不设 tick 目标的冷启动创建了 19 个客端线程（含主线程），收到 14 次 `tick()`。
+  查询 296 个不同的方法 ID，尝试调用 60 种方法。当前停在
+  `MainActivity.calculateAvailableDiskFreeSpace(String)`，参数为 `/data/files/games/com.netease`。
+  没有可写应用盘，不能用 Windows 盘容量假装客端已具备可写存储。
+  不同版本和调度下回调次数可能变化；没有登录、进入世界或连上 `nlk`。
 
 ### 为什么可以去 Java，但不能只换几个导出符号
 
@@ -79,13 +109,21 @@ GameActivity 工作线程就绪后返回。`--probe` 在此基础上继续调度
    少量明确的回调，处理 AArch64 的可变参数。查询 ID 不代表执行 Java；未支持的方法调用明确报错。
    这验证了定向路径能不用 DEX/ART，并不说明任意 Java 业务逻辑都能省掉。
 
-### 边界
+### 兼容范围和边界
 
-[Unicorn](https://www.unicorn-engine.org/) 负责 ARM64 → 宿主 CPU 动态翻译，仍是 CPU 模拟器，
-不是整机虚拟机。当前按短时探测设计：普通 ELF64 RELA、单调分配堆、一个协作式工作线程、
-简化的锁和本地引用、虚拟 CPU 信息及只读 APK 资源。部分系统调用只返回空值或失败，
-没有可写 Android 文件系统；不加载完整的 Java SDK，也没有通用 Android 服务。
-不要把 Python 跳板的性能外推为游戏可用帧率。
+- [scheduler.py](scheduler.py) 在一个 Unicorn CPU 上轮转执行，保存独立栈、TLS、errno 和寄存器。
+  有限的虚拟时钟、互斥锁、条件变量和同步 UI 回调用于启动；[polling.py](polling.py) 只处理
+  进程内管道和有限的 poll / epoll。网络始终离线，不访问 Windows 网络接口，不启动第三方 SDK。
+- [package_info.py](package_info.py) 按样本的 DEX 契约读取 APK v1 签名块中的实际签名者证书，
+  计算 [Android Signature.hashCode](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/content/pm/Signature.java)
+  元数据，不做签名验证。设备 ID 每次运行重新生成，不取 Windows 设备标识。
+- [assets.py](assets.py) 对 `copyInnerAssetDir` 建立只读路径映射。本例 132 项、约 405 MiB，
+  读取时才解压。不向宿主文件系统转发客端路径。普通资源打开复用同一 ZIP 索引；
+  `assets` 包含未命中查询，`asset_opens` 才是命中数。
+- [angle.py](angle.py) 将原生窗口映射为离屏表面。只桥接用到的 EGL 和部分 GL 状态、清屏、
+  能力查询等接口。没有完整的着色器、纹理上传、绘制和输入支持。客端仅接收不透明句柄。
+- [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
+  Python 跳板、单调分配堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-后续优先验证独立的本地应用数据目录和设备信息接口契约，再做多线程调度、
-Looper/Surface 生命周期和 EGL/GLES 到 Windows 图形后端的对接。不要给所有未知 JNI 调用统一返回成功。
+下一步应给应用目录增加隔离的写时复制层和配额，让容量查询、文件操作和持久化语义一致；
+继续以实际调用补图形接口，并用非纯色读回验证内容绘制。

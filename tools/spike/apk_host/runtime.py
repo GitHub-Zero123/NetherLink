@@ -3,14 +3,18 @@
 import math
 import os
 import random
+import re
 import struct
 import time
 import uuid
 from collections import Counter
-from zipfile import ZipFile
+from pathlib import PurePosixPath
 
+from assets import AssetMounts
 from jni import Jni
 from loader import MASK, PAGE
+from polling import Polling
+from scheduler import Scheduler
 from unicorn import (
     UC_ARCH_ARM64,
     UC_HOOK_INTR,
@@ -22,12 +26,12 @@ from unicorn import (
     UcError,
 )
 from unicorn.arm64_const import (
+    UC_ARM64_REG_D0,
     UC_ARM64_REG_LR,
     UC_ARM64_REG_PC,
     UC_ARM64_REG_S0,
     UC_ARM64_REG_S1,
     UC_ARM64_REG_SP,
-    UC_ARM64_REG_TPIDR_EL0,
     UC_ARM64_REG_X0,
 )
 
@@ -62,23 +66,27 @@ class Host:
         self.names = {}
         self.calls = Counter()
         self.overrides = set(overrides)
+        self.profiler = self.alloc(PAGE) if "_ZN5tracy11GetProfilerEv" in self.overrides else 0
         self.logs = []
         self.keys = {}
-        self.once_returns = []
         self.rng = random.Random(1)
         self.locale = self.blob(struct.pack("<Q", self.blob(b".\0")) + bytes(120))
-        self.errno = self.alloc(4)
         self.files = {}
         self.asset_reads = []
+        self.mounts = AssetMounts()
         self.fds = {}
-        self.worker_context = None
-        self.worker = None
-        self.waiting = None
-        self.thread = 1
-        self.pipes = {}
+        self.scheduler = Scheduler(self, STACK + STACK_SIZE, RETURN)
+        self.io = Polling(self)
         self.loopers = {}
+        self.fd_sources = {}
+        self.events = []
+        self.surface = self.alloc(8)
+        self.window = self.alloc(8)
         self.jni = Jni(self)
-        cpu.reg_write(UC_ARM64_REG_TPIDR_EL0, self.alloc(PAGE))
+        streams = self.alloc(PAGE)
+        self.data_symbols = {"__sF": streams, "environ": self.blob(struct.pack("<Q", self.alloc(8)))}
+        for i, name in enumerate(("stdin", "stdout", "stderr")):
+            self.data_symbols[name] = self.blob(struct.pack("<Q", streams + i * 152))
         cpu.hook_add(UC_HOOK_INTR, self.interrupt)
 
     def alloc(self, size, align=16):
@@ -101,15 +109,18 @@ class Host:
             raise RuntimeError("oversized guest read")
         return bytes(self.uc.mem_read(ptr, size)) if size else b""
 
-    def cstr(self, ptr):
+    def cstr(self, ptr, limit=None):
         data = bytearray()
-        while len(data) < 65536:
-            chunk = self.read(ptr, min(128, PAGE - ptr % PAGE))
+        bound = min(limit, HEAP_SIZE) if limit is not None else 1 << 20
+        while len(data) < bound:
+            chunk = self.read(ptr, min(256, PAGE - ptr % PAGE, bound - len(data)))
             part, nul, _ = chunk.partition(b"\0")
             data.extend(part)
             if nul:
                 return bytes(data)
             ptr += len(chunk)
+        if limit == len(data):
+            return bytes(data)
         raise RuntimeError("unterminated guest string")
 
     def text(self, ptr):
@@ -155,54 +166,90 @@ class Host:
             raise RuntimeError(f"{label} @ {address:#x}: {exc} (pc={pc:#x}, lr={lr:#x})") from exc
         return cpu.reg_read(UC_ARM64_REG_X0)
 
+    @property
+    def thread(self):
+        return self.scheduler.current.tid
+
     def resume(self, address):
-        cpu = self.uc
-        while True:
-            self.switch = False
-            cpu.emu_start(address, RETURN, count=20_000_000)
-            if not self.switch:
-                if cpu.reg_read(UC_ARM64_REG_PC) != RETURN:
-                    raise RuntimeError("instruction limit reached")
-                return
-            # Cooperative startup handshake. Only switch on a matching wait / broadcast.
-            if self.thread == 1:
-                main = cpu.context_save()
-                self.thread = 2
-                address, arg = self.worker
-                cpu.reg_write(UC_ARM64_REG_X0, arg)
-                cpu.reg_write(UC_ARM64_REG_SP, STACK + STACK_SIZE // 2)
-                cpu.reg_write(UC_ARM64_REG_TPIDR_EL0, self.alloc(PAGE))
-                cpu.reg_write(UC_ARM64_REG_LR, RETURN)
-            else:
-                self.worker_context = cpu.context_save()
-                self.thread = 1
-                cpu.context_restore(main)
-                address = cpu.reg_read(UC_ARM64_REG_PC)
+        self.scheduler.run(address)
 
     def resume_worker(self):
-        if not self.worker_context:
-            raise RuntimeError("no suspended worker")
-        self.thread = 2
-        self.waiting = None
-        self.uc.context_restore(self.worker_context)
-        self.resume(self.uc.reg_read(UC_ARM64_REG_PC))
+        self.scheduler.run()
+
+    def varargs(self, va):
+        # AAPCS64 va_list: GP arguments live in the register save area then on stack.
+        stack, top, _, offset, _ = struct.unpack("<QQQii", self.read(va, 32))
+        while offset < 0:
+            yield struct.unpack("<Q", self.read(top + offset, 8))[0]
+            offset += 8
+        while True:
+            yield struct.unpack("<Q", self.read(stack, 8))[0]
+            stack += 8
 
     def first_vararg(self, va):
-        # AAPCS64 va_list: first GP argument lives in the register save area or on stack.
-        stack, top, _, offset, _ = struct.unpack("<QQQii", self.read(va, 32))
-        return struct.unpack("<Q", self.read(top + offset if offset < 0 else stack, 8))[0]
+        return next(self.varargs(va))
+
+    def format_args(self, fmt, args):
+        # Only integer / string conversions. Never pass guest formats to the host CRT.
+        result = bytearray()
+        pos = 0
+        for match in re.finditer(rb"%([-+0 #]*[0-9]{0,3}(?:\.[0-9]{1,3})?)(ll|l|z)?([%diuxXcps])", fmt):
+            literal = fmt[pos : match.start()]
+            if b"%" in literal:
+                raise RuntimeError(f"unsupported printf format {fmt!r}")
+            result.extend(literal)
+            flags, length, kind = match.groups()
+            pos = match.end()
+            if kind == b"%":
+                result.extend(b"%")
+                continue
+            value = next(args)
+            if kind == b"s":
+                value = self.cstr(value) if value else b"(null)"
+            elif kind == b"p":
+                kind, flags = b"x", b"#"
+            else:
+                width = 64 if length else 32
+                value &= (1 << width) - 1
+                if kind in (b"d", b"i") and value >= 1 << (width - 1):
+                    value -= 1 << width
+                if kind == b"c":
+                    value &= 255
+            result.extend((b"%" + flags + kind) % value)
+            if len(result) > 1 << 20:
+                raise RuntimeError("oversized formatted output")
+        if b"%" in fmt[pos:]:
+            raise RuntimeError(f"unsupported printf format {fmt!r}")
+        return bytes(result) + fmt[pos:]
 
     def dispatch(self, name, a, b, c, d):
         write = self.uc.mem_write
+        if (
+            name in ("poll", "pipe", "write", "epoll_create", "epoll_create1", "epoll_wait", "epoll_ctl")
+            or (name == "read" and a in self.io.pipes)
+            or (name == "close" and a in self.io.epolls)
+        ):
+            return self.io.dispatch(name, a, b, c, d)
         if name.startswith(("vm:", "jni:")):
             return self.jni.dispatch(name, a, b, c, d)
         if name.startswith(("ALooper", "AAsset", "AConfiguration", "__android_log")) or name in (
-            "pipe",
             "fcntl",
         ):
             return self.android(name, a, b, c, d)
         if name.startswith("pthread_") or name == "gettid":
             return self.pthread(name, a, b, c, d)
+        if name == "ANativeWindow_fromSurface" and a == self.jni.env and b == self.surface:
+            return self.window
+        if a == self.window and name.startswith("ANativeWindow_"):
+            window = {
+                "ANativeWindow_acquire": 0,
+                "ANativeWindow_release": 0,
+                "ANativeWindow_getWidth": 1280,
+                "ANativeWindow_getHeight": 720,
+                "ANativeWindow_getFormat": 1,
+            }
+            if name in window:
+                return window[name]
         if name in ("nextafterf", "sincosf", "sinf", "cosf"):
             return self.math(name, a, b, c, d)
         if name in (
@@ -232,6 +279,135 @@ class Host:
         if name == "dlopen" and a:
             self.link_error = self.blob(b"dynamic loading unavailable\0")
             return 0
+        if name == "ASensorManager_getInstance":
+            if not hasattr(self, "sensor_manager"):
+                self.sensor_manager = self.alloc(8)
+            return self.sensor_manager
+        if name in ("ASensorManager_getDefaultSensor", "ASensorManager_getSensorList"):
+            if name.endswith("SensorList"):
+                write(b, bytes(8))
+            return 0
+        if name == "ASensorManager_createEventQueue":
+            return self.alloc(8)
+        if name in ("usleep", "nanosleep"):
+            if name == "usleep":
+                duration = a * 1000
+            else:
+                sec, ns = struct.unpack("<qq", self.read(a, 16))
+                duration = sec * 10**9 + ns
+            self.scheduler.block("sleep", self.scheduler.now + duration)
+            return 0
+        if name == "prctl" and a == 15:
+            self.scheduler.current.name = self.text(b)[:15]
+            return 0
+        if name.startswith(("egl", "gl")) and getattr(self, "angle", None):
+            return self.angle.dispatch(self, name, a, b, c, d)
+        if (
+            name == "ANativeWindow_setBuffersGeometry"
+            and a == self.window
+            and b in (0, 1280)
+            and c in (0, 720)
+        ):
+            return 0
+        if name == "dlsym" and a == 0 and getattr(self, "angle", None):
+            return self.angle.dispatch(self, "eglGetProcAddress", b, 0, 0, 0)
+        if name == "sscanf" and self.cstr(b) == b"%d.%d":
+            match = re.match(rb"(\d+)\.(\d+)", self.cstr(a))
+            if not match:
+                return 0
+            for ptr, value in zip((c, d), match.groups()):
+                write(ptr, struct.pack("<i", int(value)))
+            return 2
+        if name == "atoi":
+            digits = re.match(rb"\s*([+-]?[0-9]+)", self.cstr(a))
+            return int(digits[1]) if digits else 0
+        if name == "__strlen_chk":
+            n = len(self.cstr(a))
+            if n >= b:
+                raise RuntimeError("strlen_chk: unterminated")
+            return n
+        if name == "strstr":
+            idx = self.cstr(a).find(self.cstr(b))
+            return 0 if idx < 0 else a + idx
+        if name == "strcasecmp":
+            x, y = self.cstr(a).lower(), self.cstr(b).lower()
+            return (x > y) - (x < y)
+        if name in ("powf", "logf", "log2f", "expf", "floorf", "ceilf", "sqrtf", "atan2f", "fmodf"):
+            regs = self.uc.reg_read(UC_ARM64_REG_S0), self.uc.reg_read(UC_ARM64_REG_S1)
+            xy = struct.unpack("<ff", struct.pack("<II", *regs))
+            value = getattr(math, name[:-1])(*xy[: 2 if name in ("powf", "atan2f", "fmodf") else 1])
+            self.uc.reg_write(UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", value))[0])
+            return 0
+        if name == "wmemchr":
+            for i, (value,) in enumerate(struct.iter_unpack("<I", self.read(a, 4 * c))):
+                if value == b & 0xFFFFFFFF:
+                    return a + 4 * i
+            return 0
+        if name in ("wmemcpy", "wmemmove"):
+            write(a, self.read(b, c * 4))
+            return a
+        if name == "sched_yield":
+            self.uc.emu_stop()
+            return 0
+        if name == "signal" and a == 13 and b == 1:
+            return 0  # guest SIGPIPE ignored; no host signals
+        if name in ("strtof", "strtod"):
+            parsed = re.match(rb"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", self.cstr(a))
+            val = float(parsed[0]) if parsed else 0.0
+            if b:
+                write(b, struct.pack("<Q", a + (parsed.end() if parsed else 0)))
+            if name == "strtof":
+                self.uc.reg_write(UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", val))[0])
+            else:
+                self.uc.reg_write(UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", val))[0])
+            return 0
+        if name in ("modf", "pow", "log", "log2", "log10", "exp"):
+            regs = self.uc.reg_read(UC_ARM64_REG_D0), self.uc.reg_read(UC_ARM64_REG_D0 + 1)
+            xy = struct.unpack("<dd", struct.pack("<QQ", *regs))
+            value = getattr(math, name)(*xy[: 2 if name == "pow" else 1])
+            if name == "modf":
+                value, whole = value
+                write(a, struct.pack("<d", whole))
+            self.uc.reg_write(UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", value))[0])
+            return 0
+        if name == "snprintf":
+            fmt = self.cstr(c)
+            if fmt == b"%f":
+                output = (
+                    fmt % struct.unpack("<d", struct.pack("<Q", self.uc.reg_read(UC_ARM64_REG_D0)))[0]
+                )
+            else:
+                output = self.format_args(
+                    fmt, (self.uc.reg_read(UC_ARM64_REG_X0 + i) for i in range(3, 8))
+                )
+            if b:
+                write(a, output[: b - 1] + b"\0")
+            return len(output)
+        if name == "setvbuf" and not b and c == 2:
+            return 0
+        if name == "sscanf" and self.cstr(b) in (b"%lf", b"%f"):
+            parsed = re.match(rb"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", self.cstr(a))
+            if not parsed:
+                return 0
+            write(c, struct.pack("<d" if self.cstr(b) == b"%lf" else "<f", float(parsed[0])))
+            return 1
+        if name == "strpbrk":
+            charset = set(self.cstr(b))
+            return next((a + i for i, ch in enumerate(self.cstr(a)) if ch in charset), 0)
+        if name == "socket":
+            return self.io.error(100)  # ENETDOWN: guest is always offline
+        if name == "gethostname":
+            if b < 10:
+                return self.io.error(36)
+            write(a, b"localhost\0")
+            return 0
+        if name == "getaddrinfo":
+            write(d, bytes(8))
+            return 2  # Android EAI_AGAIN, no DNS
+        if name == "gethostbyname":
+            return 0
+        if name == "gai_strerror":
+            return self.blob(b"offline\0")
         if name == "getpid":
             return 1
         if name in ("malloc", "calloc", "memalign", "realloc"):
@@ -261,7 +437,7 @@ class Host:
             )
             return (x > y) - (x < y)
         if name == "clock_gettime":
-            ns = time.monotonic_ns() if a else time.time_ns()
+            ns = self.scheduler.now if a else self.scheduler.now + self.scheduler.epoch
             write(b, struct.pack("<qq", *divmod(ns, 10**9)))
             return 0
         if name == "getauxval":
@@ -287,7 +463,10 @@ class Host:
         if name == "__ctype_get_mb_cur_max":
             return 1
         if name == "__errno":
-            return self.errno
+            return self.scheduler.current.errno
+        if name == "_ZN5tracy11GetProfilerEv" and self.profiler:
+            # Inline frame markers still touch counters on the disconnected profiler.
+            return self.profiler
         if name in self.overrides or name == "getenv":
             return 0
         if name == "getpagesize":
@@ -343,7 +522,7 @@ class Host:
             write(b, msg[:c])
             return 0 if len(msg) <= c else 34
         if name in ("__strncpy_chk2", "strncpy") and c <= 65536 and (name == "strncpy" or c <= d):
-            write(a, self.cstr(b)[:c].ljust(c, b"\0"))
+            write(a, self.cstr(b, c).ljust(c, b"\0"))
             return a
         if name in ("strrchr", "strchr"):
             data = self.cstr(a) + b"\0"
@@ -371,42 +550,22 @@ class Host:
         if name == "strerror":
             return self.blob(f"errno {a}\0".encode())
         if name == "strnlen":
-            return len(self.read(a, min(65536, b)).partition(b"\0")[0])
+            return len(self.cstr(a, b))
         if name == "strncmp":
-            x, y = self.cstr(a)[:c], self.cstr(b)[:c]
+            x, y = self.cstr(a, c), self.cstr(b, c)
             return (x > y) - (x < y)
         if name == "memchr":
             idx = self.read(a, c).find(b & 255)
             return a + idx if idx >= 0 else 0
-        if name == "vsnprintf":
-            fmt = self.cstr(c)
-            if b"%" not in fmt:
-                output = fmt
-            elif fmt.count(b"%") == 1 and b"%s" in fmt:
-                output = fmt.replace(b"%s", self.cstr(self.first_vararg(d)))
-            else:
-                raise RuntimeError(f"unsupported vsnprintf format {fmt!r}")
+        if name in ("vsnprintf", "__vsnprintf_chk"):
+            if name == "__vsnprintf_chk":
+                if b > d:
+                    raise RuntimeError("vsnprintf: guest buffer too small")
+                c, d = self.uc.reg_read(UC_ARM64_REG_X0 + 4), self.uc.reg_read(UC_ARM64_REG_X0 + 5)
+            output = self.format_args(self.cstr(c), self.varargs(d))
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)
-        if name == "__vsnprintf_chk":
-            fmt = self.text(self.uc.reg_read(UC_ARM64_REG_X0 + 4))
-            if fmt.startswith("/sys/devices/system/cpu/cpu%u/") and fmt.count("%") == 1 and b <= d:
-                va = self.uc.reg_read(UC_ARM64_REG_X0 + 5)
-                value = self.first_vararg(va) & 0xFFFFFFFF
-                path = (fmt % value).encode()
-                if b:
-                    write(a, path[: b - 1] + b"\0")
-                return len(path)
-            if b <= d:
-                return self.dispatch(
-                    "vsnprintf",
-                    a,
-                    b,
-                    self.uc.reg_read(UC_ARM64_REG_X0 + 4),
-                    self.uc.reg_read(UC_ARM64_REG_X0 + 5),
-                )
-            raise RuntimeError(f"vsnprintf {fmt}")
         if name == "qsort" and b <= 1:
             return 0
         raise RuntimeError(f"unimplemented import {name}")
@@ -414,7 +573,10 @@ class Host:
     def android(self, name, a, b, c, d):
         write = self.uc.mem_write
         if name in ("__android_log_print", "__android_log_write", "__android_log_vprint"):
-            self.logs.append((self.text(b), self.text(c)))
+            text = self.text(c)
+            if name == "__android_log_print" and text.strip() == "%s" and d:
+                text = self.text(d)
+            self.logs.append((self.text(b), text))
             return 1
         if name in ("ALooper_forThread", "ALooper_prepare"):
             if self.thread not in self.loopers:
@@ -423,14 +585,30 @@ class Host:
         if name == "ALooper_acquire":
             return 0
         if name == "ALooper_addFd":
+            callback = self.uc.reg_read(UC_ARM64_REG_X0 + 4)
+            data = self.uc.reg_read(UC_ARM64_REG_X0 + 5)
+            self.fd_sources[a, b] = (c, d, callback, data)
             return 1
+        if name == "ALooper_pollOnce":
+            for (loop, fd), (ident, events, callback, data) in self.fd_sources.items():
+                if loop != self.loopers[self.thread] or not self.io.pipes.get(fd) or not events & 1:
+                    continue
+                if callback:
+                    raise RuntimeError("ALooper callback dispatch not implemented")
+                if b:
+                    write(b, struct.pack("<i", fd))
+                if c:
+                    write(c, struct.pack("<i", 1))
+                if d:
+                    write(d, struct.pack("<Q", data))
+                return ident
+            # An empty poll on the app thread is the boundary for the next host event.
+            if self.thread == 2 and self.scheduler.threads[1].wait == ("host", 0):
+                self.scheduler.pause = True
+                self.uc.emu_stop()
+            return -3  # ALOOPER_POLL_TIMEOUT
         if name == "AAssetManager_fromJava":
             return self.jni.assets
-        if name == "pipe":
-            fd = 10 + 2 * len(self.pipes)
-            self.pipes[fd] = bytearray()
-            write(a, struct.pack("<ii", fd, fd + 1))
-            return 0
         if name == "fcntl":
             return 0
         if name == "AConfiguration_new":
@@ -442,17 +620,27 @@ class Host:
             return 0
         if name == "AAssetManager_open" and a == self.jni.assets:
             path = "assets/" + self.text(b)
-            with ZipFile(self.apk) as apk:
-                if path not in apk.NameToInfo:
-                    self.asset_reads.append((path, None))
-                    return 0
-                size = apk.getinfo(path).file_size
-                self.asset_reads.append((path, size))
-                if size > HEAP_SIZE:
-                    raise RuntimeError(f"oversized asset: {path}")
-                ref = self.alloc(8)
-                self.files[ref] = (apk.read(path), 0)
-                return ref
+            apk = self.apk
+            if path not in apk.NameToInfo:
+                self.asset_reads.append((path, None))
+                return 0
+            size = apk.getinfo(path).file_size
+            self.asset_reads.append((path, size))
+            if size > HEAP_SIZE:
+                raise RuntimeError(f"oversized asset: {path}")
+            ref = self.alloc(8)
+            self.files[ref] = (apk.read(path), 0)
+            return ref
+        if name in ("AAsset_seek64", "AAsset_seek"):
+            data, pos = self.files[a]
+            if c not in (0, 1, 2):
+                return -1
+            offset = b - (1 << 64) if b >> 63 else b
+            target = (0, pos, len(data))[c] + offset
+            if not 0 <= target <= len(data):
+                return -1
+            self.files[a] = (data, target)
+            return target
         if name == "AAsset_close":
             del self.files[a]
             return 0
@@ -470,44 +658,53 @@ class Host:
         write = self.uc.mem_write
         if name in (
             "pthread_mutex_init",
-            "pthread_mutex_lock",
-            "pthread_mutex_unlock",
             "pthread_mutex_destroy",
             "pthread_cond_init",
         ):
             return 0
         if name in ("gettid", "pthread_self"):
             return self.thread
-        if name == "pthread_create" and not self.worker:
-            self.worker = (c, d)
-            write(a, struct.pack("<Q", 2))
+        sched = self.scheduler
+        if name == "pthread_detach" and a in sched.threads:
+            sched.threads[a].detached = True
             return 0
-        if name == "pthread_cond_wait" and self.thread == 1 and self.worker and not self.waiting:
-            self.waiting = a
-            self.switch = True
-            self.uc.emu_stop()
+        if name == "pthread_equal":
+            return int(a == b)
+        if name == "pthread_gettid_np" and a in sched.threads:
+            return a
+        if name == "pthread_create":
+            tid = sched.spawn(c, d)
+            write(a, struct.pack("<Q", tid))
             return 0
-        if name == "pthread_cond_broadcast" and self.thread == 2 and self.waiting == a:
-            self.switch = True
-            self.uc.emu_stop()
+        if name in ("pthread_mutex_lock", "pthread_mutex_trylock"):
+            return sched.lock(a, name.endswith("trylock"))
+        if name == "pthread_mutex_unlock":
+            return sched.unlock(a)
+        if name == "pthread_cond_timedwait":
+            sec, ns = struct.unpack("<qq", self.read(c, 16))
+            deadline = sec * 10**9 + ns
+            sched.current.deadline = deadline - sched.epoch if deadline > sched.epoch else deadline
+            return sched.wait_condition(a, b)
+        if name == "pthread_cond_wait":
+            return sched.wait_condition(a, b)
+        if name in ("pthread_cond_signal", "pthread_cond_broadcast"):
+            sched.wake("cond", a, name.endswith("broadcast"))
             return 0
         if name in (
-            "pthread_cond_broadcast",
             "pthread_cond_destroy",
-            "pthread_cond_signal",
             "pthread_mutexattr_init",
             "pthread_mutexattr_destroy",
             "pthread_mutexattr_settype",
         ):
             return 0
-        if name == "pthread_once_done" and self.once_returns:
-            self.uc.reg_write(UC_ARM64_REG_LR, self.once_returns.pop())
+        if name == "pthread_once_done" and self.scheduler.current.once_returns:
+            self.uc.reg_write(UC_ARM64_REG_LR, self.scheduler.current.once_returns.pop())
             return 0
         if name == "pthread_once":
             if self.read(a, 4) == bytes(4):
                 write(a, struct.pack("<I", 2))
                 # The guest initializer returns void. Restore the caller's LR and return 0.
-                self.once_returns.append(self.uc.reg_read(UC_ARM64_REG_LR))
+                self.scheduler.current.once_returns.append(self.uc.reg_read(UC_ARM64_REG_LR))
                 self.uc.reg_write(UC_ARM64_REG_LR, self.trap("pthread_once_done"))
                 self.uc.reg_write(UC_ARM64_REG_PC, b)
             return 0
@@ -554,6 +751,16 @@ class Host:
             "rmdir",
         ):
             path = self.text(a)
+            key = PurePosixPath(path)
+            if name == "stat" and (metadata := self.mounts.stat(key)):
+                write(b, metadata)
+                return 0
+            if name == "access" and key in self.mounts.files and b & 3 == 0:
+                return 0
+            if name in ("open", "__open_2") and b & 3 == 0 and key in self.mounts.files:
+                fd = max([100, *self.fds]) + 1
+                self.fds[fd] = self.apk.open(self.mounts.files[key])
+                return fd
             if name in ("open", "__open_2"):
                 data = virtual_cpu_file(path)
                 if data is not None:
@@ -562,7 +769,7 @@ class Host:
                     return fd
             if name == "open" and self.cstr(a) == b"/dev/urandom":
                 return 9
-            write(self.errno, struct.pack("<I", 2))
+            write(self.scheduler.current.errno, struct.pack("<I", 2))
             return 0 if name in ("fopen", "opendir") else -1
         if name == "read" and a == 9 and c <= 65536:
             write(b, os.urandom(c))
@@ -572,13 +779,19 @@ class Host:
         if name == "__read_chk" and c > d:
             raise RuntimeError("__read_chk: guest buffer too small")
         if name in ("read", "__read_chk") and a in self.fds:
-            data = self.fds[a][:c]
-            self.fds[a] = self.fds[a][c:]
+            source = self.fds[a]
+            if isinstance(source, bytes):
+                data = source[:c]
+                self.fds[a] = source[c:]
+            else:
+                data = source.read(min(c, 1 << 20))
             if data:
                 write(b, data)
             return len(data)
         if name == "close" and a in self.fds:
-            del self.fds[a]
+            file = self.fds.pop(a)
+            if not isinstance(file, bytes):
+                file.close()
             return 0
         raise RuntimeError(f"unimplemented import {name}")
 

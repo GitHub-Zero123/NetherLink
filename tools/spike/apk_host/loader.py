@@ -2,7 +2,6 @@
 
 import io
 import struct
-from zipfile import ZipFile
 
 from elftools.elf.elffile import ELFFile
 from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
@@ -114,25 +113,24 @@ class Library:
         del self.elf, self.segments, self.symbols
 
 
-def load(host, path, name):
+def load(host, apk, name):
     """Map the APK dependency graph, then initialize it in dependency order."""
-    host.apk = path
+    host.apk = apk
     libraries = {}
     ordered = []
-    with ZipFile(path) as apk:
 
-        def visit(soname):
-            if soname in libraries:
-                return
-            lib = Library(apk, soname, 0x100000000 + len(libraries) * 0x40000000)
-            libraries[soname] = lib
-            for dependency in lib.needed:
-                if "lib/arm64-v8a/" + dependency in apk.NameToInfo:
-                    visit(dependency)
-            ordered.append(lib)
+    def visit(soname):
+        if soname in libraries:
+            return
+        lib = Library(apk, soname, 0x100000000 + len(libraries) * 0x40000000)
+        libraries[soname] = lib
+        for dependency in lib.needed:
+            if "lib/arm64-v8a/" + dependency in apk.NameToInfo:
+                visit(dependency)
+        ordered.append(lib)
 
-        visit(name)
-    exports = {}
+    visit(name)
+    exports = host.data_symbols.copy()
     for lib in libraries.values():
         for symbol, address in lib.exports.items():
             exports.setdefault(symbol, address)

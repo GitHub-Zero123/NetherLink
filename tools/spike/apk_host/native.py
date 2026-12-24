@@ -5,7 +5,7 @@ import struct
 import sys
 import zlib
 from pathlib import Path
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from loader import load
 from runtime import Host
@@ -41,6 +41,11 @@ class WindowHost(Host):
 
 
 def render(apk, library="libsmoke.so"):
+    with ZipFile(apk) as archive:
+        return render_native(archive, library)
+
+
+def render_native(apk, library):
     host = WindowHost()
     libraries = load(host, apk, library)
     entry = libraries[-1].exports["ANativeActivity_onCreate"]
@@ -81,12 +86,15 @@ def render(apk, library="libsmoke.so"):
     return host.frame
 
 
-def png(frame):
+def png(frame, width=WIDTH, height=HEIGHT):
+    if len(frame) != width * height * 4:
+        raise ValueError("bad RGBA size")
+
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    header = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 6, 0, 0, 0)
-    stride = WIDTH * 4
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    stride = width * 4
     rows = b"".join(b"\0" + frame[i : i + stride] for i in range(0, len(frame), stride))
     return (
         b"\x89PNG\r\n\x1a\n"
