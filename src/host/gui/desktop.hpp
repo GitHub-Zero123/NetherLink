@@ -3,7 +3,9 @@
 #include "log_text.hpp"
 #include "platform.hpp"
 #include "task.hpp"
+#include "ui_tree.hpp"
 #include "virtual_list.hpp"
+#include <array>
 #include <deque>
 #include <memory>
 #include <set>
@@ -29,7 +31,7 @@ namespace nl::gui {
         void tick();
         void stress();
         // Task bar entry points; public so the smoke test can drive them without a device.
-        void        beginTask(const std::string& title, const std::string& stage);
+        void        beginTask(const std::string& title, const std::string& stage, bool quiet = false);
         void        result(Reply r);
         bool        taskRunning() const { return task_.running; }
         std::size_t logBindings() const { return logs_.bindings; }
@@ -56,15 +58,13 @@ namespace nl::gui {
         int                                              match_ = 0;
         std::string                                      drag_;
         int                                              dragX_ = 0, dragY_ = 0, oldWidth_ = 0;
-        Json                                             devices_ = Json::array(), controls_ = Json::array();
+        Json                                             devices_ = Json::array();
         std::string                                      device_, screen_, lastOutput_;
         std::set<std::string>                            sessions_;
         Args                                             previewArgs_;
         std::string                                      previewTarget_;
         bool                                             maximized_ = false;
-        std::string                                      selectedPath_;
         std::uint64_t                                    since_ = 0;
-        int                                              next_  = -1;
         bool                                             pull_  = false;
         Args                                             treeArgs_, pendingSync_;
         std::string                                      syncTarget_;
@@ -72,14 +72,32 @@ namespace nl::gui {
         std::size_t                                      frames_ = 0;
         std::size_t                                      unseen_ = 0;
         std::string                                      activityId_;
+        // The UI debugger. Its rows are a small pool over the tree, like the log list.
+        struct TreeRow {
+            Rml::Element* element = nullptr;
+            std::size_t   row     = UiTree::none;
+        };
+        UiTree               tree_;
+        std::vector<TreeRow> treeViews_;
+        std::size_t          selected_ = UiTree::none, hovered_ = UiTree::none, revealControl_ = UiTree::none;
+        std::size_t          treeTotal_ = 0;
+        double               canvasW_ = 0, canvasH_ = 0;
+        std::array<float, 4> stageRect_{};
+        int                  nextPage_ = -1;
+        bool wantPage_ = false, pageInFlight_ = false, dropPage_ = false, treeDirty_ = true, propsDirty_ = true;
+        bool   outlines_  = false;
+        double dismissAt_ = 0; // a successful task bar leaves on its own
         struct Task {
             std::string title, detail, raw;
-            bool        running = false;
+            bool        running = false, quiet = false;
             double      started = 0;
         };
         Task        task_;
         std::string rawOutput_;
         bool        quietInFlight_ = false; // a background read holds the bridge; operations queue behind it
+        // The workbench is for watching, so logs follow the game unless the user pauses them.
+        bool        wantLive_ = true;
+        bool        taskShown_ = false; // the result panel holds the last task's output
         // Worlds on the selected phone and the ones ticked for deletion.
         Json                  worlds_ = Json::array();
         std::set<std::string> picked_;
@@ -128,6 +146,23 @@ namespace nl::gui {
         void                  taskBusy(bool busy);
         void                  send(Args args);
         void                  fitStage();
+        void                  resetInspector();
+        void                  inspect(const Json& data, bool append);
+        void                  treeHeader();
+        void                  refreshControl(const Json& control);
+        void                  loadPage();
+        void                  renderOutlines();
+        void                  selectControl(std::size_t control, bool reveal);
+        std::string           selectedPath() const;
+        bool                  pointAt(Rml::Element* target, float x, float y, bool click);
+        bool                  inspectorKey(Key key);
+        void                  syncInspector();
+        void                  syncTree();
+        float                 rowWidth(std::size_t control) const;
+        void                  scrollTree(float wheel);
+        void                  syncMarks();
+        void                  syncProperties();
+        void                  dismissTask();
         void                  notice(const std::string& message);
         void                  persist();
         void                  layout();
@@ -151,7 +186,6 @@ namespace nl::gui {
         void                  request(Args args);
         enum class Mode { Direct, Preview, ConfirmPreview };
         void operate(const std::string& op, Mode mode);
-        void inspect(const Json& data);
         void replacePreview(Preview next);
         void code();
         void schedule();

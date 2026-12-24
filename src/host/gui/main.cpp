@@ -1,5 +1,7 @@
 #include "desktop.hpp"
+#include "smoke_tree.hpp"
 #include "platform_win32.hpp"
+#include "font_file.hpp"
 #include <RmlUi_Platform_Win32.h>
 #include <RmlUi_Renderer_VK.h>
 #include <dwmapi.h>
@@ -9,6 +11,9 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+
+// Samples per pixel of the Vulkan target; defined by the generated renderer (Renderer.cmake).
+extern int nlVulkanSamples;
 
 namespace nl::embedded {
     std::string_view desktopMarkup() noexcept;
@@ -30,6 +35,8 @@ namespace {
         case VK_TAB: press.key = Key::Tab; break;
         case VK_UP: press.key = Key::Up; break;
         case VK_DOWN: press.key = Key::Down; break;
+        case VK_LEFT: press.key = Key::Left; break;
+        case VK_RIGHT: press.key = Key::Right; break;
         case VK_HOME: press.key = Key::Home; break;
         case VK_END: press.key = Key::End; break;
         case VK_F4: press.key = Key::F4; break;
@@ -377,6 +384,13 @@ namespace {
             win.dirty = true;
             if (ui && ui->mouse(pointer(msg), GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) return 0;
             break;
+        case WM_MOUSEHWHEEL: // tilt wheels and touchpads; RmlUi's handler only knows the vertical one
+            win.dirty = true;
+            win.context->ProcessMouseWheel(
+                Rml::Vector2f(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA, 0.f),
+                RmlWin32::GetKeyModifierState()
+            );
+            return 0;
         case WM_CLOSE:
             win.running = false;
             return 0;
@@ -407,8 +421,8 @@ namespace {
         const UINT dpi = GetDpiForSystem();
         RECT       work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        const int       width  = std::min<int>(MulDiv(1280, dpi, 96), work.right - work.left);
-        const int       height = std::min<int>(MulDiv(820, dpi, 96), work.bottom - work.top);
+        const int       width  = std::min<int>(MulDiv(1080, dpi, 96), work.right - work.left);
+        const int       height = std::min<int>(MulDiv(700, dpi, 96), work.bottom - work.top);
         constexpr DWORD style  = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         w.handle               = CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -439,6 +453,8 @@ namespace {
         w.corners(false);
         w.system.hwnd = w.handle;
         w.system.SetWindow(w.handle);
+        // Edges are fine enough at high density that two samples do; four cost 60 MB more there.
+        nlVulkanSamples = GetDpiForWindow(w.handle) >= 144 ? 2 : 4;
         auto module = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module) throw std::runtime_error("未找到 Vulkan 运行库。请更新显卡驱动，或继续使用 nlk.exe。");
         if (!w.vk.Initialize({VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME}, surface))
@@ -450,14 +466,8 @@ namespace {
         wchar_t dir[MAX_PATH]{};
         GetWindowsDirectoryW(dir, MAX_PATH);
         auto font = [&](const char* name, const char* family, bool bold = false, bool fallback = false, int face = 0) {
-            return Rml::LoadFontFace(
-                RmlWin32::ConvertToUTF8(dir) + "/Fonts/" + name,
-                family,
-                Rml::Style::FontStyle::Normal,
-                bold ? Rml::Style::FontWeight::Bold : Rml::Style::FontWeight::Normal,
-                fallback,
-                face
-            );
+            const auto path = std::filesystem::path(dir) / "Fonts" / name;
+            return nl::gui::loadSystemFont(path, family, bold, fallback, face);
         };
         // One family for Latin and Chinese: face 1 of msyh*.ttc is "Microsoft YaHei UI", which has a real bold.
         const bool yahei = font("msyh.ttc", "ui", false, false, 1) && font("msyhbd.ttc", "ui", true, false, 1);
@@ -502,6 +512,13 @@ namespace {
                 w.draw();
                 if (w.desktop->taskRunning() || sync->IsClassSet("off") || !task->IsClassSet("done"))
                     throw std::runtime_error("Finished task did not restore the actions");
+                auto results = doc->GetElementById("results");
+                w.desktop->action("taskDetail");
+                w.draw();
+                if (results->IsClassSet("hidden")) throw std::runtime_error("Task detail did not open");
+                w.desktop->action("taskDetail");
+                w.draw();
+                if (!results->IsClassSet("hidden")) throw std::runtime_error("Task detail did not close");
             }
             auto*      view   = doc->GetElementById("logView");
             const auto extent = view->GetScrollHeight() - view->GetClientHeight();
@@ -512,7 +529,7 @@ namespace {
             auto baseline = w.desktop->logBindings();
             auto count    = w.desktop->logViews();
             for (int i = 0; i < 60; ++i) {
-                view->SetScrollTop(view->GetScrollTop() + std::round(32.f * GetDpiForWindow(w.handle) / 96));
+                view->SetScrollTop(view->GetScrollTop() + std::round(22.f * GetDpiForWindow(w.handle) / 96));
                 w.draw();
             }
             const auto changed = w.desktop->logBindings() - baseline;
@@ -538,8 +555,11 @@ namespace {
                 w.desktop->dispatch();
                 w.draw();
             };
+            const auto first = doc->GetElementById("targetName")->GetInnerRML();
             click("env1");
             if (doc->GetElementById("mod0")) throw std::runtime_error("The other project kept the previous Mod paths");
+            if (doc->GetElementById("targetName")->GetInnerRML() == first)
+                throw std::runtime_error("The target project did not follow the selection");
             click("env0");
             if (!doc->GetElementById("mod0")) throw std::runtime_error("Project paths did not come back");
             click("new");
@@ -619,6 +639,16 @@ namespace {
                 w.draw();
                 if (remove->IsClassSet("off")) throw std::runtime_error("Unused worlds were not picked");
             }
+            {
+                w.desktop->action("tab1");
+                nl::gui::smoke::checkInspector(
+                    *w.desktop,
+                    *w.context,
+                    *doc,
+                    GetDpiForWindow(w.handle) / 96.f,
+                    [&] { w.draw(); }
+                );
+            }
             click("tab2");
             if (doc->GetElementById("page2")->IsClassSet("hidden")) throw std::runtime_error("Page selection failed");
             click("tab0");
@@ -677,7 +707,16 @@ namespace {
             // Never expose an uninitialized surface while WIC uploads the atlas
             // and FreeType builds the first set of glyphs.
             if (!w.draw() && !w.draw()) throw std::runtime_error("无法显示首帧，请检查 Vulkan 驱动");
+            // A frame presented while the window is hidden can be dropped, leaving a black
+            // rectangle. A cloaked window is composed like a visible one, so it appears complete.
+            BOOL cloaked = TRUE;
+            DwmSetWindowAttribute(w.handle, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
             ShowWindow(w.handle, SW_SHOWNORMAL);
+            w.paint();
+            DwmFlush();
+            cloaked = FALSE;
+            DwmSetWindowAttribute(w.handle, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
+            w.dirty = true;
             w.loop();
         }
         w.desktop.reset();

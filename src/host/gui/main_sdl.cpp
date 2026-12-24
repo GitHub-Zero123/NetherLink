@@ -1,7 +1,9 @@
 // SDL3 + OpenGL 3.3 window host, used on macOS. It also builds on Windows
 // (NETHERLINK_GUI_SDL=ON) so the portable code and the Mac layout can be checked there.
 #include "desktop.hpp"
+#include "smoke_tree.hpp"
 #include "chrome_mac.hpp"
+#include "font_file.hpp"
 #include "netherlink/common/file_tree.hpp"
 #include <RmlUi_Platform_SDL.h>
 #include <RmlUi_Renderer_GL3.h>
@@ -161,14 +163,7 @@ namespace {
 
     void loadFonts() {
         auto font = [](const char* path, const char* family, bool bold, bool fallback, int face) {
-            return Rml::LoadFontFace(
-                path,
-                family,
-                Rml::Style::FontStyle::Normal,
-                bold ? Rml::Style::FontWeight::Bold : Rml::Style::FontWeight::Normal,
-                fallback,
-                face
-            );
+            return nl::gui::loadSystemFont(path, family, bold, fallback, face);
         };
 #ifdef __APPLE__
         // Hiragino covers Latin and Chinese with a real bold. PingFang is avoided: newer systems
@@ -200,6 +195,8 @@ namespace {
         case SDLK_TAB: return Key::Tab;
         case SDLK_UP: return Key::Up;
         case SDLK_DOWN: return Key::Down;
+        case SDLK_LEFT: return Key::Left;
+        case SDLK_RIGHT: return Key::Right;
         case SDLK_HOME: return Key::Home;
         case SDLK_END: return Key::End;
         case SDLK_F4: return Key::F4;
@@ -364,6 +361,13 @@ namespace {
                 return;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: return; // draw() reads both
+            case SDL_EVENT_MOUSE_WHEEL:
+                // RmlUi's handler drops the sideways part of a touchpad swipe.
+                if (event.wheel.x != 0) {
+                    context->ProcessMouseWheel(Rml::Vector2f(event.wheel.x, -event.wheel.y), RmlSDL::GetKeyModifierState());
+                    return;
+                }
+                break;
             default: break;
             }
             RmlSDL::InputEventHandler(context, window, event);
@@ -436,7 +440,7 @@ namespace {
 #else
             const float units = std::max(1.f, SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()));
 #endif
-            int      width = int(1280 * units), height = int(820 * units);
+            int      width = int(1080 * units), height = int(700 * units);
             SDL_Rect usable{};
             if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
                 width  = std::min(width, usable.w);
@@ -553,7 +557,10 @@ namespace {
             for (int tab : {1, 2, 3, 4, 0}) {
                 desktop->action("tab" + std::to_string(tab));
                 frame();
-                if (tab == 1) shoot("inspector");
+                if (tab == 1) {
+                    nl::gui::smoke::checkInspector(*desktop, *context, *document, scale, [&] { frame(); });
+                    shoot("inspector");
+                }
                 if (tab == 2) shoot("code");
             }
             {
@@ -594,7 +601,7 @@ namespace {
                 frame();
             }
             require(
-                element("env0")->GetChild(1)->GetClientWidth() > 20 * scale,
+                element("env0")->GetChild(0)->GetChild(1)->GetClientWidth() > 20 * scale,
                 "The project row lost its save id"
             );
             // Switching project swaps its Mod paths with it.

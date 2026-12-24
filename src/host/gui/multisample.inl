@@ -1,5 +1,5 @@
 // Included in the generated RmlUi Vulkan translation unit (see Renderer.cmake).
-// The 4x colour target that each frame renders into before resolving to the swapchain.
+// The multisample colour target that each frame renders into before resolving to the swapchain.
 namespace {
     struct MultisampleTarget {
         VkImage       image      = VK_NULL_HANDLE;
@@ -15,7 +15,7 @@ namespace {
         image.extent      = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
         image.mipLevels   = 1;
         image.arrayLayers = 1;
-        image.samples     = VK_SAMPLE_COUNT_4_BIT;
+        image.samples     = static_cast<VkSampleCountFlagBits>(nlVulkanSamples);
         image.tiling      = VK_IMAGE_TILING_OPTIMAL;
         image.usage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
         VmaAllocationCreateInfo memory{};

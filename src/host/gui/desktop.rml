@@ -94,12 +94,16 @@ selection { background-color:#2a63f0; color:#ffffff; }
 select { padding:0; cursor:pointer; border-radius:18dp; font-size:13dp; }
 select selectvalue { padding:7dp 14dp; white-space:nowrap; overflow:hidden; }
 select selectarrow { width:6dp; height:6dp; border-right:1dp var(--t2); border-bottom:1dp var(--t2); margin:13dp 14dp 0 0; transform:rotate(45deg); }
-select selectbox { margin-top:6dp; padding:6dp; background:var(--up); border:1dp var(--edge); border-radius:18dp; max-height:320dp; overflow:auto; }
+select selectbox { margin-top:6dp; padding:6dp; background:var(--up); border-radius:18dp; max-height:320dp; overflow:auto; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+select selectbox { border:1dp var(--edge); }
 select option { display:block; padding:8dp 12dp; border-radius:12dp; }
 option:checked { background-color:var(--in); }
 scrollbarvertical { width:8dp; }
 scrollbarhorizontal { height:8dp; }
-scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#80808050; border-radius:4dp; min-height:28dp; min-width:6dp; }
+scrollbarvertical sliderbar, scrollbarhorizontal sliderbar { background-color:#80808050; border-radius:4dp; }
+scrollbarvertical sliderbar { min-height:28dp; min-width:6dp; }
+scrollbarhorizontal sliderbar { min-width:28dp; height:8dp; }
 scrollbarvertical sliderbar:hover, scrollbarhorizontal sliderbar:hover { background-color:#80808090; }
 .glyph { width:16dp; height:16dp; flex-shrink:0; vertical-align:middle; image-color:var(--t2); pointer-events:none; }
 button:hover .glyph { image-color:var(--t1); }
@@ -133,7 +137,9 @@ body.mac.fullscreen #headLeft { padding-left:8dp; }
 body.mac.fullscreen #actions { padding-left:8dp; }
 
 /* floating layers; the Vulkan backend has no box-shadow, so they rely on the edge colour */
-#popup, #choices { position:absolute; z-index:25; padding:6dp; border-radius:18dp; border:1dp var(--edge); background:var(--in); }
+#popup, #choices { position:absolute; z-index:25; padding:6dp; border-radius:18dp; background:var(--in); }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+#popup, #choices { border:1dp var(--edge); }
 #popup { max-height:440dp; overflow-y:auto; }
 #popup .menu-title { font-size:12dp; padding:4dp 12dp; color:var(--t3); }
 #popup .menu-item { display:flex; align-items:center; gap:10dp; text-align:left; height:40dp; width:100%; background:transparent; padding:0 12dp; border-radius:12dp; }
@@ -144,64 +150,80 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 #choices { top:50dp; }
 #choices button { width:100%; text-align:left; background:transparent; border-radius:12dp; }
 #choices button:hover, #choices button.active { background:var(--hov); }
-#tooltip { position:absolute; padding:5dp 10dp; background:var(--up); border:1dp var(--edge); border-radius:10dp; font-size:12dp; z-index:50; pointer-events:none; }
+#tooltip { position:absolute; padding:5dp 10dp; background:var(--up); border-radius:10dp; font-size:12dp; z-index:50; pointer-events:none; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+#tooltip { border:1dp var(--edge); }
 
 /* shell: the divider is the gap between the sidebar and the main card */
 #shell { display:flex; flex:1 1 0dp; min-height:0; position:relative; }
 #shell.right { flex-direction:row-reverse; }
-#sidebar { width:304dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; gap:12dp; }
+#sidebar { width:260dp; flex-shrink:0; overflow-y:auto; overflow-x:hidden; gap:12dp; }
 #sidebar > div { flex-shrink:0; background:var(--card); border-radius:22dp; }
-#divider { width:12dp; flex-shrink:0; position:relative; z-index:5; cursor:resize-horizontal; }
-#divider div { margin:40dp auto; background:transparent; width:2dp; height:80%; border-radius:1dp; pointer-events:none; }
-#divider:hover div, #divider.dragging div { background:var(--up); }
+/* a short grip in the middle of the gap; the cursor says the rest */
+#divider { width:12dp; flex-shrink:0; position:relative; z-index:5; display:flex; align-items:center; justify-content:center; cursor:resize-horizontal; }
+#divider div { width:4dp; height:40dp; border-radius:2dp; background:transparent; pointer-events:none; }
+#divider:hover div, #divider.dragging div { background:var(--track); }
 
 /* Each project keeps its own Mod paths, so picking one swaps all of them at once.
-   The list takes the height the actions and the navigation leave over. */
-#sidebar > div#projectCard { flex:1 0 190dp; display:flex; flex-direction:column; min-height:190dp; padding:10dp 8dp 8dp; }
+   The project card takes the spare height, so the page tabs end level with the main card. */
+#sidebar > div#projectCard { flex:1 1 0dp; display:flex; flex-direction:column; min-height:150dp; padding:8dp; }
 #projectCard .head { height:32dp; padding:0 4dp 0 12dp; flex-shrink:0; }
 #projectCard h2 { font-size:14dp; }
-#new, #edit { height:32dp; padding:5dp 10dp; border-radius:16dp; font-size:13dp; flex-shrink:0; }
+#new { height:32dp; padding:5dp 10dp; border-radius:16dp; font-size:13dp; flex-shrink:0; }
 #projects { flex:1 1 0dp; min-height:0; overflow-y:auto; }
-.project { margin-top:4dp; border-radius:14dp; }
+.project { margin-top:4dp; border:2dp transparent; border-radius:14dp; }
 .project .line { display:flex; align-items:center; padding-right:4dp; }
-.project button.pick { display:flex; align-items:center; gap:10dp; flex:1 1 0dp; min-width:0; height:36dp; padding:0 8dp 0 12dp; background:transparent; color:var(--t2); text-align:left; }
+.project button.pick { display:flex; align-items:center; gap:8dp; flex:1 1 0dp; min-width:0; height:48dp; padding:0 4dp 0 10dp; background:transparent; color:var(--t2); text-align:left; }
 .project button.pick:hover { background:var(--in); color:var(--t1); }
-.project .name { flex:1 1 0dp; min-width:0; }
-.project .world { max-width:110dp; font-size:12dp; color:var(--t3); }
+.project .id { flex:1 1 0dp; min-width:0; }
+.project .live { color:var(--grn); }
+/* name over world: side by side they squeeze each other out */
+.project .name { line-height:20dp; }
+.project .world { font-size:12dp; line-height:16dp; color:var(--t3); }
 .project.active { background:var(--in); padding-bottom:4dp; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.project.active { border-color:var(--act); }
 .project.active button.pick { color:var(--t1); font-weight:bold; }
 .project.active button.pick:hover { background:transparent; }
 .project.active .world { font-weight:normal; }
+.project #edit { display:flex; align-items:center; justify-content:center; width:28dp; height:28dp; padding:0; border-radius:14dp; flex-shrink:0; }
 .project #edit:hover { background:var(--hov); }
-#setup { padding:4dp 4dp 0; }
-#setup button { width:100%; height:48dp; margin-bottom:8dp; padding:0; line-height:46dp; }
-#actionCard { padding:12dp; }
-#devices { display:flex; align-items:center; gap:10dp; width:100%; height:44dp; color:var(--t2); text-align:left; }
+.project #edit .glyph { width:14dp; height:14dp; }
+/* no project yet: read from the top like the list that will take its place */
+#setup { padding:0 4dp; }
+#setup .about { padding:0 8dp 12dp; font-size:13dp; color:var(--t3); }
+#setup button { width:100%; height:36dp; margin-bottom:6dp; padding:0; line-height:34dp; font-size:13dp; }
+#actionCard { padding:10dp; }
+#devices { display:flex; align-items:center; gap:10dp; width:100%; height:40dp; color:var(--t2); text-align:left; }
 #devices .caret { width:12dp; height:12dp; }
 #devices .glyph { width:17dp; height:17dp; }
 #devices.online { color:var(--t1); }
 #devices.online #deviceIcon { image-color:var(--grn); }
-#sync { display:flex; align-items:center; width:100%; height:48dp; margin-top:8dp; padding:0 16dp; font-size:15dp; }
+#targetLine { display:flex; align-items:center; gap:8dp; padding:8dp 8dp 0; }
+#targetLine .k { flex-shrink:0; font-size:12dp; color:var(--t3); }
+#targetName { flex:1 1 0dp; min-width:0; font-size:13dp; font-weight:bold; }
+#sync { display:flex; align-items:center; width:100%; height:42dp; margin-top:6dp; padding:0 14dp; }
 #syncLabel { flex:1 1 0dp; text-align:left; }
 #syncKey { font-size:13dp; font-weight:normal; }
-.tilerow { display:flex; gap:8dp; margin-top:8dp; }
-.tilerow button { display:flex; align-items:center; gap:9dp; flex:1 1 0dp; min-width:0; height:44dp; padding:0 12dp; font-size:13dp; }
+.tilerow { display:flex; gap:6dp; margin-top:6dp; }
+.tilerow button { display:flex; align-items:center; gap:8dp; flex:1 1 0dp; min-width:0; height:38dp; padding:0 10dp; font-size:13dp; }
 .tilerow button.off:hover, .tilerow button.off:active { background:var(--in); }
 #moduleBox input { width:100%; margin-top:8dp; }
 #moduleBox .flex { margin-top:8dp; }
 
-#nav { padding:8dp; }
-#nav button { display:flex; align-items:center; gap:12dp; width:100%; height:36dp; padding:0 14dp; background:transparent; color:var(--t2); text-align:left; }
+/* two columns: six pages would otherwise crowd the project list out of a small window */
+#nav { display:flex; flex-wrap:wrap; gap:2dp; padding:6dp; }
+#nav button { display:flex; align-items:center; gap:8dp; flex:1 1 40%; min-width:0; height:36dp; padding:0 9dp; background:transparent; color:var(--t2); text-align:left; }
 #nav button:hover { background:var(--in); color:var(--t1); }
 #nav button.active { background:var(--in); color:var(--t1); font-weight:bold; }
-#nav .glyph { width:18dp; height:18dp; }
+#nav .glyph { width:16dp; height:16dp; }
 #nav button.active .glyph { image-color:var(--t1); }
 
-.mod { display:flex; align-items:center; gap:12dp; min-height:40dp; padding:2dp 0 2dp 12dp; }
-.mod .text { flex:1 1 0dp; min-width:0; }
-.mod .leaf { font-size:13dp; }
-.mod .full { font-size:12dp; line-height:16dp; color:var(--t3); word-break:break-all; }
-.mod button.switch { width:40dp; height:24dp; flex-shrink:0; margin-right:12dp; padding:2dp; border-radius:12dp; background:var(--track); }
+.mod { padding:4dp 12dp 6dp; border-top:1dp var(--sep); }
+.mod .top { display:flex; align-items:center; gap:8dp; height:28dp; }
+.mod .leaf { flex:1 1 0dp; min-width:0; font-size:13dp; }
+.mod .full { font-size:12dp; line-height:16dp; color:var(--t3); }
+.mod button.switch { width:40dp; height:24dp; flex-shrink:0; padding:2dp; border-radius:12dp; background:var(--track); }
 .mod button.switch div { width:18dp; height:18dp; border-radius:9dp; background:#ffffff; }
 .mod button.switch.on { background:var(--act); }
 .mod button.switch.on div { margin-left:16dp; }
@@ -209,21 +231,29 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 
 /* main card: page title and the current page's tools; wraps when narrow */
 #main { background:var(--card); border-radius:22dp; overflow:hidden; }
-#toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10dp; padding:14dp 14dp 12dp 22dp; flex-shrink:0; }
-#pageTitle { font-size:20dp; line-height:28dp; margin-right:6dp; flex-shrink:0; }
-#levels { display:flex; flex-shrink:0; padding:2dp; border-radius:18dp; background:var(--in); }
-#levels button { height:32dp; padding:5dp 12dp; border-radius:16dp; background:transparent; color:var(--t2); font-size:13dp; }
+#toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8dp; padding:8dp 10dp 6dp 16dp; flex-shrink:0; }
+#pageTitle { font-size:16dp; line-height:22dp; margin-right:4dp; flex-shrink:0; }
+#levels { display:flex; flex-shrink:0; padding:2dp; border-radius:14dp; background:var(--in); }
+#toolbar .tools button, #toolbar .tools input, #toolbar .tools select { height:28dp; border-radius:14dp; font-size:12dp; padding-top:3dp; padding-bottom:3dp; }
+#toolbar .tools select { padding:0; }
+#toolbar .tools select selectvalue { padding:3dp 12dp; }
+#toolbar .tools select selectarrow { margin:9dp 12dp 0 0; }
+#toolbar .tools .round { width:28dp; padding:0; }
+#levels button { height:24dp; padding:1dp 10dp; border-radius:12dp; background:transparent; color:var(--t2); font-size:12dp; }
 #levels button:hover { color:var(--t1); }
 #levels button.active { background:var(--up); color:var(--t1); }
 #levels button#errors { color:var(--red); }
 #levels button#errors.none { color:var(--t3); }
 #activity { flex:1 1 0dp; min-width:0; text-align:right; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:12dp; color:var(--t3); }
-.tools { display:flex; align-items:center; justify-content:flex-end; gap:10dp; flex:0 0 auto; margin-left:auto; }
-#source { width:112dp; }
+.tools { display:flex; align-items:center; justify-content:flex-end; gap:8dp; flex:0 0 auto; margin-left:auto; }
+#source { width:104dp; }
 #live { display:flex; align-items:center; gap:8dp; }
 #liveDot { width:8dp; height:8dp; border-radius:4dp; background:var(--t3); }
 #live.active #liveDot { background:var(--grn); }
-#needle { width:200dp; border-radius:18dp; }
+#needle { width:170dp; border-radius:18dp; }
+#boxes.active { background-color:var(--up); color:var(--t1); }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+#boxes.active { border-color:var(--edge); }
 #method { width:122dp; }
 #side { width:100dp; }
 #repeat { width:52dp; border-radius:18dp; }
@@ -237,35 +267,37 @@ body.mac.fullscreen #actions { padding-left:8dp; }
 #filterBar { padding:0 14dp 8dp; flex-shrink:0; }
 #filter { border-radius:18dp; }
 #page0 { position:relative; }
-.viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; margin:0 6dp 12dp 12dp; padding-right:2dp; }
+.viewport { position:relative; overflow-y:auto; overflow-x:hidden; tab-index:auto; margin:0 4dp 8dp 8dp; padding-right:2dp; }
 .track { position:relative; width:100%; height:0; }
-.row { display:flex; align-items:center; gap:14dp; position:absolute; left:0; width:100%; padding:0 10dp; white-space:pre; overflow:hidden; cursor:pointer; border:1dp transparent; border-left-width:2dp; border-right-width:2dp; border-radius:14dp; }
+.row { display:flex; align-items:center; gap:10dp; position:absolute; left:0; width:100%; padding:0 8dp; font-size:13dp; line-height:18dp; white-space:pre; overflow:hidden; cursor:pointer; border:1dp transparent; border-left-width:2dp; border-right-width:2dp; border-radius:7dp; }
 .row div { white-space:pre; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
-.row .stamp { width:66dp; flex-shrink:0; font-family:code; font-size:12dp; color:var(--t3); text-overflow:clip; }
+.row .stamp { width:56dp; flex-shrink:0; font-family:code; font-size:12dp; color:var(--t3); text-overflow:clip; }
 .row .msg { display:flex; flex:1 1 0dp; min-width:0; }
 .row .head { flex:0 1 auto; min-width:0; }
-.row .tail { flex:1 1 0dp; min-width:0; font-size:13dp; color:var(--t3); }
-.row .tag { max-width:140dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
-.row .source { width:44dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
+.row .tail { flex:1 1 0dp; min-width:0; color:var(--t3); }
+.row .tag { max-width:110dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
+.row .source { width:40dp; flex-shrink:0; font-size:12dp; color:var(--t3); }
 .row:hover { background:var(--in); }
 .row.warn .head { color:var(--amb); }
 .row.picked { background:var(--in); }
 /* An error and the indented lines below it read as one card. */
-.row.bad { background:var(--redb); border-top-width:2dp; border-bottom-width:2dp; }
+.row.bad { background:var(--redb); }
 .row.bad .head { color:var(--red); }
-.row.bad.open { border-bottom-width:0; border-radius:14dp 14dp 0 0; padding-top:6dp; }
-.row.bad.cont { border-top-width:0; border-radius:0 0 14dp 14dp; padding-top:0; padding-bottom:6dp; }
-.row.bad.cont.open { border-radius:0; padding-bottom:0; }
+.row.bad.open { border-bottom-width:0; border-radius:8dp 8dp 0 0; }
+.row.bad.cont { border-top-width:0; border-radius:0 0 8dp 8dp; }
+.row.bad.cont.open { border-radius:0; }
 .row.bad.trace .head { font-family:code; font-size:12dp; color:var(--t2); }
 .row.bad.picked { border-color:var(--red); }
-#latest { position:absolute; right:24dp; bottom:24dp; background:var(--up); border-color:var(--edge); border-radius:18dp; }
+#latest { position:absolute; right:24dp; bottom:24dp; background:var(--up); border-radius:18dp; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+#latest { border-color:var(--edge); }
 .empty { position:absolute; left:0; top:34%; width:100%; text-align:center; color:var(--t3); }
 .empty .lead { font-size:16dp; font-weight:bold; margin-bottom:6dp; color:var(--t1); }
 .empty .actions { margin-top:18dp; justify-content:center; }
 #resetFilters { width:110dp; margin:14dp auto; }
 
 /* record details */
-#detail { width:288dp; flex-shrink:0; margin-left:12dp; padding:14dp; overflow-y:auto; overflow-x:hidden; background:var(--card); border-radius:22dp; }
+#detail { width:268dp; flex-shrink:0; margin-left:12dp; padding:12dp; overflow-y:auto; overflow-x:hidden; background:var(--card); border-radius:22dp; }
 #shell.right #detail { margin:0 12dp 0 0; }
 body.narrow #detail { position:absolute; right:0; top:0; bottom:0; z-index:12; border:1dp var(--edge); margin:0; }
 body.narrow #shell.right #detail { right:auto; left:0; }
@@ -274,30 +306,83 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 #detail.warn #badge { background:var(--ambb); color:var(--amb); }
 #closeDetail { width:32dp; height:32dp; border-radius:16dp; }
 #closeDetail .glyph { width:14dp; height:14dp; }
-#recordTitle { margin:14dp 6dp 16dp; font-size:19dp; line-height:27dp; font-weight:bold; word-break:break-word; }
-.table { background:var(--in); border-radius:16dp; padding:4dp 14dp; }
-.table .line { display:flex; gap:12dp; padding:10dp 0; border-top:1dp var(--sep); }
+#recordTitle { margin:10dp 4dp 10dp; font-size:15dp; line-height:21dp; font-weight:bold; word-break:break-word; }
+.table { background:var(--in); border-radius:12dp; padding:2dp 12dp; font-size:13dp; }
+.table .line { display:flex; gap:10dp; padding:5dp 0; border-top:1dp var(--sep); }
 .table .line.first { border-top-width:0; }
 .table .k { color:var(--t3); flex-shrink:0; }
 .table .v { flex:1 1 0dp; min-width:0; text-align:right; word-break:break-all; }
 #recordActions { gap:8dp; margin-top:8dp; }
-#recordActions button { flex:1 1 0dp; height:44dp; padding:0; line-height:42dp; }
-#before h3 { font-size:14dp; margin:24dp 6dp 6dp; }
-#before .prev { padding:7dp 6dp; }
-#before .prev .m { font-size:13dp; word-break:break-word; }
-#before .prev .t { font-size:12dp; line-height:16dp; color:var(--t3); }
+#recordActions button { flex:1 1 0dp; height:34dp; padding:0; line-height:32dp; font-size:13dp; }
+#before h3 { font-size:13dp; margin:14dp 4dp 4dp; }
+#before .prev { padding:3dp 4dp; }
+#before .prev .m { font-size:12dp; line-height:17dp; word-break:break-word; }
+#before .prev .t { font-size:11dp; line-height:15dp; color:var(--t3); }
 
 /* UI inspector, editor, stats */
-#controls { width:30%; overflow:auto; padding:6dp; margin:0 0 0 14dp; background:var(--in); border-radius:14dp; }
-#controls button { width:100%; text-align:left; overflow:hidden; background:transparent; }
-#controls button:hover, #controls button.active { background:var(--hov); }
-#canvas { position:relative; background:var(--in); overflow:hidden; margin:0 14dp 0 12dp; border-radius:14dp; }
-#canvas .hint { position:absolute; left:0; top:45%; width:100%; text-align:center; color:var(--t3); }
-#stage { position:absolute; left:0; top:0; width:100%; height:100%; }
-.node { position:absolute; border:1dp #4a9eff; background:#4a9eff14; border-radius:3dp; cursor:pointer; }
-.node:hover, .node.picked { border:2dp #ffb13d; background:#ffb13d24; }
-#nodeBar { padding:12dp 14dp 14dp 22dp; flex-shrink:0; gap:8dp; }
-#nodeInfo { font-family:code; font-size:12dp; color:var(--t3); }
+/* UI debugger: control tree, picture, properties */
+#inspector { display:flex; gap:8dp; padding:0 10dp 10dp; }
+.pane { background:var(--in); border-radius:14dp; overflow:hidden; }
+.paneHead { display:flex; align-items:center; gap:8dp; height:34dp; flex-shrink:0; padding:0 4dp 0 12dp; }
+.paneTitle { font-size:13dp; font-weight:bold; flex-shrink:0; white-space:nowrap; }
+.paneHead button { height:26dp; padding:3dp 9dp; border-radius:9dp; font-size:12dp; flex-shrink:0; }
+.paneHead button.plain:hover { background:var(--hov); }
+#treePane { width:42%; min-width:230dp; flex-shrink:0; }
+#nodeInfo { font-size:12dp; color:var(--t3); }
+#tree { position:relative; overflow:auto; tab-index:auto; margin-bottom:4dp; padding:0 4dp; }
+#treeHint { position:absolute; left:0; top:40%; width:100%; text-align:center; color:var(--t3); font-size:13dp; }
+.node { display:flex; align-items:center; gap:5dp; position:absolute; left:0; width:100%; padding-right:6dp; border-radius:6dp; font-size:12dp; line-height:18dp; white-space:nowrap; cursor:pointer; }
+.node div, .node img { pointer-events:none; }
+.node:hover, .node.hover { background:var(--hov); }
+.node.picked { background:var(--act); color:#ffffff; }
+.node .chev { width:14dp; height:18dp; flex-shrink:0; pointer-events:auto; }
+.node .chev img { width:10dp; height:10dp; margin:4dp 2dp; image-color:var(--t3); }
+.node .chev.leaf { pointer-events:none; }
+.node .chev.leaf img { image-color:transparent; }
+.node .kind { width:8dp; height:8dp; flex-shrink:0; border:1dp var(--t3); border-radius:2dp; }
+.node .k-press { background:var(--act); border-radius:4dp; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.node .k-press { border-color:var(--act); }
+.node .k-text { background:var(--t2); height:3dp; border-radius:1dp; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.node .k-text { border-color:var(--t2); }
+.node .k-image { background:var(--grn); }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.node .k-image { border-color:var(--grn); }
+.node .k-input { background:var(--ambb); }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.node .k-input { border-color:var(--amb); }
+.node .k-list { border-color:var(--amb); }
+.node .name, .node .type { flex:0 0 auto; }
+.node .label { flex:0 0 auto; max-width:200dp; overflow:hidden; text-overflow:ellipsis; color:var(--t3); }
+.node .type { font-size:11dp; color:var(--t3); }
+.node.picked .label, .node.picked .type { color:#ffffffcc; }
+.node.picked .chev img { image-color:#ffffff; }
+.node.picked .chev.leaf img { image-color:transparent; }
+.node.picked .kind { border-color:#ffffff; }
+#view { gap:8dp; }
+/* the picture fixes its own height; the properties take the rest */
+#canvas { position:relative; height:160dp; flex-shrink:0; background:var(--in); overflow:hidden; border-radius:14dp; }
+#canvas .hint { position:absolute; left:0; top:42%; width:100%; text-align:center; color:var(--t3); font-size:13dp; }
+#stage { position:absolute; left:0; top:0; width:100%; height:100%; overflow:hidden; cursor:pointer; background:var(--card); }
+#stage div, #stage img { pointer-events:none; }
+#outlines { position:absolute; left:0; top:0; width:100%; height:100%; }
+.outline { position:absolute; border:1dp #4a9eff70; }
+.mark { position:absolute; }
+#hoverBox { border:1dp #ff9f1a; background:#ff9f1a1f; }
+#pickBox { border:2dp #ff9f1a; background:#ff9f1a33; }
+#markTag { position:absolute; height:18dp; padding:0 6dp; border-radius:5dp; background:#161618e6; color:#ffffff; font-size:11dp; line-height:18dp; white-space:nowrap; }
+#propName { flex:1 1 0dp; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#propType { font-size:11dp; color:var(--t3); flex-shrink:0; }
+#propStatus { flex-shrink:0; max-width:130dp; white-space:nowrap; overflow:hidden; font-size:12dp; color:var(--t3); }
+#propActions { display:flex; gap:4dp; flex-shrink:0; }
+#propActions button { background:var(--up); }
+#propActions button.primary { background:var(--act); }
+#propRows { overflow-y:auto; padding:0 12dp 8dp; }
+.prop { display:flex; gap:12dp; padding:3dp 0; border-top:1dp var(--sep); font-size:12dp; line-height:18dp; }
+.prop .k { width:80dp; flex-shrink:0; color:var(--t3); }
+.prop .v { flex:1 1 0dp; min-width:0; font-family:code; word-break:break-all; }
+#propHint { padding:8dp 12dp; color:var(--t3); font-size:13dp; }
 #code { margin:0 14dp 14dp; padding:14dp 16dp; }
 #stats { padding:0 14dp 14dp; overflow:auto; }
 .stat-title { font-weight:bold; font-size:16dp; margin:0 8dp 2dp; }
@@ -317,7 +402,9 @@ body.narrow #shell.right #detail { right:auto; left:0; }
 .save.locked { cursor:arrow; background:var(--in); }
 .save .box { width:24dp; height:24dp; flex-shrink:0; padding:1dp; border:2dp var(--t3); border-radius:8dp; }
 .save .box .glyph { width:18dp; height:18dp; image-color:transparent; }
-.save.picked .box { background:var(--act); border-color:var(--act); }
+.save.picked .box { background:var(--act); }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.save.picked .box { border-color:var(--act); }
 .save.picked .box .glyph { image-color:#ffffff; }
 .save.locked .box { opacity:0.3; }
 .save .text { flex:1 1 0dp; min-width:0; }
@@ -340,7 +427,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 #results button.plain:hover { background:var(--hov); }
 #output { border:0; background:transparent; padding:2dp 14dp 10dp; font-size:13dp; }
 #task { flex-shrink:0; margin:0 12dp 12dp; background:var(--in); border-radius:14dp; }
-#taskTrack { position:relative; height:2dp; margin:0 14dp -2dp; overflow:hidden; }
+#taskTrack { position:relative; height:2dp; margin:0 14dp -2dp; overflow:hidden; clip:always; }
 #taskBar { position:absolute; top:0; height:2dp; width:28%; background:var(--act); border-radius:1dp; }
 #taskRow { height:44dp; padding:0 8dp 0 16dp; gap:10dp; }
 #taskDot { width:8dp; height:8dp; border-radius:4dp; flex-shrink:0; background-color:var(--act); }
@@ -357,7 +444,9 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 
 /* environment dialog */
 #editor { position:absolute; left:0; top:0; width:100%; height:100%; background:var(--scrim); align-items:center; justify-content:center; z-index:30; }
-.dialog { width:480dp; max-height:94%; padding:20dp; border:1dp var(--edge); border-radius:28dp; background:var(--card); overflow-y:auto; }
+.dialog { width:480dp; max-height:94%; padding:20dp; border-radius:28dp; background:var(--card); overflow-y:auto; }
+/* RmlUi drops one of two var() shorthands in the same rule, so the edge stands alone */
+.dialog { border:1dp var(--edge); }
 .dialog > div { flex-shrink:0; }
 .dialog .title { padding-left:6dp; }
 #editTitle { font-size:20dp; line-height:28dp; font-weight:bold; }
@@ -386,8 +475,8 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 
 .hidden, div.hidden, button.hidden, input.hidden, .row.hidden, #sidebar.hidden, #divider.hidden, #popup.hidden, #choices.hidden,
 #tooltip.hidden, #notice.hidden, #moduleBox.hidden, #setup.hidden, #projects.hidden, #new.hidden, #filterBar.hidden,
-#sync.hidden, .tilerow.hidden, #levels.hidden, #detail.hidden, #execute.hidden, #latest.hidden, #results.hidden,
-#editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden,
+#sync.hidden, #targetLine.hidden, .tilerow.hidden, #levels.hidden, #detail.hidden, #execute.hidden, #latest.hidden, #results.hidden,
+#editor.hidden, #task.hidden, #taskTrack.hidden, #raw.hidden, #taskDetail.hidden, #taskLogs.hidden, #taskClose.hidden, #more.hidden, #repeat.hidden, #foldAll.hidden, #propActions.hidden, #propHint.hidden, #treeHint.hidden, .node.hidden, .mark.hidden, #markTag.hidden,
 .tools.hidden, .empty .actions.hidden, #locate.hidden, .table .line.hidden, #removeEnv.hidden, #import.hidden, #worldsStale.hidden, #worldsSummary.hidden { display:none; }
 </style>
 </head>
@@ -418,12 +507,14 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <div class="flex head"><h2 class="grow">项目</h2><button class="plain" id="new">新建</button></div>
 <div id="projects"></div>
 <div id="setup">
+<div class="about">保存目标存档和 Mod 路径。</div>
 <button class="primary" id="createFirst">新建项目</button>
 <button id="importFirst">从 MCDevTool 导入</button>
 </div>
 </div>
 <div id="actionCard">
 <button id="devices"><img class="glyph" id="deviceIcon" sprite="device"/><div class="grow ellipsis" id="deviceName">选择设备</div><img class="glyph caret" sprite="down"/></button>
+<div id="targetLine"><div class="k">目标</div><div id="targetName" class="ellipsis"></div></div>
 <button class="primary" id="sync"><div id="syncLabel">同步并重载</div><div id="syncKey">F5</div></button>
 <div id="moduleBox" class="hidden">
 <input id="modules" type="text" placeholder="模块名，逗号分隔"/>
@@ -431,7 +522,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 </div>
 <div class="tilerow" id="envTiles">
 <button id="launch"><img class="glyph" sprite="play"/><div>启动存档</div></button>
-<button id="python"><img class="glyph" sprite="bolt"/><div>Python 热更</div></button>
+<button id="python"><img class="glyph" sprite="bolt"/><div>脚本热更</div></button>
 </div>
 <div class="tilerow">
 <button id="shot"><img class="glyph" sprite="camera"/><div>游戏截图</div></button>
@@ -462,7 +553,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <div class="tools hidden" id="tools1">
 <input id="needle" type="text" placeholder="控件文字 / 路径"/>
 <button class="pill" id="find">查找</button>
-<button class="pill hidden" id="more">下一页</button>
+<button class="pill" id="boxes">全部边框</button>
 <button class="pill" id="observe">观察</button>
 <button class="pill" id="inspectTree">读取控件树</button>
 </div>
@@ -497,8 +588,21 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 </div>
 </div>
 <div id="page1" class="column grow">
-<div class="flex grow" style="align-items:stretch; gap:0"><div id="controls" class="column"></div><div id="canvas" class="grow"><div class="hint">读取控件树或截图后显示画面</div></div></div>
-<div class="flex" id="nodeBar"><div class="grow ellipsis" id="nodeInfo">未读取</div><button id="inspect">检查</button><button id="wait">等待</button><button id="click">点击控件</button></div>
+<div id="inspector" class="grow" style="align-items:stretch">
+<div id="treePane" class="column pane">
+<div class="paneHead"><div class="paneTitle">控件树</div><div class="grow ellipsis" id="nodeInfo">未读取</div><button id="more" class="plain hidden">继续加载</button><button id="foldAll" class="plain hidden">折叠 / 展开</button></div>
+<div id="tree" class="grow"><div class="track"></div><div id="treeHint">点击「读取控件树」</div></div>
+</div>
+<div id="view" class="column grow">
+<div id="canvas"><div class="hint">读取控件树或截图后显示画面</div></div>
+<div id="props" class="column grow pane">
+<div class="paneHead"><div id="propName" class="paneTitle">属性</div><div id="propType"></div><div id="propStatus"></div>
+<div id="propActions" class="hidden"><button id="click" class="primary">点击</button><button id="wait">等待</button><button id="inspect">刷新</button><button id="copyPath">复制路径</button></div></div>
+<div id="propHint">在左侧或画面上选择一个控件</div>
+<div id="propRows" class="grow"></div>
+</div>
+</div>
+</div>
 </div>
 <div id="page2" class="column grow">
 <textarea id="code" class="grow" placeholder="输入 Python 代码"></textarea>
@@ -511,7 +615,7 @@ button.danger, button.danger:hover { background-color:var(--redb); color:var(--r
 <div id="results" class="column hidden"><div class="flex"><div id="resultTitle" class="grow ellipsis"></div><button id="execute" class="primary hidden">执行此操作</button><button id="raw" class="plain hidden">原始 JSON</button><button id="copy" class="plain">复制</button><button id="hideResult" class="plain"><img class="glyph" sprite="remove"/></button></div><textarea id="output" class="grow"></textarea></div>
 <div id="task" class="hidden">
 <div id="taskTrack"><div id="taskBar"></div></div>
-<div class="flex" id="taskRow"><div id="taskDot"></div><div id="taskTitle"></div><div id="taskSummary" class="grow ellipsis"></div><div id="taskTime" class="mono"></div><button id="taskDetail" class="plain">详情</button><button id="taskClose" class="plain"><img class="glyph" sprite="remove"/></button></div>
+<div class="flex" id="taskRow"><div id="taskDot"></div><div id="taskTitle"></div><div id="taskSummary" class="grow ellipsis"></div><div id="taskTime" class="mono"></div><button id="taskLogs" class="plain hidden">看日志</button><button id="taskDetail" class="plain">详情</button><button id="taskClose" class="plain"><img class="glyph" sprite="remove"/></button></div>
 </div>
 </div>
 <div id="detail" class="hidden">

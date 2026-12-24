@@ -11,6 +11,26 @@ namespace nl::gui {
                 s.pop_back();
             return s;
         }
+        // The engine prefixes its lines: "[2026-12-24 01:17:04,888] [INFO][Engine] message". The
+        // list has its own time column and shows severity by colour, so both are dropped.
+        void stripEnginePrefix(std::string& s) {
+            const auto skip = [&](std::size_t length) {
+                const auto next = s.find_first_not_of(' ', length);
+                s               = next == std::string::npos ? std::string() : s.substr(next);
+            };
+            if (s.size() > 25 && s[0] == '[' && s[5] == '-' && s[8] == '-' && s[11] == ' ' && s[14] == ':'
+                && s.find(']') == 24)
+                skip(25);
+            for (const std::string_view level : {"[DEBUG]", "[INFO]", "[WARNING]", "[WARN]", "[ERROR]", "[CRITICAL]"})
+                if (s.starts_with(level)) {
+                    skip(level.size());
+                    break;
+                }
+        }
+        bool opensTraceback(const std::string& s) {
+            const auto first = s.find_first_not_of(" \t");
+            return first != std::string::npos && s.compare(first, 9, "Traceback") == 0;
+        }
         // Where the dimmed part starts: ": value", " from source" or the first " key=value".
         std::size_t detailStart(const std::string& s) {
             auto at = std::min(s.find(": "), s.find(" from "));
@@ -25,6 +45,7 @@ namespace nl::gui {
     LogParts splitLog(const std::string& text, bool error) {
         LogParts parts;
         auto     rest = trimRight(text);
+        stripEnginePrefix(rest);
         if (!rest.empty() && rest.front() == '[') {
             const auto end = rest.find(']');
             if (end != std::string::npos && end > 1 && end <= kTagLimit
@@ -75,13 +96,15 @@ namespace nl::gui {
             return false;
         }
         const bool indented = !text.empty() && (text.front() == ' ' || text.front() == '\t');
-        if (open_ && source == source_ && (indented || traceback_)) {
-            if (!indented) traceback_ = false; // the exception line ends the traceback
+        const bool opens = opensTraceback(text);
+        if (open_ && source == source_ && (indented || traceback_ || opens)) {
+            if (opens) traceback_ = true;
+            else if (!indented) traceback_ = false; // the exception line ends the traceback
             return true;
         }
         open_      = true;
         source_    = source;
-        traceback_ = text.starts_with("Traceback");
+        traceback_ = opens;
         return false;
     }
 

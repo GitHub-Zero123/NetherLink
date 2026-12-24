@@ -66,10 +66,10 @@ namespace nl::gui {
             else text[1] = clip(first == std::string::npos ? row.text : row.text.substr(first));
         } else {
             const auto parts = splitLog(clip(row.text), row.level == "ERROR");
-            // The list is narrow, so the hour is left to the detail pane, and a bare
-            // sequence number (a line without a session) says nothing to the reader.
+            // Milliseconds are left to the detail pane, and a bare sequence number
+            // (a line without a session) says nothing to the reader.
             text = {
-                row.stamp.size() >= 12 ? row.stamp.substr(3) : row.stamp,
+                row.stamp.substr(0, 8),
                 parts.head,
                 parts.tail,
                 parts.tag,
@@ -146,7 +146,7 @@ namespace nl::gui {
         return &data.at(i);
     }
     void VirtualList::prepare(float dpi) {
-        const int pitch = std::max(1, int(std::round(32 * dpi)));
+        const int pitch = std::max(1, int(std::round(22 * dpi)));
         if (pitch_ != pitch || heightRows_ != data.size()) {
             if (pitch_ != pitch) pool_.invalidate();
             pitch_      = pitch;

@@ -1,5 +1,6 @@
 #include "feed.hpp"
 #include "log_text.hpp"
+#include "ui_tree.hpp"
 #include "task.hpp"
 #include "watch.hpp"
 #include <fstream>
@@ -62,6 +63,43 @@ namespace {
             << "100k rows / 10k single-row scrolls: "
             << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()
             << " ms (model only), " << before << " bindings\n";
+    }
+    void testUiTree() {
+        UiTree tree;
+        auto   add = [&](const std::string& path, double x, double y, double w, double h) {
+            UiControl control;
+            control.path   = path;
+            control.box    = {x, y, w, h};
+            control.hasBox = true;
+            return tree.add(std::move(control));
+        };
+        add("root", 0, 0, 100, 100);
+        add("root/panel", 10, 10, 50, 50);
+        add("root/panel/a", 12, 12, 10, 10);
+        add("root/panel/a/b", 12, 12, 10, 10);
+        add("root/panel/a/b/c", 13, 13, 2, 2);
+        add("other/label", 80, 80, 5, 5); // a search result without its parents
+        CHECK(tree.node(1).parent == 0 && tree.node(1).children == 1 && tree.node(1).control.name == "panel");
+        CHECK(tree.node(5).parent == UiTree::none && tree.node(5).control.name == "other/label");
+        // Deep levels start folded.
+        CHECK(tree.rows().size() == 5);
+        tree.reveal(4);
+        CHECK(tree.rows().size() == 6 && tree.rowOf(4) == 4);
+        tree.open(0, false);
+        CHECK(tree.rows().size() == 2);
+        // Folding survives the next read of the same screen.
+        tree.clear();
+        add("root", 0, 0, 100, 100);
+        add("root/panel", 10, 10, 50, 50);
+        CHECK(tree.rows().size() == 1);
+        tree.openAll(true);
+        CHECK(tree.rows().size() == 2);
+        add("root/panel/a", 12, 12, 10, 10);
+        add("root/panel/b", 12, 12, 10, 10);
+        CHECK(tree.pick(1, 1) == 0 && tree.pick(40, 40) == 1);
+        CHECK(tree.pick(15, 15) == 3); // equal boxes: the one drawn last
+        CHECK(tree.pick(200, 1) == UiTree::none);
+        CHECK(tree.find("root/panel/b") == 3 && tree.find("b") == UiTree::none);
     }
     template <class F>
     bool rejects(F fn) {
@@ -199,6 +237,11 @@ namespace {
         parts = splitLog(R"([NL_TEST] {"case":"player_ready","ok":false})", false);
         CHECK(parts.head == "player_ready" && parts.tail == "  ok: false");
         CHECK(splitLog("[NL_TEST] {not json", false).head == "{not json");
+        // Lines as the engine really writes them.
+        parts = splitLog("[2026-12-24 01:17:04,888] [INFO][Engine] delete http job: x ", false);
+        CHECK(parts.tag == "Engine" && parts.head == "delete http job" && parts.tail == ": x");
+        parts = splitLog("[2026-12-24 01:17:04,888] [ERROR][Engine] Error dump: None", true);
+        CHECK(parts.tag == "Engine" && parts.head == "Error dump: None");
 
         const auto frame = traceFrame("  File \"tests/inventory.py\", line 42, in check_reward\r");
         CHECK(frame && frame->path == "tests/inventory.py" && frame->line == 42 && frame->function == "check_reward");
@@ -222,6 +265,12 @@ namespace {
         CHECK(!add("INFO", "client", "  indented but harmless"));
         CHECK(!add("ERROR", "client", "  nothing above to belong to"));
         CHECK(feed.errors() == 4); // cards, not lines
+        // The engine may announce the failure first and print the traceback under it.
+        CHECK(!add("ERROR", "S1", "[INFO][Engine] [error] use http tick error "));
+        CHECK(add("ERROR", "S1", "  Traceback (most recent call last):"));
+        CHECK(add("ERROR", "S1", "    File \"a.py\", line 1, in f"));
+        CHECK(add("ERROR", "S1", "AttributeError: x"));
+        CHECK(!add("ERROR", "S1", "AttributeError: y"));
     }
 } // namespace
 int main() {
@@ -229,6 +278,7 @@ int main() {
     reports();
     watching();
     largeFeed();
+    testUiTree();
     environments();
     return nl::test::finish("gui");
 }

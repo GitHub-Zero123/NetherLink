@@ -55,7 +55,7 @@ namespace nl::gui {
     Workspace load(const std::filesystem::path& file) {
         if (!std::filesystem::exists(file)) return {};
         auto ws = Json::parse(std::ifstream(file, std::ios::binary)).get<Workspace>();
-        if (ws.sidebar == 222 || ws.sidebar == 272) ws.sidebar = Workspace{}.sidebar; // earlier, narrower defaults
+        if (ws.sidebar == 222 || ws.sidebar == 272 || ws.sidebar == 304) ws.sidebar = Workspace{}.sidebar; // earlier defaults
         ws.validate();
         return ws;
     }

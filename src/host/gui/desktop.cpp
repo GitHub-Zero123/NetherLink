@@ -35,6 +35,27 @@ namespace nl::gui {
                 if (!e->GetId().empty()) return e->GetId();
             return {};
         }
+        // Keeps the end of a long path, which is what tells folders apart. The budget is in
+        // Latin character widths; CJK characters take two.
+        std::string pathTail(std::string path, std::size_t budget) {
+            std::replace(path.begin(), path.end(), '\\', '/');
+            while (path.size() > 1 && path.back() == '/') path.pop_back();
+            auto width = [](std::string_view s) {
+                std::size_t n = 0;
+                for (const unsigned char ch : s)
+                    if ((ch & 192) != 128) n += ch >= 0xE0 ? 2 : 1;
+                return n;
+            };
+            if (width(path) <= budget) return path;
+            auto start = path.find_last_of('/');
+            if (start == std::string::npos) return path;
+            for (auto at = start; at > 0;) {
+                at = path.find_last_of('/', at - 1);
+                if (at == std::string::npos || width(std::string_view(path).substr(at)) + 1 > budget) break;
+                start = at;
+            }
+            return "…" + path.substr(start);
+        }
         std::string lower(std::string s) {
             for (auto& ch : s)
                 if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
@@ -49,7 +70,6 @@ namespace nl::gui {
             "applyModules",
             "run",
             "inspectTree",
-            "more",
             "find",
             "observe",
             "inspect",
@@ -121,12 +141,12 @@ namespace nl::gui {
         theme();
         environments();
         switchPage(0);
-        for (auto type : {"click", "change", "scroll"}) context_.AddEventListener(type, this, true);
+        for (auto type : {"click", "change", "scroll", "mousemove", "mousescroll"}) context_.AddEventListener(type, this, true);
     }
     Desktop::~Desktop() {
         platform_.stopTimer(Timer::Live);
         platform_.stopTimer(Timer::Progress);
-        for (auto type : {"click", "change", "scroll"}) context_.RemoveEventListener(type, this, true);
+        for (auto type : {"click", "change", "scroll", "mousemove", "mousescroll"}) context_.RemoveEventListener(type, this, true);
     }
     Rml::Element* Desktop::el(const std::string& id) const {
         auto* e = doc_.GetElementById(id);
@@ -159,6 +179,7 @@ namespace nl::gui {
         rawOutput_  = raw;
         showRaw_    = false;
         text("resultTitle", "  " + title);
+        taskShown_ = false;
         renderOutput();
         show("results", true);
     }
@@ -173,20 +194,24 @@ namespace nl::gui {
     void Desktop::taskBusy(bool busy) {
         for (auto id : kCommandButtons) el(id)->SetClass("off", busy);
     }
-    void Desktop::beginTask(const std::string& title, const std::string& stage) {
-        task_ = {title, "", "", true, Rml::GetSystemInterface()->GetElapsedTime()};
+    // A quiet task is a read whose result shows up on the page itself; the bar only appears
+    // if it fails.
+    void Desktop::beginTask(const std::string& title, const std::string& stage, bool quiet) {
+        task_      = {title, "", "", true, quiet, Rml::GetSystemInterface()->GetElapsedTime()};
+        dismissAt_ = 0;
         for (auto state : {"done", "warn", "failed"}) el("task")->SetClass(state, false);
         text("taskTitle", title);
         text("taskSummary", stage);
         text("taskTime", "");
         show("taskDetail", false);
+        show("taskLogs", false);
         show("taskClose", false);
-        show("taskTrack", true);
-        show("task", true);
+        show("taskTrack", !quiet);
+        show("task", !quiet);
         show("results", false);
         notice("");
         taskBusy(true);
-        if (visible_) platform_.startTimer(Timer::Progress, 40);
+        if (visible_ && !quiet) platform_.startTimer(Timer::Progress, 40);
     }
     void Desktop::finishTask(const Report& report, const std::string& raw) {
         platform_.stopTimer(Timer::Progress);
@@ -205,9 +230,25 @@ namespace nl::gui {
         show("taskTrack", false);
         show("taskDetail", !report.detail.empty() || !raw.empty());
         show("taskClose", true);
-        show("task", true);
+        const bool done = report.state == Report::State::Done && !report.open;
+        show("task", !(task_.quiet && done));
         taskBusy(false);
-        if (report.open) output(task_.title, report.detail, raw);
+        show("taskLogs", page_ != 0);
+        if (report.open) {
+            output(task_.title, report.detail, raw);
+            taskShown_ = true;
+        }
+        if (done && !task_.quiet) {
+            dismissAt_ = Rml::GetSystemInterface()->GetElapsedTime() + 6;
+            if (visible_) platform_.startTimer(Timer::Progress, 500);
+        }
+    }
+    void Desktop::dismissTask() {
+        if (dismissAt_ <= 0 || task_.running || Rml::GetSystemInterface()->GetElapsedTime() < dismissAt_) return;
+        dismissAt_ = 0;
+        platform_.stopTimer(Timer::Progress);
+        // Someone reading the detail keeps the bar.
+        if (!(taskShown_ && !el("results")->IsClassSet("hidden"))) show("task", false);
     }
     bool Desktop::confirm(const std::string& q) {
         // The modal loop may deliver a device snapshot while the user decides.
@@ -232,7 +273,7 @@ namespace nl::gui {
         show("sidebar", !workspace_.collapsed);
         show("divider", !workspace_.collapsed);
         el("shell")->SetClass("right", workspace_.right);
-        el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 260, 420)) + "dp");
+        el("sidebar")->SetProperty("width", std::to_string(std::clamp(workspace_.sidebar, 232, 420)) + "dp");
     }
     // The project list: every project is one click away and carries its own Mod paths.
     void Desktop::environments() {
@@ -242,6 +283,8 @@ namespace nl::gui {
         show("new", env != nullptr);
         show("sync", env != nullptr);
         show("envTiles", env != nullptr);
+        show("targetLine", env != nullptr);
+        text("targetName", env ? env->name : "");
         show("moduleBox", false);
         text("syncLabel", env && env->reload == "none" ? "同步 Mod" : "同步并重载");
         std::string list;
@@ -250,10 +293,13 @@ namespace nl::gui {
             const bool  active  = i == workspace_.selected;
             list += std::string("<div class='project") + (active ? " active" : "")
                   + "'><div class='line'><button class='pick' id='env" + std::to_string(i)
-                  + "'><div class='name ellipsis'>" + esc(project.name) + "</div><div class='world ellipsis'>"
-                  + esc(project.world) + "</div></button>"
-                  + (active ? "<button class='plain' id='edit'>编辑</button>" : "") + "</div>";
+                  + "'><div class='id'><div class='name ellipsis'>" + esc(project.name)
+                  + "</div><div class='world ellipsis'>" + esc(project.world)
+                  // The save the phone has open, whichever project is picked.
+                  + (project.world == world() ? "<span class='live'> · 运行中</span>" : "") + "</div></div></button>"
+                  + (active ? "<button class='plain' id='edit'><img class='glyph' sprite='edit'/></button>" : "") + "</div>";
             if (active) {
+                const auto budget = static_cast<std::size_t>((std::clamp(workspace_.sidebar, 232, 420) - 48) / 7.5);
                 for (std::size_t j = 0; j < project.dirs.size(); ++j) {
                     const auto& dir = project.dirs[j];
                     // The folder name is what tells packs apart.
@@ -261,9 +307,10 @@ namespace nl::gui {
                     while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) path.pop_back();
                     const auto slash = path.find_last_of("/\\");
                     const auto leaf  = slash == std::string::npos ? path : path.substr(slash + 1);
-                    list += "<div class='mod'><div class='text'><div class='leaf ellipsis'>" + esc(leaf)
-                          + "</div><div class='full'>" + esc(dir.path) + "</div></div><button class='switch"
-                          + (dir.enabled ? " on" : "") + "' id='mod" + std::to_string(j) + "'><div></div></button></div>";
+                    list += "<div class='mod'><div class='top'><div class='leaf ellipsis'>" + esc(leaf)
+                          + "</div><button class='switch" + (dir.enabled ? " on" : "") + "' id='mod"
+                          + std::to_string(j) + "'><div></div></button></div><div class='full ellipsis'>"
+                          + esc(pathTail(dir.path, budget)) + "</div></div>";
                 }
                 if (project.dirs.empty()) list += "<div class='dim'>没有 Mod 路径，同步时只启动存档。</div>";
             }
@@ -339,6 +386,7 @@ namespace nl::gui {
         show("worldsSummary", n == 5);
         show("results", false);
         closeRecord();
+        if (n == 1) treeDirty_ = propsDirty_ = true;
         if (n == 3) stats();
         if (n == 5) {
             renderWorlds();
@@ -406,8 +454,8 @@ namespace nl::gui {
             setting_ = false;
             filter();
             unseen_ = 0;
-            live_   = false;
         }
+        environments(); // which project is running follows the device
         el("devices")->SetClass("online", !target().empty());
         std::string name = "选择设备";
         for (const auto& d : devices_)
@@ -415,17 +463,11 @@ namespace nl::gui {
         text("deviceName", name);
         pendingSync_.clear();
         if (!queued_.empty()) finishTask({Report::State::Warn, "设备已切换，操作未执行"});
-        screen_.clear();
-        selectedPath_.clear();
-        treeArgs_.clear();
-        next_   = -1;
         worlds_ = Json::array();
         picked_.clear();
         renderWorlds();
-        replacePreview({});
-        el("controls")->SetInnerRML("");
-        text("nodeInfo", "未读取");
-        if (target().empty()) live_ = false;
+        resetInspector();
+        live_ = wantLive_ && !target().empty();
         schedule();
         show("results", false);
         if (!target().empty()) {
@@ -467,6 +509,7 @@ namespace nl::gui {
         visible_ = showWindow;
         if (!showWindow) platform_.stopTimer(Timer::Progress);
         else if (task_.running) platform_.startTimer(Timer::Progress, 40);
+        else if (dismissAt_ > 0) platform_.startTimer(Timer::Progress, 500);
         if (showWindow && page_ == 0 && pull_) readLogs();
         schedule();
     }
@@ -591,7 +634,9 @@ namespace nl::gui {
             notice("");
         } else {
             if (task_.running) throw std::runtime_error("上一个操作还在执行");
-            beginTask(taskTitle(args), "执行中…");
+            const bool tree = args.front() == "ui";
+            beginTask(taskTitle(args), "执行中…", tree);
+            if (tree) text("nodeInfo", "读取中…");
             send(std::move(args));
         }
         schedule();
@@ -660,39 +705,6 @@ namespace nl::gui {
         Rml::ReleaseTexture("?device");
         preview_ = std::move(next);
     }
-    void Desktop::inspect(const Json& data) {
-        controls_ = data.at("controls");
-        screen_   = str(data, "screen");
-        selectedPath_.clear();
-        next_ = data.contains("next") && data["next"].is_number_integer() ? data["next"].get<int>() : -1;
-        std::string list, boxes = preview_.rgba.empty()
-                                    ? ""
-                                    : "<img src='?device' style='position:absolute;width:100%;height:100%;'/>";
-        auto        canvas = data.value("canvas", Json::array());
-        double      w      = canvas.size() == 2 ? canvas[0].get<double>() : 0,
-                    h      = canvas.size() == 2 ? canvas[1].get<double>() : 0;
-        auto        pct    = [](double v) { return std::to_string(std::clamp(v, 0., 100.)) + "%;"; };
-        std::size_t i      = 0;
-        for (auto& c : controls_) {
-            const auto n = std::to_string(i++);
-            auto       t = str(c, "text");
-            list += "<button class='plain' id='node" + n + "'>" + esc(t.empty() ? str(c, "path") : t) + "</button>";
-            if (w > 0 && h > 0 && c.contains("box") && c["box"].size() == 4) {
-                const auto& b = c["box"];
-                boxes += "<div id='box" + n + "' class='node' style='left:" + pct(100 * b[0].get<double>() / w)
-                       + "top:" + pct(100 * b[1].get<double>() / h) + "width:" + pct(100 * b[2].get<double>() / w)
-                       + "height:" + pct(100 * b[3].get<double>() / h) + "'></div>";
-            }
-        }
-        el("controls")->SetInnerRML(list);
-        aspect_ = !preview_.rgba.empty() && preview_.height ? double(preview_.width) / preview_.height
-                : w > 0 && h > 0                            ? w / h
-                                                            : 0;
-        el("canvas")->SetInnerRML("<div id='stage'>" + boxes + "</div>");
-        text("nodeInfo", screen_ + "  /  " + std::to_string(i) + " 个控件");
-        show("more", next_ >= 0);
-        show("results", false);
-    }
     void Desktop::result(Reply r) {
         const bool worlds  = r.command == "world";
         const bool listing = worlds
@@ -701,9 +713,20 @@ namespace nl::gui {
         const bool quiet   = quietCommand(r.command) || listing;
         // Whatever a deletion managed to do, the list on screen is out of date.
         if (worlds && !listing) worldsStale_ = true;
+        // A further page of the control tree was fetched in the background.
+        const bool page = r.command == "ui" && std::exchange(pageInFlight_, false);
+        const bool drop = page && std::exchange(dropPage_, false);
         if (!r.device.empty() && r.device != device_) {
             pendingSync_.clear();
-            if (!quiet) finishTask({Report::State::Warn, "设备已切换，未显示原设备的结果"});
+            if (!quiet && !page) finishTask({Report::State::Warn, "设备已切换，未显示原设备的结果"});
+            return;
+        }
+        if (page) {
+            if (!drop) {
+                if (r.code == 0) inspect(r.payload.at("data"), true);
+                else notice(describe(r.command, r.code, r.payload).summary);
+                treeHeader();
+            }
             return;
         }
         if (r.command != "logs") {
@@ -746,16 +769,27 @@ namespace nl::gui {
             return;
         }
         pendingSync_.clear();
+        if (r.command == "ui" && r.code != 0) {
+            text("propStatus", "");
+            treeHeader();
+        }
         if (r.code == 0) {
             const auto& data = r.payload.at("data");
             if (r.command == "ui" && data.contains("controls")) {
                 replacePreview(std::move(r.preview));
-                inspect(data);
+                inspect(data, false);
+            } else if (r.command == "ui" && data.contains("control")) {
+                refreshControl(data.at("control"));
+                treeHeader();
             } else if (r.command == "shot" && !r.preview.rgba.empty()) {
                 replacePreview(std::move(r.preview));
                 switchPage(1);
-                inspect(Json{{"controls", Json::array()}, {"screen", "截图"}});
+                treeArgs_.clear();
+                inspect(Json{{"controls", Json::array()}, {"screen", "截图"}}, false);
                 text("nodeInfo", str(data, "path"));
+            } else if (r.command == "ui") {
+                text("propStatus", describe(r.command, r.code, r.payload).summary);
+                treeHeader();
             }
         }
         finishTask(describe(r.command, r.code, r.payload), dump(r.payload));
@@ -775,6 +809,7 @@ namespace nl::gui {
             if (auto r = bridge_->result()) {
                 result(std::move(*r));
                 if (!queued_.empty() && !bridge_->busy()) send(std::exchange(queued_, {}));
+                loadPage();
                 if (pull_ && page_ == 0 && visible_ && !bridge_->busy()) readLogs();
                 if (worldsStale_ && !bridge_->busy()) loadWorlds();
                 schedule();
@@ -826,16 +861,17 @@ namespace nl::gui {
         };
 
         std::string          last = head.text, whole = head.text;
+        bool                 traced = head.text.find("Traceback") != std::string::npos;
         std::optional<Frame> frame = traceFrame(head.text);
         for (auto i = *index + 1; list.continued(i); ++i) {
             const auto& line = data.at(i);
             whole            += "\n" + line.text;
+            traced           = traced || line.text.find("Traceback (most recent call last)") != std::string::npos;
             last             = line.text;
             if (auto found = traceFrame(line.text)) frame = std::move(found); // the innermost call wins
         }
         // A traceback opens with boilerplate; the exception on its last line is what matters.
-        const bool traceback = head.text.starts_with("Traceback") && !last.empty() && last.front() != ' '
-                            && last.front() != '\t';
+        const bool traceback = traced && !last.empty() && last.front() != ' ' && last.front() != '\t';
         const auto parts  = splitLog(traceback ? last : head.text, error);
         const auto source = head.source.starts_with('#') ? std::string("游戏") : head.source;
 
@@ -1222,7 +1258,8 @@ namespace nl::gui {
                 toggleMenu("devices");
                 return;
             }
-            live_ = !live_;
+            live_     = !live_;
+            wantLive_ = live_;
             if (live_) readLogs();
             schedule();
         } else if (id == "specifyModules") {
@@ -1251,53 +1288,84 @@ namespace nl::gui {
             showRaw_ = !showRaw_;
             renderOutput();
         } else if (id == "taskDetail") {
+            if (taskShown_ && !el("results")->IsClassSet("hidden")) {
+                show("results", false);
+                return;
+            }
             output(task_.title, task_.detail, task_.raw);
+            taskShown_ = true;
             if (task_.detail.empty() && !task_.raw.empty()) {
                 showRaw_ = true;
                 renderOutput();
             }
+        } else if (id == "taskLogs") {
+            switchPage(0);
+            logs_.follow(true);
+            show("taskLogs", false);
         } else if (id == "taskClose") show("task", false);
         else if (id == "observe") request({"observe"});
-        else if (id == "inspectTree" || id == "more" || id == "find") {
-            Args args;
-            if (id == "more") {
-                if (next_ < 0 || treeArgs_.empty()) return;
-                args = treeArgs_;
-                args.insert(args.end(), {"--offset", std::to_string(next_)});
-                if (!screen_.empty()) args.insert(args.end(), {"--screen", screen_});
-            } else {
-                args = id == "find" ? Args{"ui", "find", "--text", value("needle"), "--shot"}
-                                    : Args{"ui", "tree", "--all", "--shot"};
-            }
+        else if (id == "inspectTree" || id == "find") {
+            Args args = id == "find" ? Args{"ui", "find", "--text", value("needle"), "--shot", "--limit", "100"}
+                                     : Args{"ui", "tree", "--all", "--shot", "--limit", "100"};
             request(args);
-            if (id != "more") treeArgs_ = args;
-        } else if (id.starts_with("box") || (id.starts_with("node") && id != "nodeInfo")) {
-            const auto  which = index(id.starts_with("box") ? 3 : 4);
-            const auto& item  = controls_.at(which);
-            selectedPath_     = str(item, "path");
-            for (std::size_t i = 0; i < controls_.size(); ++i) {
-                el("node" + std::to_string(i))->SetClass("active", i == which);
-                if (auto* box = doc_.GetElementById("box" + std::to_string(i))) box->SetClass("picked", i == which);
-            }
-            value("needle", selectedPath_);
-            text("nodeInfo", selectedPath_);
-            output("控件属性", dump(item));
+            // A page still on its way belongs to the old read.
+            treeArgs_ = args;
+            wantPage_ = false;
+            dropPage_ = pageInFlight_;
+        } else if (id == "more") {
+            wantPage_ = nextPage_ >= 0;
+            loadPage();
+            treeHeader();
+        } else if (id == "foldAll") {
+            // Fold everything if anything below a root shows, else open everything.
+            bool any = false;
+            for (auto i : tree_.rows()) any |= tree_.node(i).depth > 0;
+            tree_.openAll(!any);
+            treeDirty_ = true;
+        } else if (id == "boxes") {
+            outlines_ = !outlines_;
+            el("boxes")->SetClass("active", outlines_);
+            renderOutlines();
+        } else if (id.starts_with("ui:")) {
+            const auto control = static_cast<std::size_t>(std::stoul(id.substr(id.rfind(':') + 1)));
+            if (control >= tree_.size()) return;
+            if (id.starts_with("ui:fold:")) {
+                tree_.open(control, !tree_.open(control));
+                treeDirty_ = true;
+            } else selectControl(control, id.starts_with("ui:pick:"));
+        } else if (id == "copyPath") {
+            if (selected_ == UiTree::none) return;
+            Rml::GetSystemInterface()->SetClipboardText(selectedPath());
+            text("propStatus", "路径已复制");
         } else if (id == "inspect" || id == "wait" || id == "click") {
-            auto path = value("needle");
+            // Waiting also works for a control that is not on screen yet, typed by hand.
+            auto path = selectedPath();
+            if (id == "wait" && !value("needle").empty()) path = value("needle");
             if (path.empty()) throw std::runtime_error("请先选择控件");
             Args args = {"ui", id, "--path", path};
             if (!screen_.empty()) args.insert(args.end(), {"--screen", screen_});
-            if (id == "click") {
-                if (screen_.empty() || path != selectedPath_)
-                    throw std::runtime_error("请从当前控件树选择节点后再点击");
-                if (!confirm(target() + "\n点击 " + screen_ + " / " + path + "？")) return;
-            }
+            if (id == "click" && !confirm(target() + "\n点击 " + screen_ + " / " + path + "？")) return;
             request(std::move(args));
+            text("propStatus", id == "wait" ? "等待中…" : id == "click" ? "点击中…" : "刷新中…");
         }
     }
     void Desktop::ProcessEvent(Rml::Event& event) {
         if (setting_) return;
-        auto* node = event.GetTargetElement();
+        auto*      node  = event.GetTargetElement();
+        const bool click = event.GetType() == "click";
+        // The tree and the picture have no ids of their own: they are told apart by position.
+        if (page_ == 1 && (click || event.GetType() == "mousemove")
+            && pointAt(node, event.GetParameter<float>("mouse_x", 0), event.GetParameter<float>("mouse_y", 0), click))
+            return;
+        if (event.GetType() == "mousemove") return;
+        if (event.GetType() == "mousescroll") {
+            // Shift turns the wheel sideways in the control tree.
+            if (page_ == 1 && event.GetParameter<int>("shift_key", 0) && el("tree")->Contains(node)) {
+                scrollTree(event.GetParameter<float>("wheel_delta_y", 0));
+                event.StopPropagation();
+            }
+            return;
+        }
         if (event.GetType() == "scroll") {
             if (node == el("logView")) logs_.onScroll();
             if (node == el("runView")) runs_.onScroll();
@@ -1356,6 +1424,7 @@ namespace nl::gui {
                 return true;
             }
         }
+        if (page_ == 1 && context_.GetFocusElement() == el("tree") && inspectorKey(k)) return true;
         const bool command = press.command, alt = press.alt;
         if ((page_ == 0 || page_ == 4) && context_.GetFocusElement() == el(page_ == 0 ? "logView" : "runView")) {
             auto& list = page_ == 0 ? logs_ : runs_;
@@ -1401,6 +1470,7 @@ namespace nl::gui {
             if (actionId(context_.GetElementAtPoint({float(x), float(y)})) != "divider") return false;
             workspace_.sidebar = Workspace{}.sidebar;
             layout();
+            environments();
             try {
                 persist();
             } catch (const std::exception& e) {
@@ -1416,22 +1486,23 @@ namespace nl::gui {
             drag_     = id;
             dragX_    = x;
             dragY_    = y;
-            oldWidth_ = std::clamp(workspace_.sidebar, 260, 420);
+            oldWidth_ = std::clamp(workspace_.sidebar, 232, 420);
             el("divider")->SetClass("dragging", true);
             platform_.capturePointer(true);
             return true;
         }
         if (drag_.empty()) return false;
         if (event == Pointer::Move) {
-            int maxWidth = std::max(260, std::min(420, int(context_.GetDimensions().x / dpi_) - 510));
+            int maxWidth = std::max(232, std::min(420, int(context_.GetDimensions().x / dpi_) - 510));
             workspace_.sidebar =
-                std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 260, maxWidth);
+                std::clamp(oldWidth_ + int((x - dragX_) / dpi_) * (workspace_.right ? -1 : 1), 232, maxWidth);
         }
         if (event == Pointer::Up) {
             el("divider")->SetClass("dragging", false);
             drag_.clear();
             platform_.capturePointer(false);
             layout();
+            environments();
             try {
                 persist();
             } catch (const std::exception& e) {
@@ -1467,9 +1538,10 @@ namespace nl::gui {
             {"refresh", "刷新日志"},
             {"inspectTree", "读取手机上当前界面的控件"},
             {"divider", "拖动调整宽度"},
+            {"edit", "编辑项目   F4"},
             {"live", "开启或停止实时读取"},
             {"sync", "同步改动并自动重载；有删除时先确认   F5"},
-            {"python", "重载手机上的模块，不上传本地文件"},
+            {"python", "重载手机上的 Python 模块，不上传本地文件"},
             {"launch", "启动或复用当前存档，不自动同步"}
         };
         for (auto [key, label] : labels) {
@@ -1548,6 +1620,10 @@ namespace nl::gui {
             show("latest", !logs_.following());
             if (!logs_.following()) text("latest", unseen_ ? "回到最新 +" + std::to_string(unseen_) : "回到最新");
         }
+        if (!el("task")->IsClassSet("hidden")) {
+            const bool open = taskShown_ && !el("results")->IsClassSet("hidden");
+            text("taskDetail", open ? "收起详情" : "详情");
+        }
         if (task_.running) {
             const auto elapsed = std::max(0.0, Rml::GetSystemInterface()->GetElapsedTime() - task_.started);
             text("taskTime", std::to_string(int(elapsed)) + " s");
@@ -1558,25 +1634,9 @@ namespace nl::gui {
         if (page_ == 4) runs_.prepare(dpi);
         context_.Update();
         if ((page_ == 0 && logs_.sync(dpi)) || (page_ == 4 && runs_.sync(dpi))) context_.Update();
-        if (page_ == 1) fitStage();
+        if (page_ == 1) syncInspector();
+        dismissTask();
         hint();
-    }
-    // Screenshot and control boxes keep the phone's aspect ratio inside whatever space the panel has.
-    void Desktop::fitStage() {
-        auto* stage = doc_.GetElementById("stage");
-        if (!stage || aspect_ <= 0) return;
-        auto*       canvas = el("canvas");
-        const float inset  = std::round(10 * dpi_); // keeps the picture inside the rounded card
-        const float cw = canvas->GetClientWidth() - 2 * inset, ch = canvas->GetClientHeight() - 2 * inset;
-        if (cw <= 0 || ch <= 0) return;
-        const float w = std::floor(std::min(cw, float(ch * aspect_))), h = std::floor(float(w / aspect_));
-        if (std::abs(stage->GetOffsetWidth() - w) < 1 && std::abs(stage->GetOffsetHeight() - h) < 1) return;
-        auto px = [](float n) { return std::to_string(int(n)) + "px"; };
-        stage->SetProperty("width", px(w));
-        stage->SetProperty("height", px(h));
-        stage->SetProperty("left", px(inset + (cw - w) / 2));
-        stage->SetProperty("top", px(inset + (ch - h) / 2));
-        context_.Update();
     }
     void Desktop::stress() {
         workspace_.environments = {

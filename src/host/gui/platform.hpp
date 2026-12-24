@@ -15,6 +15,8 @@ namespace nl::gui {
         Tab,
         Up,
         Down,
+        Left,
+        Right,
         Home,
         End,
         F4,

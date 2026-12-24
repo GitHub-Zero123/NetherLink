@@ -90,11 +90,20 @@ renderer_replace("RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, \"failed to vkQueuePr
     "m_image_index = failedFrame;")
 renderer_replace("m_memory_pool.Initialize(kVideoMemoryForAllocation," "m_memory_pool.Initialize(4 * kVideoMemoryForAllocation,")
 # The sample renders with one sample per pixel, which leaves every rounded corner
-# jagged. Render into a 4x target (guaranteed by the spec) and resolve on present.
+# jagged. Render into a multisample target (the host picks 2x or 4x, both guaranteed
+# by the spec) and resolve on present.
+set(samples "static_cast<VkSampleCountFlagBits>(nlVulkanSamples)")
 renderer_replace("info_multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;"
-    "info_multisample.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;")
+    "info_multisample.rasterizationSamples = ${samples};")
 renderer_replace("VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;"
-    "VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; info.samples = VK_SAMPLE_COUNT_4_BIT;")
+    "VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; info.samples = ${samples};")
+# Only the stencil is used (the depth test is off), so prefer a buffer without depth.
+renderer_replace("Rml::Array<VkFormat, 5> formats = {VK_FORMAT_D32_SFLOAT_S8_UINT,"
+    "Rml::Array<VkFormat, 6> formats = {VK_FORMAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,")
+renderer_replace("info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;"
+    "info.subresourceRange.aspectMask = info.format == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;")
+renderer_replace("clear_attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;"
+    "clear_attachment.aspectMask = Get_SupportedDepthFormat() == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;")
 renderer_replace("Create_DepthStencilImageViews();" "Create_DepthStencilImageViews(); CreateMultisampleTarget(m_p_device, m_p_allocator, m_swapchain_format.format, m_width, m_height);")
 renderer_replace("Rml::Array<VkImageView, 2> attachments;" "Rml::Array<VkImageView, 3> attachments;")
 renderer_replace("attachments[0] = p_view;" "attachments[0] = multisample.view; attachments[2] = p_view;")
@@ -106,13 +115,13 @@ renderer_replace("attachments[1].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTI
 attachments[1].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     attachments[2] = attachments[0];
     attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachments[0].samples = VK_SAMPLE_COUNT_4_BIT;
+    attachments[0].samples = static_cast<VkSampleCountFlagBits>(nlVulkanSamples);
     attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    attachments[1].samples = VK_SAMPLE_COUNT_4_BIT;
+    attachments[1].samples = static_cast<VkSampleCountFlagBits>(nlVulkanSamples);
     const VkAttachmentReference resolve{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};]=])
 renderer_replace("subpass.pResolveAttachments = nullptr;" "subpass.pResolveAttachments = &resolve;")
 # Declared where the call sites are member functions of the renderer.
 string(REPLACE "void RenderInterface_VK::CreateSwapchainFrameBuffers("
     "#include \"multisample.inl\"\nvoid RenderInterface_VK::CreateSwapchainFrameBuffers(" renderer "${renderer}")
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp" CONTENT "#include <stdexcept>\n${renderer}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/renderer.cpp" CONTENT "#include <stdexcept>\nint nlVulkanSamples = 4;\n${renderer}")
