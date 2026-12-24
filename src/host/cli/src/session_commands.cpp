@@ -25,6 +25,7 @@
 #include <iostream>
 #include <iterator>
 #include <regex>
+#include <set>
 #include <sstream>
 
 namespace nl::cli {
@@ -823,7 +824,7 @@ Result<CommandOutcome> runStatus(const ParsedArgs& args, Context& context) {
     outcome.data["timeline"]  = std::move(events);
     outcome.data["runtime"]   = state.value("runtime", json(nullptr));
     outcome.data["readiness"] = state.value("readiness", json(nullptr));
-    outcome.data["state_at"]  = response.result.value("state_at", 0);
+    outcome.data["state_at"]  = response.result.value("state_at", std::int64_t{0}); // unix milliseconds
     return outcome;
 }
 
@@ -1234,8 +1235,19 @@ Result<CommandOutcome> runTest(const ParsedArgs& args, Context& context) {
         }
         // 同步的测试直接 print 到执行结果的 stdout
         std::istringstream stdoutLines(executed.result.value("stdout", ""));
+        // A current app also writes what was printed to the game log; those result lines must not count twice.
+        std::multiset<std::string> printed;
+        const auto                 result = [](std::string line) {
+            const auto at = line.find(kTestMarker);
+            line.erase(0, at == std::string::npos ? line.size() : at);
+            line.erase(line.find_last_not_of(" \r\n\t") + 1);
+            return line;
+        };
         for (std::string line; std::getline(stdoutLines, line);) {
             run.parse(line, until);
+            if (executed.result.value("echoed", false) && line.find(kTestMarker) != std::string::npos) {
+                printed.insert(result(line));
+            }
         }
         run.exception = executed.result.value("exception", json());
 
@@ -1260,9 +1272,15 @@ Result<CommandOutcome> runTest(const ParsedArgs& args, Context& context) {
                 }
                 const auto lines = page.result.value("lines", json::array());
                 for (const auto& line : lines) {
-                    if (line.value("seq", std::uint64_t{0}) <= end) {
-                        run.parse(line.value("text", ""), until);
+                    if (line.value("seq", std::uint64_t{0}) > end) {
+                        continue;
                     }
+                    const auto text = line.value("text", "");
+                    if (const auto echo = printed.find(result(text)); echo != printed.end()) {
+                        printed.erase(echo);
+                        continue;
+                    }
+                    run.parse(text, until);
                 }
                 const auto next = page.result.value("next", position);
                 if (lines.empty() || next <= position) {
@@ -1451,8 +1469,10 @@ void humanWorld(const json& data, std::ostream& out) {
                 << "  packs: " << world.value("behavior_packs", json::array()).size() << " behavior, "
                 << world.value("resource_packs", json::array()).size() << " resource";
             // 旧版 APK 不报告大小和时间
-            if (const auto bytes = world.value("size_bytes", std::uintmax_t{0}); bytes > 0) {
+            if (const auto bytes = world.value("size_bytes", std::uintmax_t{0}); bytes >= 1024 * 1024) {
                 out << "  " << (bytes + 512 * 1024) / (1024 * 1024) << " MB";
+            } else if (bytes > 0) {
+                out << "  <1 MB";
             }
             if (const auto played = world.value("last_played", std::int64_t{0}); played > 0) {
                 const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -51,6 +51,7 @@ nlk stop --json                                             # 结束游戏
   如果当前运行环境会在命令结束时终止后台子进程（例如禁止脱离的 Windows Job Object），`nlk` 会返回退出码 3 而不是打开即关的配对窗口：先以后台常驻方式拉起 `nlk daemon run` 再 `nlk pair`，或运行 `nlk pair --wait`（USB 用 `nlk pair --usb --wait`）保持配对窗口直到连接完成。
   手机重启后默认请用户打开一次 NetherLink，已配对设备会自动重连。开机自动连接是可选设置，不是调试前提。
 - **`exec` 的结果**：`data.value`（表达式的值，或语句里赋给 `_result` 的值）、`data.stdout`、`data.exception`（含 traceback）分开给出。
+  打印的内容和异常堆栈同时写进游戏日志，之后读 `nlk logs` 会再看到一次。
   代码抛异常时外层仍是 `ok:true`，退出码 6；游戏没运行时退出码 4，按 `error.then` 先 `nlk launch --reuse`。
 - **日志**：先用 `--regex` 命中、`--exclude` 剔除噪声，也可用 `--grep` 匹配字面量。多个条件须同时满足，排除优先。
   `--limit` 是过滤前扫描条数（默认 200，最多 2000）。即使没有命中，也用 `data.next` 作为下次的 `--since`，避免重复读取。

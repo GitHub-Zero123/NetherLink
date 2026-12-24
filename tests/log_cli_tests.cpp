@@ -154,9 +154,52 @@ void testRemoveWorlds() {
     io.call([&] { link->stop(); return 0; });
     io.stop();
 }
+
+// 同步打印的结果行也会出现在游戏日志里：只算一次。
+void testEchoedResults() {
+    nl::test::DaemonFixture daemon(NETHERLINK_VERSION);
+    nl::test::IoThread io;
+    auto registry = nl::link::makeDefaultTransportRegistry(io.io());
+    auto methods = std::make_shared<nl::link::RpcMethodTable>();
+    const std::string sync = R"([NL_TEST] {"case":"sync","ok":true})";
+    (*methods)["agent.status"] = [](const json&, const nl::link::RpcReply& reply) { reply(json::object()); };
+    (*methods)["game.exec"] = [&](const json&, const nl::link::RpcReply& reply) {
+        reply(json{{"stdout", sync + "\n"}, {"exception", nullptr}, {"echoed", true}});
+    };
+    (*methods)["logs"] = [&](const json& params, const nl::link::RpcReply& reply) {
+        json lines = json::array();
+        if (!params.contains("tail")) {
+            const std::vector<std::string> texts{sync, R"([NL_TEST] {"case":"later","ok":true})", R"([NL_TEST] {"done":true})"};
+            for (std::size_t seq = params.value("after", std::size_t{0}); seq < texts.size(); ++seq) {
+                lines.push_back({{"seq", seq + 1}, {"text", texts[seq]}});
+            }
+        }
+        reply(json{{"lines", lines}, {"next", params.contains("tail") ? 0 : 3}, {"last_seq", params.contains("tail") ? 0 : 3},
+                   {"connected", true}});
+    };
+    nl::agent::PcLinkOptions options;
+    options.endpoints = {daemon.endpoint};
+    options.token = "phone-token";
+    options.deviceId = "phone0000000000001";
+    options.deviceName = "Test Phone";
+    auto link = nl::agent::PcLink::create(io.io(), registry, options, methods);
+    io.call([&] { link->start(); return 0; });
+    CHECK(daemon.call("device.wait", {{"state", "device"}, {"timeout_ms", 5000}}).ok);
+    const nl::cli::Environment env{[&](std::string_view name) -> std::optional<std::string> {
+        const auto path = daemon.home.u8string();
+        return name == "NLK_HOME" ? std::optional(std::string(path.begin(), path.end())) : std::nullopt;
+    }};
+    std::ostringstream out, err;
+    CHECK(nl::cli::run(std::vector<std::string>{"test", "--json", "-c", "x"}, out, err, env) == 0);
+    const auto summary = json::parse(out.str())["data"]["summary"];
+    CHECK(summary["passed"] == 2 && summary["failed"] == 0);
+    io.call([&] { link->stop(); return 0; });
+    io.stop();
+}
 } // namespace
 
 int main() {
+    testEchoedResults();
     testRemoveWorlds();
     testLogs();
     return nl::test::finish("log_cli_tests");

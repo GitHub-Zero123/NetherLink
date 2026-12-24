@@ -104,12 +104,18 @@ def _compile(code, mode, filename):
 
 class _Capture(object):
     def __init__(self, outer=None):
-        self.outer = outer  # 被捕获之前的流：测试结果要绕过捕获直接进游戏日志
+        self.outer = outer  # 被捕获之前的流（游戏日志）：捕获的同时照样写给它
         self.parts = []
         self.size = 0
         self.truncated = False
 
     def write(self, text):
+        # 输出既随结果返回给调用方，也照常进游戏日志，在工作台和 nlk logs 里看得到
+        if self.outer is not None and self.size < _MAX_CAPTURE:
+            try:
+                self.outer.write(text)
+            except Exception:
+                pass
         if not isinstance(text, _TEXT):
             text = str(text).decode('utf-8', 'replace')
         if self.size >= _MAX_CAPTURE:
@@ -154,6 +160,10 @@ def _execute(code, namespace, side, request_id):
             'message': _safe_repr(error.args[0]) if len(getattr(error, 'args', ())) == 1 else _safe_repr(error),
             'traceback': traceback.format_exc(),
         }
+        try:
+            previous[1].write(traceback.format_exc())
+        except Exception:
+            pass
     finally:
         sys.stdout, sys.stderr = previous
     return {
@@ -164,6 +174,7 @@ def _execute(code, namespace, side, request_id):
         'type': _type_name(value),
         'stdout': stdout.value(),
         'stderr': stderr.value(),
+        'echoed': True,  # stdout 里的内容也写进了游戏日志，读日志的一方据此去重
         'output_truncated': stdout.truncated or stderr.truncated,
         'exception': exception,
         'duration_ms': int((time.time() - started) * 1000),
