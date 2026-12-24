@@ -48,9 +48,8 @@ renderer_replace("m_swapchain_images.resize(count);" [=[
     }
     m_swapchain_images.resize(count);]=])
 
-# Unlike the sample loop, the desktop may not draw again until the next input.
-# Keep the previous swapchain alive until its replacement exists, and let the
-# host retry a missed frame instead of sleeping on an unpresented swapchain.
+# Unlike the sample loop, the desktop may not draw again until the next input, so
+# let the host retry a missed frame instead of sleeping on an unpresented swapchain.
 string(FIND "${renderer}" "void RenderInterface_VK::SetViewport(" begin_viewport)
 string(FIND "${renderer}" "bool RenderInterface_VK::Initialize(" end_viewport)
 if(begin_viewport LESS 0 OR end_viewport LESS_EQUAL begin_viewport)
@@ -59,7 +58,6 @@ endif()
 string(SUBSTRING "${renderer}" 0 ${begin_viewport} before_viewport)
 string(SUBSTRING "${renderer}" ${end_viewport} -1 after_viewport)
 set(renderer "${before_viewport}#include \"swapchain.inl\"\n${after_viewport}")
-renderer_replace("info.oldSwapchain = nullptr;" "info.oldSwapchain = m_p_swapchain;")
 renderer_replace("VkResult status = vkCreateSwapchainKHR(m_p_device, &info, nullptr, &m_p_swapchain);" [=[
     VkSwapchainKHR next = VK_NULL_HANDLE;
     VkResult status = vkCreateSwapchainKHR(m_p_device, &info, nullptr, &next);
@@ -89,6 +87,11 @@ renderer_replace("RecreateSwapchain();" "if (status == VK_ERROR_OUT_OF_DATE_KHR)
 renderer_replace("RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, \"failed to vkQueuePresentKHR\");"
     "m_image_index = failedFrame;")
 renderer_replace("m_memory_pool.Initialize(kVideoMemoryForAllocation," "m_memory_pool.Initialize(4 * kVideoMemoryForAllocation,")
+# The allocator reserves 32 MB and then doubles for every block, and on integrated GPUs that
+# is process memory. With small blocks the window-sized images get allocations of their own,
+# which a resize returns at once.
+renderer_replace("info.pVulkanFunctions = &vulkanFunctions;"
+    "info.pVulkanFunctions = &vulkanFunctions; info.preferredLargeHeapBlockSize = 16 * 1024 * 1024;")
 # The sample renders with one sample per pixel, which leaves every rounded corner
 # jagged. Render into a multisample target (the host picks 2x or 4x, both guaranteed
 # by the spec) and resolve on present.

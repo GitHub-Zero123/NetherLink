@@ -26,11 +26,15 @@ void RenderInterface_VK::SetViewport(int width, int height) {
     if (old && vkDeviceWaitIdle(m_p_device) != VK_SUCCESS)
         throw std::runtime_error("Vulkan device unavailable during resize");
 
-    Initialize_Swapchain(extent);
+    // Destroy before creating. Handing the old chain over as oldSwapchain keeps its images
+    // alive inside some drivers (Intel), which grew the process by hundreds of MB after a
+    // few maximizes. The host draws right after this, so the gap is one frame at most.
     if (old) {
         DestroySwapchainFrameBuffers();
         vkDestroySwapchainKHR(m_p_device, old, nullptr);
+        m_p_swapchain = VK_NULL_HANDLE;
     }
+    Initialize_Swapchain(extent);
     if (m_p_render_pass && format != m_swapchain_format.format) {
         Destroy_Pipelines();
         DestroyRenderPass();
