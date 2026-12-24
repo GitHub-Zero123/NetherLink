@@ -66,55 +66,35 @@ bool resolveDark(const Theme theme) {
     return theme == Theme::dark || (theme == Theme::system && !systemUsesLightTheme());
 }
 
+// 配色与桌面工作台一致（src/host/gui/desktop.rml 里的同名变量）：中性灰底上叠圆角卡片，
+// 一个固定的蓝色主色，颜色只表示状态。
 struct Palette {
-    D2D1_COLOR_F background;
-    D2D1_COLOR_F text;
-    D2D1_COLOR_F secondary;
-    D2D1_COLOR_F tile;
-    D2D1_COLOR_F tileBorder;
-    D2D1_COLOR_F hover;
-    D2D1_COLOR_F accent;   // 系统主题色
-    D2D1_COLOR_F onAccent; // 主题色上的文字
-    D2D1_COLOR_F success;
-    D2D1_COLOR_F warning;
-    D2D1_COLOR_F shadow;
+    D2D1_COLOR_F background; // 窗口底 --bg
+    D2D1_COLOR_F card;       // 主卡片 --card
+    D2D1_COLOR_F inset;      // 卡片里的浅块 --in
+    D2D1_COLOR_F hover;      // --hov
+    D2D1_COLOR_F text;       // --t1
+    D2D1_COLOR_F secondary;  // --t3
+    D2D1_COLOR_F accent;     // --act
+    D2D1_COLOR_F accentHover;
+    D2D1_COLOR_F success;    // --grn
+    D2D1_COLOR_F warning;    // --amb
 };
 
-D2D1_COLOR_F mix(const D2D1_COLOR_F a, const D2D1_COLOR_F b, const float t) {
-    return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0F);
-}
-
-// 读取 Windows 的主题色（设置 → 个性化 → 颜色），读不到时用 Windows 11 默认的蓝色。
-std::optional<D2D1_COLOR_F> systemAccent() {
-    DWORD value = 0;
-    DWORD size  = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", RRF_RT_REG_DWORD,
-                     nullptr, &value, &size) != ERROR_SUCCESS) {
-        return std::nullopt;
-    }
-    // 存储格式为 0xAABBGGRR
-    const auto channel = [value](const int shift) { return static_cast<float>((value >> shift) & 0xFFU) / 255.0F; };
-    return D2D1::ColorF(channel(0), channel(8), channel(16), 1.0F);
-}
-
-// 配色参照 Windows 11 原生控件：中性灰底，强调色只用系统主题色，不用渐变和光晕。
 Palette makePalette(const bool dark) {
-    const auto accent = systemAccent();
     if (dark) {
-        // 深色模式下 Windows 使用主题色的浅色变体，文字用深色
-        const auto base = accent.value_or(rgb(0x0067C0));
-        return {rgb(0x202020), rgb(0xFFFFFF), rgb(0x9D9D9D), rgb(0x2B2B2B), rgb(0x3B3B3B), rgb(0xFFFFFF, 0.06F),
-                mix(base, rgb(0xFFFFFF), 0.45F), rgb(0x000000), rgb(0x6CCB5F), rgb(0xFCE100), rgb(0x000000, 0.30F)};
+        return {rgb(0x0E0E0F), rgb(0x1B1B1D), rgb(0x27272A), rgb(0x313135), rgb(0xF6F6F7),
+                rgb(0x9C9CA3), rgb(0x2A63F0), rgb(0x1F55DA), rgb(0x5CCB84), rgb(0xF0BE62)};
     }
-    const auto base = accent.value_or(rgb(0x0067C0));
-    return {rgb(0xF3F3F3), rgb(0x1B1B1B), rgb(0x5F5F5F), rgb(0xFFFFFF), rgb(0xE0E0E0), rgb(0x000000, 0.04F),
-            mix(base, rgb(0x000000), 0.10F), rgb(0xFFFFFF), rgb(0x0F7B0F), rgb(0x9D5D00), rgb(0x000000, 0.05F)};
+    return {rgb(0xE8E8EB), rgb(0xFFFFFF), rgb(0xF2F2F4), rgb(0xE6E6E9), rgb(0x161618),
+            rgb(0x65656B), rgb(0x2A63F0), rgb(0x1F55DA), rgb(0x23834A), rgb(0x865600)};
 }
 
-// 布局常量（DIP）
-const D2D1_RECT_F kCloseButton  = D2D1::RectF(kWidth - 48.0F, 14.0F, kWidth - 16.0F, 46.0F);
-const D2D1_RECT_F kQrCard       = D2D1::RectF((kWidth - 236.0F) / 2, 132.0F, (kWidth + 236.0F) / 2, 368.0F);
-const D2D1_RECT_F kActionButton = D2D1::RectF((kWidth - 168.0F) / 2, 566.0F, (kWidth + 168.0F) / 2, 604.0F);
+// 布局常量（DIP）：标题栏在窗口底色上，下面一张主卡片。
+const D2D1_RECT_F kCloseButton  = D2D1::RectF(kWidth - 46.0F, 12.0F, kWidth - 14.0F, 44.0F);
+const D2D1_RECT_F kCard         = D2D1::RectF(12.0F, 56.0F, kWidth - 12.0F, kHeight - 12.0F);
+const D2D1_RECT_F kQrCard       = D2D1::RectF((kWidth - 224.0F) / 2, 150.0F, (kWidth + 224.0F) / 2, 374.0F);
+const D2D1_RECT_F kActionButton = D2D1::RectF(32.0F, 556.0F, kWidth - 32.0F, 596.0F);
 
 enum class Hit { none, close, action, caption };
 
@@ -126,26 +106,25 @@ Hit hitTest(const float x, const float y) {
     if (inside(kActionButton)) {
         return Hit::action;
     }
-    return y < 120.0F ? Hit::caption : Hit::none;
+    return y < 140.0F ? Hit::caption : Hit::none;
 }
 
 // 绘制所需的全部设备无关资源
 struct TextStyles {
-    ComPtr<IDWriteTextFormat> title;
     ComPtr<IDWriteTextFormat> brand;
+    ComPtr<IDWriteTextFormat> title;
     ComPtr<IDWriteTextFormat> body;
     ComPtr<IDWriteTextFormat> caption;
-    ComPtr<IDWriteTextFormat> label;
     ComPtr<IDWriteTextFormat> digit;
     ComPtr<IDWriteTextFormat> button;
-    ComPtr<IDWriteTextFormat> logo;
     ComPtr<IDWriteTextFormat> overlay;
 };
 
+// 与工作台同一套字体：中英文同族、有真正的粗体。
 std::wstring pickFontFamily(IDWriteFactory* factory) {
     ComPtr<IDWriteFontCollection> fonts;
     if (SUCCEEDED(factory->GetSystemFontCollection(&fonts, FALSE))) {
-        for (const wchar_t* candidate : {L"Segoe UI Variable Display", L"Segoe UI Variable Text", L"Segoe UI"}) {
+        for (const wchar_t* candidate : {L"Microsoft YaHei UI", L"Segoe UI"}) {
             UINT32 index  = 0;
             BOOL   exists = FALSE;
             if (SUCCEEDED(fonts->FindFamilyName(candidate, &index, &exists)) && exists) {
@@ -173,15 +152,13 @@ HRESULT makeTextStyles(IDWriteFactory* factory, TextStyles& styles) {
     const auto center = DWRITE_TEXT_ALIGNMENT_CENTER;
     const auto left   = DWRITE_TEXT_ALIGNMENT_LEADING;
     HRESULT    hr     = S_OK;
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 20.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD, left, styles.title);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 12.0F, DWRITE_FONT_WEIGHT_NORMAL, left, styles.brand);
+    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 15.0F, DWRITE_FONT_WEIGHT_BOLD, left, styles.brand);
+    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 17.0F, DWRITE_FONT_WEIGHT_BOLD, center, styles.title);
     if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 13.0F, DWRITE_FONT_WEIGHT_NORMAL, center, styles.body);
     if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 12.0F, DWRITE_FONT_WEIGHT_NORMAL, center, styles.caption);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 12.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, styles.label);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 30.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, styles.digit);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 13.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, styles.button);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 19.0F, DWRITE_FONT_WEIGHT_BOLD, center, styles.logo);
-    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 16.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, styles.overlay);
+    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 27.0F, DWRITE_FONT_WEIGHT_BOLD, center, styles.digit);
+    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 13.0F, DWRITE_FONT_WEIGHT_BOLD, center, styles.button);
+    if (SUCCEEDED(hr)) hr = makeFormat(factory, family, 16.0F, DWRITE_FONT_WEIGHT_BOLD, center, styles.overlay);
     return hr;
 }
 
@@ -221,6 +198,10 @@ private:
         return b;
     }
 
+    void fill(const D2D1_RECT_F& rect, const float radius, const D2D1_COLOR_F& color) {
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush(color).Get());
+    }
+
     void text(const std::wstring& value, IDWriteTextFormat* format, const D2D1_RECT_F& rect, const D2D1_COLOR_F& color) {
         rt_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), format, rect, brush(color).Get(),
                       D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -238,64 +219,46 @@ private:
 
     void background() {
         const auto full = D2D1::RectF(0, 0, kWidth, kHeight);
-        auto       fill = brush(s_.palette.background);
         if (s_.roundedBackground) {
-            const auto shape = D2D1::RoundedRect(full, 8.0F, 8.0F);
-            rt_->FillRoundedRectangle(shape, fill.Get());
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5F, 0.5F, kWidth - 0.5F, kHeight - 0.5F), 8.0F, 8.0F),
-                                      brush(s_.palette.tileBorder).Get(), 1.0F);
+            fill(full, 8.0F, s_.palette.background);
         } else {
-            rt_->FillRectangle(full, fill.Get());
+            rt_->FillRectangle(full, brush(s_.palette.background).Get());
         }
+        fill(kCard, 22.0F, s_.palette.card);
     }
 
-    // 标志：中性底色上的线条图标，一台显示器加一部叠在右下角的手机，表示"电脑连手机"。
-    void deviceGlyph(const D2D1_RECT_F& mark) {
-        const auto& p = s_.palette;
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(mark, 8.0F, 8.0F), brush(p.tile).Get());
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(mark, 8.0F, 8.0F), brush(p.tileBorder).Get(), 1.0F);
-
+    // 工作台左上角的 N：两条靛色斜杠，中间一道浅色的压在上面。坐标取自 48×48 的图标。
+    void logo(const float x, const float y, const float size) {
+        const float unit = size / 48.0F;
         ComPtr<ID2D1Factory> factory;
         rt_->GetFactory(&factory);
-        ComPtr<ID2D1StrokeStyle> round;
-        factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                                               D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
-                                   nullptr, 0, &round);
-        auto        stroke = brush(p.accent);
-        const float x      = mark.left;
-        const float y      = mark.top;
-        constexpr float kStroke = 1.6F;
-
-        // 显示器与底座
-        const auto screen = D2D1::RectF(x + 8.0F, y + 10.5F, x + 28.0F, y + 24.5F);
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(screen, 2.0F, 2.0F), stroke.Get(), kStroke, round.Get());
-        rt_->DrawLine({x + 18.0F, y + 24.5F}, {x + 18.0F, y + 28.5F}, stroke.Get(), kStroke, round.Get());
-        rt_->DrawLine({x + 13.5F, y + 28.5F}, {x + 22.5F, y + 28.5F}, stroke.Get(), kStroke, round.Get());
-
-        // 手机：先用底色挖出一圈，再描边，压在显示器右下角
-        const auto phone  = D2D1::RectF(x + 23.0F, y + 15.5F, x + 32.0F, y + 30.5F);
-        const auto cutout = D2D1::RectF(phone.left - 2.2F, phone.top - 2.2F, phone.right + 2.2F, phone.bottom + 2.2F);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(cutout, 3.5F, 3.5F), brush(p.tile).Get());
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(phone, 2.0F, 2.0F), stroke.Get(), kStroke, round.Get());
-        rt_->DrawLine({x + 26.5F, y + 27.5F}, {x + 28.5F, y + 27.5F}, stroke.Get(), kStroke, round.Get());
+        const auto stripe = [&](const float (&points)[4][2], const UINT32 color) {
+            ComPtr<ID2D1PathGeometry> path;
+            factory->CreatePathGeometry(&path);
+            ComPtr<ID2D1GeometrySink> sink;
+            path->Open(&sink);
+            const auto at = [&](const int i) { return D2D1::Point2F(x + points[i][0] * unit, y + points[i][1] * unit); };
+            sink->BeginFigure(at(0), D2D1_FIGURE_BEGIN_FILLED);
+            for (int i = 1; i < 4; ++i) {
+                sink->AddLine(at(i));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            rt_->FillGeometry(path.Get(), brush(rgb(color)).Get());
+        };
+        stripe({{2, 40}, {12, 8}, {22, 8}, {12, 40}}, 0x6770EC);
+        stripe({{26, 40}, {36, 8}, {46, 8}, {36, 40}}, 0x6770EC);
+        stripe({{12, 8}, {22, 8}, {36, 40}, {26, 40}}, 0xAAA2FF);
     }
 
     void header() {
         const auto& p = s_.palette;
-        deviceGlyph(D2D1::RectF(24.0F, 24.0F, 64.0F, 64.0F));
-
-        std::wstring title = L"连接手机";
-        if (s_.view.state == PairingState::paired) {
-            title = L"已连接";
-        } else if (s_.view.state == PairingState::expired) {
-            title = L"配对已过期";
-        }
-        text(title, styles_.title.Get(), D2D1::RectF(78.0F, 22.0F, 330.0F, 46.0F), p.text);
-        text(L"NetherLink · 首次配对", styles_.brand.Get(), D2D1::RectF(78.0F, 46.0F, 330.0F, 64.0F), p.secondary);
+        logo(22.0F, 16.0F, 26.0F);
+        text(L"NetherLink", styles_.brand.Get(), D2D1::RectF(56.0F, 18.0F, 260.0F, 40.0F), p.text);
 
         // 关闭按钮
         if (s_.hover == Hit::close) {
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(kCloseButton, 6.0F, 6.0F), brush(p.hover).Get());
+            fill(kCloseButton, 16.0F, p.hover);
         }
         const float cx = (kCloseButton.left + kCloseButton.right) / 2;
         const float cy = (kCloseButton.top + kCloseButton.bottom) / 2;
@@ -305,34 +268,30 @@ private:
     }
 
     void instructions() {
-        std::wstring first  = L"在手机上打开 NetherLink，扫描二维码";
-        std::wstring second = L"或在手机上输入下方的 6 位配对码";
+        std::wstring title = L"连接手机";
+        std::wstring first = L"在手机上打开 NetherLink，扫描二维码";
+        std::wstring second = L"或输入下方的 6 位配对码";
         if (s_.view.state == PairingState::paired) {
-            first  = L"配对完成，这台电脑已记住这部手机";
+            title  = L"已连接";
+            first  = L"这台电脑已记住这部手机";
             second = L"之后会自动重连，不需要再次操作";
         } else if (s_.view.state == PairingState::expired) {
+            title  = L"配对已过期";
             first  = L"配对窗口已关闭";
             second = L"回到 AI 对话中重新发起配对";
         }
-        text(first, styles_.body.Get(), D2D1::RectF(16.0F, 84.0F, kWidth - 16.0F, 104.0F), s_.palette.text);
-        text(second, styles_.caption.Get(), D2D1::RectF(16.0F, 104.0F, kWidth - 16.0F, 122.0F), s_.palette.secondary);
+        text(title, styles_.title.Get(), D2D1::RectF(16.0F, 72.0F, kWidth - 16.0F, 98.0F), s_.palette.text);
+        text(first, styles_.body.Get(), D2D1::RectF(16.0F, 100.0F, kWidth - 16.0F, 120.0F), s_.palette.secondary);
+        text(second, styles_.body.Get(), D2D1::RectF(16.0F, 120.0F, kWidth - 16.0F, 140.0F), s_.palette.secondary);
     }
 
     void qrCard() {
         const auto& p = s_.palette;
-        // 柔和阴影：几层逐渐扩大的半透明圆角矩形
-        for (int i = 6; i >= 1; --i) {
-            const float spread = static_cast<float>(i) * 2.0F;
-            auto        shadow = D2D1::RectF(kQrCard.left - spread, kQrCard.top - spread + 6.0F, kQrCard.right + spread,
-                                             kQrCard.bottom + spread + 6.0F);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(shadow, 12.0F + spread, 12.0F + spread),
-                                      brush(D2D1::ColorF(p.shadow.r, p.shadow.g, p.shadow.b, p.shadow.a / 6.0F)).Get());
-        }
-        // 二维码始终画在白底上，深色主题下也能被相机识别
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(kQrCard, 12.0F, 12.0F), brush(D2D1::ColorF(D2D1::ColorF::White)).Get());
+        // 二维码始终画在白底上，深色主题下也能被相机识别；浅色主题用浅灰衬出这块白。
         if (!s_.dark) {
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(kQrCard, 12.0F, 12.0F), brush(p.tileBorder).Get(), 1.0F);
+            fill(D2D1::RectF(kQrCard.left - 6, kQrCard.top - 6, kQrCard.right + 6, kQrCard.bottom + 6), 20.0F, p.inset);
         }
+        fill(kQrCard, 14.0F, D2D1::ColorF(D2D1::ColorF::White));
 
         if (s_.view.state == PairingState::paired) {
             successMark();
@@ -342,14 +301,14 @@ private:
             qrModules();
         }
         if (s_.view.state == PairingState::expired) {
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(kQrCard, 12.0F, 12.0F), brush(D2D1::ColorF(0xFFFFFF, 0.88F)).Get());
-            text(L"已过期", styles_.overlay.Get(), kQrCard, rgb(0x52525B));
+            fill(kQrCard, 14.0F, D2D1::ColorF(0xFFFFFF, 0.90F));
+            text(L"已过期", styles_.overlay.Get(), kQrCard, rgb(0x65656B));
         }
     }
 
     void qrModules() {
         const int   count     = s_.qr->size() + 8; // 两侧各 4 个模块的静区
-        const float available = (kQrCard.right - kQrCard.left) - 20.0F;
+        const float available = (kQrCard.right - kQrCard.left) - 12.0F;
         // 模块边长取整数个设备像素，避免相邻模块之间出现缝隙
         const float devicePixels = std::floor(available * s_.pixelsPerDip / static_cast<float>(count));
         const float module       = std::max(1.0F, devicePixels) / s_.pixelsPerDip;
@@ -357,7 +316,7 @@ private:
         const float originX = std::round(((kQrCard.left + kQrCard.right) / 2 - total / 2) * s_.pixelsPerDip) / s_.pixelsPerDip;
         const float originY = std::round(((kQrCard.top + kQrCard.bottom) / 2 - total / 2) * s_.pixelsPerDip) / s_.pixelsPerDip;
 
-        auto dark = brush(rgb(0x111118));
+        auto dark = brush(rgb(0x0E0E0F));
         const auto previous = rt_->GetAntialiasMode();
         rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         for (int y = 0; y < s_.qr->size(); ++y) {
@@ -383,8 +342,7 @@ private:
     void successMark() {
         const auto& p  = s_.palette;
         const float cx = (kQrCard.left + kQrCard.right) / 2;
-        const float cy = (kQrCard.top + kQrCard.bottom) / 2 - 10.0F;
-        rt_->FillEllipse(D2D1::Ellipse({cx, cy}, 48.0F, 48.0F), brush(D2D1::ColorF(p.success.r, p.success.g, p.success.b, 0.15F)).Get());
+        const float cy = (kQrCard.top + kQrCard.bottom) / 2 - 12.0F;
         rt_->FillEllipse(D2D1::Ellipse({cx, cy}, 34.0F, 34.0F), brush(p.success).Get());
         ComPtr<ID2D1Factory> factory;
         rt_->GetFactory(&factory);
@@ -402,25 +360,24 @@ private:
                                                                D2D1_LINE_JOIN_ROUND), nullptr, 0, &round);
         rt_->DrawGeometry(check.Get(), brush(D2D1::ColorF(D2D1::ColorF::White)).Get(), 5.0F, round.Get());
         const auto name = s_.view.deviceName.empty() ? std::wstring(L"手机") : widen(s_.view.deviceName);
-        text(name, styles_.overlay.Get(), D2D1::RectF(kQrCard.left, cy + 52.0F, kQrCard.right, cy + 80.0F), rgb(0x18181F));
+        text(name, styles_.overlay.Get(), D2D1::RectF(kQrCard.left, cy + 46.0F, kQrCard.right, cy + 74.0F), rgb(0x161618));
     }
 
     void confirmCode() {
         const auto& p = s_.palette;
-        text(L"配对码", styles_.label.Get(), D2D1::RectF(0, 382.0F, kWidth, 400.0F), p.secondary);
+        text(L"配对码", styles_.caption.Get(), D2D1::RectF(0, 388.0F, kWidth, 406.0F), p.secondary);
         const auto  digits = widen(s_.view.code);
         // 4 位以内用大号方块；6 位配对码收窄，保证整行放得下
         const bool  compact = digits.size() > 4;
-        const float tileW  = compact ? 44.0F : 52.0F;
-        const float tileH  = 60.0F;
-        const float gap    = compact ? 8.0F : 10.0F;
+        const float tileW  = compact ? 42.0F : 52.0F;
+        const float tileH  = 52.0F;
+        const float gap    = 6.0F;
         const float width  = static_cast<float>(digits.size()) * tileW + static_cast<float>(std::max<std::size_t>(digits.size(), 1) - 1) * gap;
         float       x      = (kWidth - width) / 2;
         const float alpha  = s_.view.state == PairingState::expired ? 0.45F : 1.0F;
         for (const wchar_t digit : digits) {
-            const auto tile = D2D1::RectF(x, 406.0F, x + tileW, 406.0F + tileH);
-            rt_->FillRoundedRectangle(D2D1::RoundedRect(tile, 8.0F, 8.0F), brush(D2D1::ColorF(p.tile.r, p.tile.g, p.tile.b, p.tile.a * alpha)).Get());
-            rt_->DrawRoundedRectangle(D2D1::RoundedRect(tile, 8.0F, 8.0F), brush(p.tileBorder).Get(), 1.0F);
+            const auto tile = D2D1::RectF(x, 412.0F, x + tileW, 412.0F + tileH);
+            fill(tile, 12.0F, p.inset);
             text(std::wstring(1, digit), styles_.digit.Get(), tile, D2D1::ColorF(p.text.r, p.text.g, p.text.b, alpha));
             x += tileW + gap;
         }
@@ -451,26 +408,25 @@ private:
             dot   = p.warning;
         }
         const float textWidth = measure(label, styles_.caption.Get());
-        const float width     = textWidth + 58.0F;
-        const auto  pill      = D2D1::RectF((kWidth - width) / 2, 510.0F, (kWidth + width) / 2, 544.0F);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(pill, 17.0F, 17.0F), brush(p.tile).Get());
-        rt_->DrawRoundedRectangle(D2D1::RoundedRect(pill, 17.0F, 17.0F), brush(p.tileBorder).Get(), 1.0F);
+        const float width     = textWidth + 52.0F;
+        const auto  pill      = D2D1::RectF((kWidth - width) / 2, 508.0F, (kWidth + width) / 2, 540.0F);
+        fill(pill, 16.0F, p.inset);
 
-        const D2D1_POINT_2F center{pill.left + 22.0F, (pill.top + pill.bottom) / 2};
+        const D2D1_POINT_2F center{pill.left + 20.0F, (pill.top + pill.bottom) / 2};
         if (s_.view.state == PairingState::waiting) {
-            spinner(center, 7.0F);
+            spinner(center, 6.0F);
         } else {
-            rt_->FillEllipse(D2D1::Ellipse(center, 4.5F, 4.5F), brush(dot).Get());
+            rt_->FillEllipse(D2D1::Ellipse(center, 4.0F, 4.0F), brush(dot).Get());
         }
         auto format = styles_.caption.Get();
         format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        text(label, format, D2D1::RectF(pill.left + 38.0F, pill.top, pill.right, pill.bottom), p.text);
+        text(label, format, D2D1::RectF(pill.left + 34.0F, pill.top, pill.right, pill.bottom), p.text);
         format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     void spinner(const D2D1_POINT_2F center, const float radius) {
         const auto& p = s_.palette;
-        rt_->DrawEllipse(D2D1::Ellipse(center, radius, radius), brush(D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.22F)).Get(), 2.2F);
+        rt_->DrawEllipse(D2D1::Ellipse(center, radius, radius), brush(D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.25F)).Get(), 2.0F);
         ComPtr<ID2D1Factory> factory;
         rt_->GetFactory(&factory);
         ComPtr<ID2D1PathGeometry> arc;
@@ -486,20 +442,19 @@ private:
         sink->Close();
         ComPtr<ID2D1StrokeStyle> round;
         factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0, &round);
-        rt_->DrawGeometry(arc.Get(), brush(p.accent).Get(), 2.2F, round.Get());
+        rt_->DrawGeometry(arc.Get(), brush(p.accent).Get(), 2.0F, round.Get());
     }
 
+    // 等待时是次要按钮（取消），结束后是蓝色主按钮（关闭）。
     void actionButton() {
         const auto& p     = s_.palette;
         const bool  hover = s_.hover == Hit::action;
-        const auto  shape = D2D1::RoundedRect(kActionButton, 6.0F, 6.0F);
         if (s_.view.state == PairingState::waiting) {
-            rt_->FillRoundedRectangle(shape, brush(hover ? p.hover : D2D1::ColorF(0, 0.0F)).Get());
-            rt_->DrawRoundedRectangle(shape, brush(p.tileBorder).Get(), 1.0F);
+            fill(kActionButton, 14.0F, hover ? p.hover : p.inset);
             text(L"取消配对", styles_.button.Get(), kActionButton, p.text);
         } else {
-            rt_->FillRoundedRectangle(shape, brush(hover ? mix(p.accent, s_.dark ? rgb(0x000000) : rgb(0xFFFFFF), 0.10F) : p.accent).Get());
-            text(L"关闭", styles_.button.Get(), kActionButton, p.onAccent);
+            fill(kActionButton, 14.0F, hover ? p.accentHover : p.accent);
+            text(L"关闭", styles_.button.Get(), kActionButton, rgb(0xFFFFFF));
         }
     }
 
