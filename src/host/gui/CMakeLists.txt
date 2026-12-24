@@ -111,7 +111,9 @@ if(APPLE)
 endif()
 
 # Explicit desktop-only staging; never bundle a local APK or the developer's NLK_HOME.
-install(TARGETS nlk nlk_gui RUNTIME DESTINATION . BUNDLE DESTINATION . COMPONENT desktop)
+install(TARGETS nlk nlk_gui
+    RUNTIME DESTINATION . COMPONENT desktop
+    BUNDLE DESTINATION . COMPONENT desktop)
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
     "${PROJECT_SOURCE_DIR}/docs/agents.md" "${PROJECT_SOURCE_DIR}/docs/automation.md"
     DESTINATION . COMPONENT desktop)
