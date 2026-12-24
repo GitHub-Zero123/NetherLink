@@ -1,5 +1,6 @@
 """Bounded, single-CPU guest pthread scheduling for GameActivity startup."""
 
+import struct
 import time
 from dataclasses import dataclass, field
 
@@ -44,6 +45,7 @@ class Scheduler:
         self.threads = {1: self.current}
         self.cpu.reg_write(UC_ARM64_REG_TPIDR_EL0, self.current.tls)
         self.locks = {}
+        self.semaphores = {}
         self.ui_task = None
         self.ui_caller = None
         self.preferred = None
@@ -81,6 +83,43 @@ class Scheduler:
                     self.cpu.emu_stop()
                 if not all_waiters:
                     break
+
+    def semaphore(self, op, addr, arg, value):
+        counts = self.semaphores
+        if op == "sem_init":
+            if arg or value > 0x7FFFFFFF:
+                return self.host.io.error(22)
+            counts[addr] = value
+            return 0
+        if addr not in counts:
+            return self.host.io.error(22)
+        waiting = any(t.wait == ("sem", addr) for t in self.threads.values())
+        if op == "sem_destroy":
+            if waiting:
+                return self.host.io.error(16)
+            del counts[addr]
+        elif op == "sem_post":
+            if waiting:
+                self.wake("sem", addr)
+            elif counts[addr] == 0x7FFFFFFF:
+                return self.host.io.error(75)
+            else:
+                counts[addr] += 1
+        elif op in ("sem_trywait", "sem_wait", "sem_timedwait"):
+            if counts[addr]:
+                counts[addr] -= 1
+            elif op == "sem_trywait":
+                return self.host.io.error(11)
+            else:
+                if op == "sem_timedwait":
+                    sec, ns = struct.unpack("<qq", self.host.read(arg, 16))
+                    if not 0 <= ns < 10**9:
+                        return self.host.io.error(22)
+                    self.current.deadline = sec * 10**9 + ns - self.epoch
+                self.block("sem", addr)
+        else:
+            raise RuntimeError(f"unsupported {op}")
+        return 0
 
     def lock(self, addr, try_only=False):
         owner, depth = self.locks.get(addr, (self.current.tid, 0))
@@ -135,6 +174,9 @@ class Scheduler:
         for thread in self.threads.values():
             if thread.deadline is not None and thread.deadline <= self.now:
                 thread.timed_out = thread.wait[0] == "cond"
+                if thread.wait[0] == "sem":
+                    self.cpu.mem_write(thread.errno, struct.pack("<i", 110))
+                    thread.io_result = (1 << 64) - 1
                 thread.deadline = None
                 thread.wait = None
         tasks = list(self.threads.values())

@@ -1,0 +1,265 @@
+"""Guest bridge tests use a stub only for the target APK's native entry point."""
+
+import json
+import os
+import struct
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .offline import (
+    CALLBACK,
+    IN_WORLD,
+    PROBE,
+    SCRIPT,
+    SECOND,
+    WORLDS,
+    OfflineLaunch,
+    mount_world_config,
+)
+from .run import run
+from .runtime import Host
+from .vfs import OpenMode
+
+
+class RecordingHost(Host):
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+        self.launch = OfflineLaunch(self.trap("test.nativeJsCall"))
+        self.jni.launch = self.launch
+
+    def dispatch(self, name, a, b, c, d):
+        if name == "test.nativeJsCall":
+            self.sent.append((self.thread, a, b, json.loads(self.jni.strings[c]), d))
+            return 0
+        return super().dispatch(name, a, b, c, d)
+
+    def invoke(self, receiver, name, sig, *args):
+        j = self.jni
+        cls = j.clazz(j.objects[receiver])
+        method = j.dispatch(
+            "jni:33", j.env, cls, self.blob(name.encode() + b"\0"), self.blob(sig.encode() + b"\0")
+        )
+        stack = self.blob(struct.pack(f"<{len(args)}Q", *args)) if args else 0
+        va = self.blob(struct.pack("<QQQii", stack, 0, 0, 0, 0))
+        self.call(name, self.trap("jni:62"), j.env, receiver, method, va)
+
+    def tick(self):
+        self.invoke(self.jni.activity, "tick", "()V")
+
+    def reply(self, value, code=0):
+        ref = self.jni.string(json.dumps({"ret": value}))
+        self.invoke(self.launch.pending, "Result", "(ILjava/lang/String;)V", code, ref)
+
+
+class OfflineTests(unittest.TestCase):
+    def test_requires_ready_and_matching_callback(self):
+        h = RecordingHost()
+        h.tick()
+        self.assertEqual(h.sent, [])
+        h.jni.ready_at = h.jni.ticks
+        h.tick()
+        tid, env, receiver, message, callback = h.sent[0]
+        self.assertEqual((tid, env, receiver), (1, h.jni.env, h.jni.activity))
+        self.assertEqual(
+            message,
+            {"module_name": "__builtin__", "func_name": "eval", "args": [PROBE], "use_instance": False},
+        )
+        self.assertEqual(h.jni.objects[callback], CALLBACK)
+        h.tick()
+        self.assertEqual(len(h.sent), 1)
+        h.invoke(callback, "Reject", "(I)V", 0xFFFFFFFF)
+        self.assertEqual(h.launch.history[0]["code"], -1)
+        h.tick()
+        self.assertEqual(len(h.sent), 1)
+        h.scheduler.now += SECOND
+        h.tick()
+        self.assertNotEqual(h.launch.pending, callback)
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            h.invoke(callback, "Reject", "(I)V", 0xFFFFFFFF)
+        h.reply([42, "2.7.18"])
+        self.assertEqual(h.launch.proof, {"answer": 42, "version": "2.7.18"})
+        self.assertTrue(h.launch.done)
+        self.assertFalse(h.launch.in_world)
+
+    def test_reject_non_retryable(self):
+        h = RecordingHost()
+        h.jni.ready_at = 0
+        h.tick()
+        with self.assertRaisesRegex(RuntimeError, "rejected"):
+            h.invoke(h.launch.pending, "Reject", "(I)V", 3)
+
+    def test_wrong_answer_does_not_confirm_python(self):
+        h = RecordingHost()
+        h.jni.ready_at = 0
+        h.tick()
+        with self.assertRaisesRegex(RuntimeError, "unexpected guest"):
+            h.reply(True)
+        self.assertIsNone(h.launch.proof)
+
+    def test_python_errors_are_summarized_without_guest_data(self):
+        h = RecordingHost()
+        j = h.jni
+        actual = "Exception exceptions.ImportError raised.\nValue: No module named "
+        for module in ("singletonMgr", "webview", "webview", "private-name"):
+            h.invoke(
+                j.activity,
+                "postPyErrorDump",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                j.string(actual + module + "\nprivate-path"),
+                j.string("ignored"),
+            )
+        report = h.launch.report()
+        self.assertEqual(report["import_errors"]["webview"], {"count": 2, "first_tick": 0})
+        self.assertEqual(report["import_errors"]["other"]["count"], 1)
+        self.assertNotIn("private", json.dumps([report, h.logs]))
+        self.assertFalse(h.launch.done)
+
+    def test_rejected_world_start_is_not_replayed(self):
+        h = RecordingHost()
+        h.jni.ready_at = 0
+        h.launch.world = True
+        h.tick()
+        h.reply([42, "2.7.18"])
+        h.tick()
+        with self.assertRaisesRegex(RuntimeError, "refusing to replay"):
+            h.invoke(h.launch.pending, "Reject", "(I)V", 0xFFFFFFFF)
+        h.scheduler.now += SECOND
+        h.tick()
+        self.assertEqual(len(h.sent), 2)
+        self.assertFalse(h.launch.in_world)
+
+    def test_world_confirmation_does_not_repeat_start(self):
+        h = RecordingHost()
+        h.jni.ready_at = 0
+        h.launch.world = True
+        h.tick()
+        h.reply([42, "2.7.18"])
+        h.tick()
+        request = h.sent[-1][3]
+        self.assertEqual(request["func_name"], "execfile")
+        self.assertEqual(request["args"][0], SCRIPT)
+        self.assertGreater(h.fs.stat(SCRIPT).size, 0)
+        self.assertFalse(h.launch.in_world)
+        h.reply(None)
+        h.tick()
+        self.assertEqual(h.sent[-1][3]["args"], [IN_WORLD])
+        h.reply(False)
+        h.tick()
+        self.assertIsNone(h.launch.pending)
+        h.scheduler.now += SECOND
+        h.tick()
+        h.reply(True)
+        self.assertTrue(h.launch.in_world)
+        self.assertEqual(sum(m[3]["func_name"] == "execfile" for m in h.sent), 1)
+
+    def test_world_launcher_never_executes_a_stale_script(self):
+        from io import BytesIO
+
+        from .vfs import Source
+
+        h = RecordingHost()
+        h.jni.ready_at = 0
+        h.launch.world = True
+        h.fs.seed(SCRIPT, Source(3, lambda: BytesIO(b"old")))
+        h.tick()
+        h.reply([42, "2.7.18"])
+        with self.assertRaisesRegex(RuntimeError, "differs"):
+            h.tick()
+        self.assertEqual(len(h.sent), 1)
+
+    def test_config_snapshot_is_a_single_readonly_file(self):
+        h = RecordingHost()
+        data = json.dumps({"id": "demo_1", "name": "Example"}).encode()
+        with TemporaryDirectory() as root:
+            path = Path(root) / "input.json"
+            path.write_bytes(data)
+            self.assertEqual(mount_world_config(h.fs, path), "demo_1")
+        self.assertEqual(h.fs.listdir(WORLDS), ["demo_1.json"])
+        guest = WORLDS + "/demo_1.json"
+        file = h.fs.open(guest)
+        try:
+            self.assertEqual(file.read_at(0, len(data)), data)
+        finally:
+            file.close()
+        with self.assertRaises(OSError):
+            h.fs.open(guest, OpenMode(write=True))
+        self.assertFalse(h.fs.writable(guest))
+
+    def test_invalid_world_id_cannot_escape_mount(self):
+        h = RecordingHost()
+        with self.assertRaisesRegex(ValueError, "requires --until-world"):
+            run("not-used", "engine", world_config="not-used")
+        with TemporaryDirectory() as root:
+            path = Path(root) / "input.json"
+            for bad in ("", "../escape", "a/b", "x\\y", "a" * 65, 42):
+                path.write_text(json.dumps({"id": bad}), encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "invalid world id"):
+                    mount_world_config(h.fs, path)
+
+    @unittest.skipUnless(os.getenv("NL_WORLD_STORE"), "set NL_WORLD_STORE to the Win64 store probe")
+    def test_native_agent_to_guest_world_request(self):
+        h = RecordingHost()
+        with TemporaryDirectory() as root:
+
+            def store(method, **params):
+                result = subprocess.run(
+                    [os.environ["NL_WORLD_STORE"], root, method],
+                    input=json.dumps(params),
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                )
+                return json.loads(result.stdout)
+
+            store("world.create", id="win64_local", name="Win64 Test", seed="438")
+            config = store("world.configure", id="win64_local", difficulty="hard")["world"]
+            item = next(w for w in store("world.list")["worlds"] if w["id"] == "win64_local")
+            self.assertTrue(item["configured"])
+            self.assertFalse(item["created"])
+            path = Path(root) / "nl/worlds/win64_local.json"
+            h.launch.world_id = mount_world_config(h.fs, path)
+        h.jni.ready_at = 0
+        h.launch.world = True
+        h.tick()
+        h.reply([42, "2.7.13"])
+        h.tick()
+        globals_ = h.sent[-1][3]["args"][1]
+        self.assertEqual(globals_["NL_CONFIG"]["world_id"], "win64_local")
+        guest = h.fs.open(globals_["WORLDS_DIR"] + "/win64_local.json")
+        try:
+            snapshot = json.loads(guest.read_at(0, guest.stat().size))
+        finally:
+            guest.close()
+        self.assertEqual(snapshot, config)
+        self.assertEqual((snapshot["seed"], snapshot["difficulty"]), ("438", "hard"))
+
+    def test_goal_validation(self):
+        for flags in (
+            {"until_python": True},
+            {"until_interpreter": True, "until_world": True, "angle": "x"},
+            {"until_python": True, "until_ready": True, "angle": "x"},
+            {"until_world": True, "ticks": 10, "angle": "x"},
+        ):
+            with self.assertRaisesRegex(ValueError, "--until-python"):
+                run("not-used", "engine", **flags)
+
+    @unittest.skipUnless(
+        os.getenv("NL_PYTHON_PROBE"), "set NL_PYTHON_PROBE to opt into the long engine test"
+    )
+    def test_real_guest(self):
+        report = run(
+            os.environ["NL_ENGINE_APK"],
+            "engine",
+            angle=os.environ["NL_ANGLE"],
+            native_libc=os.getenv("NL_NATIVE_LIBC"),
+            until_python=True,
+        )
+        self.assertTrue(report["engine_ready"], report.get("blocked"))
+        self.assertEqual(report["paused"], "python ready", report.get("blocked"))
+        self.assertEqual(report["offline"]["probe"]["answer"], 42)
+        self.assertTrue(report["offline"]["probe"]["version"])

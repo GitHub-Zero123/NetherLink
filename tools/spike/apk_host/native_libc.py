@@ -17,9 +17,15 @@ OPS = {
     "strncmp": 7,
     "malloc": 8,
     "free": 9,
+    "pthread_mutex_lock": 10,
+    "pthread_mutex_unlock": 11,
+    "__strlen_chk": 12,
+    "__memcpy_chk": 13,
+    "__memmove_chk": 13,
+    "__memset_chk": 14,
 }
 Callback = ct.CFUNCTYPE(None, ct.c_uint32)
-HeapCallback = ct.CFUNCTYPE(ct.c_uint64, ct.c_uint32, ct.c_uint64)
+UnaryCallback = ct.CFUNCTYPE(ct.c_uint64, ct.c_uint32, ct.c_uint64)
 
 
 class Slot(ct.Structure):
@@ -32,7 +38,7 @@ class Bridge(ct.Structure):
         ("count", ct.c_uint64),
         ("slots", ct.POINTER(Slot)),
         ("fallback", Callback),
-        ("heap", HeapCallback),
+        ("unary", UnaryCallback),
     ]
 
 
@@ -42,8 +48,12 @@ class NativeLibc:
         self.lib = ct.CDLL(str(Path(path).resolve(strict=True)))
         self.lib.nl_libc_attach_v1.argtypes = [ct.c_void_p, ct.POINTER(Bridge), ct.POINTER(ct.c_size_t)]
         self.lib.nl_libc_detach.argtypes = [ct.c_void_p, ct.c_size_t]
+        # Older v1 DLLs only know operations 1..9. Never send a new opcode to them.
+        self.max_op = (
+            self.lib.nl_libc_max_operation() if hasattr(self.lib, "nl_libc_max_operation") else 9
+        )
         self.slots = (Slot * count)()
-        self.bridge = Bridge(base, count, self.slots, Callback(self.fallback), HeapCallback(self.heap))
+        self.bridge = Bridge(base, count, self.slots, Callback(self.fallback), UnaryCallback(self.unary))
         self.error = None
         self.hook = ct.c_size_t()
         # The Python binding doesn't expose a public accessor for uc_engine*.
@@ -53,7 +63,9 @@ class NativeLibc:
             raise UcError(status)
 
     def bind(self, address, name):
-        self.slots[(address - self.bridge.base) // 8].op = OPS.get(name, 0)
+        op = OPS.get(name, 0)
+        if op <= self.max_op:
+            self.slots[(address - self.bridge.base) // 8].op = op
 
     def fallback(self, number):
         try:
@@ -63,10 +75,16 @@ class NativeLibc:
             self.error = error
             self.host.uc.emu_stop()
 
-    def heap(self, operation, arg):
+    def unary(self, operation, arg):
         try:
             if operation == OPS["malloc"]:
                 return self.host.heap.malloc(arg)
+            if operation == OPS["pthread_mutex_lock"]:
+                return self.host.scheduler.lock(arg)
+            if operation == OPS["pthread_mutex_unlock"]:
+                return self.host.scheduler.unlock(arg)
+            if operation != OPS["free"]:
+                raise RuntimeError("unknown native operation")
             self.host.heap.free(arg)
         except BaseException as error:  # noqa: BLE001 - never unwind through a C callback
             self.error = error

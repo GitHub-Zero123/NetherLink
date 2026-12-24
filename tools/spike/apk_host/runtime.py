@@ -61,6 +61,40 @@ def virtual_cpu_file(path):
         return b"processor\t: 0\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 0\n\n"
 
 
+class VarArgs:
+    """AAPCS64 va_list: separate register banks spill to a common stack."""
+
+    def __init__(self, host, address):
+        self.host = host
+        self.stack, self.gp, self.fp, self.goff, self.foff = struct.unpack(
+            "<QQQii", host.read(address, 32)
+        )
+
+    def _spill(self):
+        addr = self.stack
+        self.stack += 8
+        return addr
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.goff < 0:
+            addr = self.gp + self.goff
+            self.goff += 8
+        else:
+            addr = self._spill()
+        return struct.unpack("<Q", self.host.read(addr, 8))[0]
+
+    def double(self):
+        if self.foff < 0:
+            addr = self.fp + self.foff
+            self.foff += 16
+        else:
+            addr = self._spill()
+        return struct.unpack("<d", self.host.read(addr, 8))[0]
+
+
 class Host:
     def __init__(
         self,
@@ -81,6 +115,7 @@ class Host:
         self.overrides = set(overrides)
         self.profiler = self.alloc(PAGE) if "_ZN5tracy11GetProfilerEv" in self.overrides else 0
         self.logs = []
+        self.signals = {}
         self.keys = {}
         self.rng = random.Random(1)
         # C locale: lconv contains ten non-null strings, even for absent separators.
@@ -174,6 +209,16 @@ class Host:
         result = self.dispatch(name, *args)
         cpu.reg_write(UC_ARM64_REG_X0, result & MASK)
 
+    def tail_call(self, address, *args):
+        """Tail-call a guest function from a void JNI trap, retaining the guest LR."""
+        if not address or not 1 <= len(args) <= 8:
+            raise ValueError("invalid guest tail call")
+        for i, arg in enumerate(args[1:], 1):
+            self.uc.reg_write(UC_ARM64_REG_X0 + i, arg)
+        self.uc.reg_write(UC_ARM64_REG_PC, address)
+        # interrupt() writes the dispatch result into X0.
+        return args[0]
+
     def call(self, label, address, *args):
         cpu = self.uc
         if len(args) > 8:
@@ -201,23 +246,18 @@ class Host:
         self.scheduler.run()
 
     def varargs(self, va):
-        # AAPCS64 va_list: GP arguments live in the register save area then on stack.
-        stack, top, _, offset, _ = struct.unpack("<QQQii", self.read(va, 32))
-        while offset < 0:
-            yield struct.unpack("<Q", self.read(top + offset, 8))[0]
-            offset += 8
-        while True:
-            yield struct.unpack("<Q", self.read(stack, 8))[0]
-            stack += 8
+        return VarArgs(self, va)
 
     def first_vararg(self, va):
         return next(self.varargs(va))
 
     def format_args(self, fmt, args):
-        # Only integer / string conversions. Never pass guest formats to the host CRT.
+        # Only bounded conversions. Never pass guest formats to the host CRT.
         result = bytearray()
         pos = 0
-        for match in re.finditer(rb"%([-+0 #]*[0-9]{0,3}(?:\.[0-9]{1,3})?)(ll|l|z)?([%diuxXcps])", fmt):
+        for match in re.finditer(
+            rb"%([-+0 #]*[0-9]{0,3}(?:\.(?:[0-9]{1,3}|\*))?)(ll|l|z)?([%diuxXcpsfgGeE])", fmt
+        ):
             literal = fmt[pos : match.start()]
             if b"%" in literal:
                 raise RuntimeError(f"unsupported printf format {fmt!r}")
@@ -227,12 +267,22 @@ class Host:
             if kind == b"%":
                 result.extend(b"%")
                 continue
-            value = next(args)
+            if flags.endswith(b".*"):
+                precision = next(args) & 0xFFFFFFFF
+                if precision > 999:
+                    raise RuntimeError("oversized printf precision")
+                flags = flags[:-1] + str(precision).encode()
+            if kind in b"fgGeE":
+                if not isinstance(args, VarArgs):
+                    raise RuntimeError("unsupported direct floating-point printf")
+                value = args.double()
+            else:
+                value = next(args)
             if kind == b"s":
                 value = self.cstr(value) if value else b"(null)"
             elif kind == b"p":
                 kind, flags = b"x", b"#"
-            else:
+            elif kind not in b"fgGeE":
                 width = 64 if length else 32
                 value &= (1 << width) - 1
                 if kind in (b"d", b"i") and value >= 1 << (width - 1):
@@ -248,6 +298,9 @@ class Host:
 
     def dispatch(self, name, a, b, c, d):
         write = self.uc.mem_write
+        if name == "puts":
+            self.logs.append(("stdout", self.text(a)[:512]))
+            return 1
         if (
             (name == "write" and a - 1 in self.io.pipes)
             or name in ("poll", "pipe", "epoll_create", "epoll_create1", "epoll_wait", "epoll_ctl")
@@ -361,8 +414,11 @@ class Host:
         if name == "sched_yield":
             self.uc.emu_stop()
             return 0
-        if name == "signal" and a == 13 and b == 1:
-            return 0  # guest SIGPIPE ignored; no host signals
+        if name == "signal" and 1 <= a <= 64:
+            # The guest keeps its own dispositions; never install host handlers.
+            old = self.signals.get(a, 0)
+            self.signals[a] = b
+            return old
         if name in ("strtof", "strtod"):
             parsed = re.match(rb"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", self.cstr(a))
             val = float(parsed[0]) if parsed else 0.0
@@ -373,10 +429,34 @@ class Host:
             else:
                 self.uc.reg_write(UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", val))[0])
             return 0
-        if name in ("modf", "pow", "log", "log2", "log10", "exp", "fmod"):
+        if name in (
+            "modf",
+            "pow",
+            "log",
+            "log2",
+            "log10",
+            "exp",
+            "fmod",
+            "sqrt",
+            "cos",
+            "sin",
+            "tan",
+            "acos",
+            "asin",
+            "atan",
+            "ldexp",
+            "atan2",
+            "frexp",
+        ):
             regs = self.uc.reg_read(UC_ARM64_REG_D0), self.uc.reg_read(UC_ARM64_REG_D0 + 1)
             xy = struct.unpack("<dd", struct.pack("<QQ", *regs))
-            value = getattr(math, name)(*xy[: 2 if name in ("pow", "fmod") else 1])
+            if name == "ldexp":
+                value = math.ldexp(xy[0], struct.unpack("<i", struct.pack("<I", a & 0xFFFFFFFF))[0])
+            else:
+                value = getattr(math, name)(*xy[: 2 if name in ("pow", "fmod", "atan2") else 1])
+            if name == "frexp":
+                value, exponent = value
+                write(a, struct.pack("<i", exponent))
             if name == "modf":
                 value, whole = value
                 write(a, struct.pack("<d", whole))
@@ -395,7 +475,8 @@ class Host:
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)
-        if name == "setvbuf" and not b and c == 2:
+        # Guest streams are unbuffered. Ignore line/full-buffering hints.
+        if name == "setvbuf" and c in (0, 1, 2):
             return 0
         if name == "sscanf" and self.cstr(b) in (b"%lf", b"%f"):
             parsed = re.match(rb"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", self.cstr(a))
@@ -519,6 +600,37 @@ class Host:
             return a + 32 if 65 <= a <= 90 else a
         if name in ("wctob", "btowc"):
             return a if a < 128 else -1
+        if name.startswith("sem_"):
+            return self.scheduler.semaphore(name, a, b, c)
+        if name in ("strdup", "strndup"):
+            data = self.cstr(a, b if name == "strndup" else None) + b"\0"
+            result = self.heap.malloc(len(data))
+            write(result, data)
+            return result
+        if name == "vsprintf":
+            output = self.format_args(self.cstr(b), self.varargs(c))
+            if len(output) >= self.heap.remaining(a):
+                raise RuntimeError("vsprintf: unknown or undersized guest buffer")
+            write(a, output + b"\0")
+            return len(output)
+        if name in ("__strcpy_chk", "__strcat_chk"):
+            used = len(self.cstr(a, c)) if name == "__strcat_chk" else 0
+            if used >= c:
+                raise RuntimeError("checked string: unterminated destination")
+            data = self.cstr(b, c - used)
+            if used + len(data) >= c:
+                raise RuntimeError("checked string: guest buffer too small")
+            write(a + used, data + b"\0")
+            return a
+        if name == "printf":
+            output = self.format_args(
+                self.cstr(a), (self.uc.reg_read(UC_ARM64_REG_X0 + i) for i in range(1, 8))
+            )
+            self.logs.append(("stdout", output[:512].decode("utf8", "replace")))
+            return len(output)
+        if name == "isatty":
+            self.io.error(25 if a < 3 or a in self.file_api.fds else 9)
+            return 0
         if name == "getpid":
             return 1
         if name == "malloc":
@@ -634,7 +746,11 @@ class Host:
             msg = f"errno {a}".encode() + b"\0"
             write(b, msg[:c])
             return 0 if len(msg) <= c else 34
-        if name in ("__strncpy_chk2", "strncpy") and c <= 65536 and (name == "strncpy" or c <= d):
+        if (
+            name in ("__strncpy_chk2", "__strncpy_chk", "strncpy")
+            and c <= 65536
+            and (name == "strncpy" or c <= d)
+        ):
             write(a, self.cstr(b, c).ljust(c, b"\0"))
             return a
         if name in ("strrchr", "strchr"):
@@ -676,16 +792,7 @@ class Host:
                     raise RuntimeError("vsnprintf: guest buffer too small")
                 c, d = self.uc.reg_read(UC_ARM64_REG_X0 + 4), self.uc.reg_read(UC_ARM64_REG_X0 + 5)
             fmt = self.cstr(c)
-            if fmt == b"%.*g":
-                stack, _, top, gp, fp = struct.unpack("<QQQii", self.read(d, 32))
-                precision = self.first_vararg(d) & 0xFFFFFFFF
-                if precision > 999:
-                    raise RuntimeError("oversized float precision")
-                addr = top + fp if fp < 0 else stack + (8 if gp >= 0 else 0)
-                (value,) = struct.unpack("<d", self.read(addr, 8))
-                output = fmt % (precision, value)
-            else:
-                output = self.format_args(fmt, self.varargs(d))
+            output = self.format_args(fmt, self.varargs(d))
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)

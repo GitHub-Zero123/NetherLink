@@ -1,6 +1,6 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**已在 Windows 上从本地 APK 绘制出真实的加载界面；尚未进入菜单或世界**。
+独立实验，不接入发布包或 `nlk`。**已在 Windows 上从本地 APK 绘制真实加载界面，确认游戏内 CPython 2.7.13 已启动；尚未进入菜单或世界**。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
@@ -80,7 +80,7 @@ python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs 
 
 ### 复现更深的资源加载
 
-不加 `--ticks` 或 `--until-ready` 时仍然只做 40 轮探测。33% 是这一预算下的画面，不是固定的启动故障。
+没有指定停止条件时默认只做 40 轮探测。33% 是这一预算下的画面，不是固定的启动故障。
 继续用上面的 PowerShell 环境运行：
 
 ```powershell
@@ -96,14 +96,15 @@ $r | Format-List paused,blocked,ticks,guest_ms,heap,graphics
 `guest_ms` 是客端时间，不代表实际用时。
 
 [GuestHeap](heap.py) 对可释放的 C 分配按 16 字节对齐尺寸复用，JNI 句柄另按会话生命周期分配。
-初始映射 128 MiB，按需扩展，最高 416 MiB。本次 180 tick 复用 4,597,737 次，映射 240 MiB，
+初始映射 128 MiB，按需扩展，地址空间上限 1,536 MiB。堆位于线程栈与共享库之间，不预先提交全部页。本次 180 tick 复用 4,597,737 次，映射 240 MiB，
 存活的 malloc 请求约 124 MiB。这不含引擎 ELF、GPU、Python 元数据等，不是整个进程的工作集。
 
 ### 可选 Win64 原生短调用模块
 
 Windows x64 + MSVC，使用已安装的 Unicorn 2.1.4 wheel 的头文件及同一份 DLL。
 模块处理短 memcpy/memmove、memset、memcmp、memchr、strlen、strcmp、strncmp，
-并为 malloc/free 直接转发参数，复用同一个客端堆，不另设第二个分配器。
+并为 malloc/free、互斥锁加锁解锁直接转发参数，复用宿主的分配器和调度器。
+新 DLL 在满足目标缓冲区长度约束时还处理部分 `__*_chk` 接口；旧版 v1 自动回退。
 超出范围和其他接口仍由 Python 处理。只传入自己构建的可信 DLL。
 
 ```powershell
@@ -128,7 +129,7 @@ $r = Get-Content -Raw "$work/ready.json" | ConvertFrom-Json
 $r | Format-List engine_ready,ready_at_tick,top_screen,paused,blocked,heap
 ```
 
-`--until-ready` 和 `--ticks` 二选一。前者在第 180 次 tick 后给资源线程更长的 CPU 时间片，
+停止条件 `--ticks`、`--until-ready`、`--until-interpreter`、`--until-python`、`--until-world` 互斥。`--until-*` 在第 180 次 tick 后给资源线程更长的 CPU 时间片，
 最多轮询 4,096 次。只在收到 `MainActivity.setRuntimeMsg` 的 JSON 字段
 `native_call_rn == "event:engineIsReady()"` 时置 `engine_ready`。这是 Android 版
 [OfflineLauncher](../../../android/app/src/main/java/dev/netherlink/game/OfflineLauncher.java)
@@ -140,8 +141,62 @@ stdout 仍是最终 JSON。ANGLE 也可能向 stderr 写入编译器警告。
 本机一次完整冷启动（启用 Win64 模块）：`paused="engine ready"`、`engine_ready=true`、
 `ready_at_tick=599`，585 次换帧、10,944 次绘制、20 个客端线程。最后一帧为 **72%**；
 进度条不是协议状态。客端时间 12.569 秒，实际约 8 分钟。工作集超过 2 GiB，
-客端堆映射已达 400 MiB，接近 416 MiB 上限。这个版本只证明能收到事件，
-还不能据此推断可以稳定运行后续脚本或持续加载世界。
+此前探测到该事件时客端堆映射已达 400 MiB；切换到更大的地址空间是为了给后续初始化留余量。
+
+### 区分解释器启动、业务桥可用和进入世界
+
+| 停止条件 | 需要的证据 |
+| --- | --- |
+| `--until-ready` | 收到引擎就绪事件 |
+| `--until-interpreter` | 从客端的 `sys.modules` 确认游戏模块 `clientlevel` 已加载，不发送 RPC |
+| `--until-python` | 游戏自己算出 6 × 7，通过 `nativeJsCall` 回传答案和解释器版本 |
+| `--until-world` | 上述 RPC 验证通过，启动脚本返回成功且 `clientlevel` 确认存在有效关卡 |
+
+```powershell
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-interpreter --progress > "$work/interpreter.json"
+(Get-Content -Raw "$work/interpreter.json" | ConvertFrom-Json).interpreter
+```
+
+[interpreter.py](interpreter.py) 限于样本使用的 64 位 CPython 2.7 release ABI。只在客端堆范围内
+只读检查字典结构和 `sys.modules['sys']` 的对象身份，不执行客端脚本、不读取 Windows 进程地址。
+报告只包含平台、版本和少数已知模块名；布局不匹配时不猜测结果。它不是业务调用接口。
+
+启动时通过 `nativeCopyInnerAsset` 让引擎选择资源，按需把 APK 内的 `vanilla.mcp` 等文件挂进
+虚拟目录，供 `fopen` 使用。内部数据根、应用文件目录和旧外部存储不能混为同一个路径。
+例如把旧目录错误指向应用外部目录，会导致引擎停在存档迁移对话框。
+
+```powershell
+# 已设置 NL_ENGINE_APK、NL_ANGLE 和 NL_NATIVE_LIBC。只使用本地、可信的开发版 APK。
+python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-python --progress > "$work/python.json"
+$r = Get-Content -Raw "$work/python.json" | ConvertFrom-Json
+$r | Format-List paused,blocked,ticks,engine_ready,top_screen
+$r.offline | ConvertTo-Json -Depth 5
+```
+
+[offline.py](offline.py) 在收到就绪事件后的 `MainActivity.tick()` 内，沿 ARM64 客端原调用栈转入
+`nativeJsCall`。不在宿主调用 Python eval，不需要安装或转译 NetherLink APK。
+`--until-python` 必须收到匹配的 `Callback.Result`、成功码和正确的计算结果及解释器版本，
+单独收到 `engineIsReady`、回调被拒绝或看到加载动画都不算成功。
+每次只有一个请求在途，迟到或不匹配的结果不会被下一条请求消费。
+
+实验选项 `--until-world` 先做相同探测，再用仓库现有的
+[nl_start_world.py](../../../android/app/src/main/resources/netherlink/nl_start_world.py)
+尝试启动 `win64_test`。该选项依赖源码树中的脚本；默认卷只在当前进程内有效。
+若传入业务自定义的持久卷，脚本会使用其中的同名测试世界，请使用独立的测试卷。
+只读探测在收到 `Reject(-1)` 后可重试，确认关卡时也会重试尚未就绪的结果；启动脚本至多提交一次。
+只有 `offline.in_world=true` 才表示收到了进世界的确认。
+
+**当前阻塞**：本机游戏包在初始化中报告 `singletonMgr`、`webview` 导入失败。
+`offline.import_errors` 汇总已知模块和次数，不回传异常原文。调试会话里连续 60 次探测均收到
+`Reject(-1)`，未收到带结果的回调。目前不能判断是模块查找、环境差异还是缺少启动步骤。
+`--until-python` 和 `--until-world` 是验收目标，不是已跑通的里程碑；遇到阻塞返回 2 并保留 JSON。
+
+```powershell
+python -m unittest tools.spike.apk_host.test_offline -v
+# RPC 验收测试（需上面的环境变量；在当前样本上预计失败）：
+$env:NL_PYTHON_PROBE = '1'
+python -m unittest tools.spike.apk_host.test_offline.OfflineTests.test_real_guest -v
+```
 
 ### Windows 运行时体积与分层
 
@@ -172,6 +227,27 @@ PyInstaller 直接生成的目录约 53.66 MiB，但本机调用 Unicorn 时异�
 单独的转译进程负责游戏。关键约束是 [StoreOptions](../../../src/agent/core/include/netherlink/agent/mod_store.hpp)
 的 `filesDir/worldRoots` 使用真实文件系统路径；必须与游戏客端挂载共享同一份内容。
 当前默认的进程内内存卷并不提供这种跨进程共享。
+
+### Windows 原生存档配置 → 客端文件系统
+
+[world_store.cpp](win64/world_store.cpp) 直接静态链接 `NetherLink::agent_core`。
+这个独立的 Win64 测试工具只开放 `world.create`、`world.configure`、`world.list`，
+不启动网络服务。MSVC Release 实测约 0.71 MiB，不是完整的游戏运行时。
+
+```powershell
+cmake -S . -B "$work/store" -A x64 -DNETHERLINK_BUILD_SPIKES=ON
+cmake --build "$work/store" --target nl_spike_world_store --config Release
+$env:NL_WORLD_STORE = Join-Path $work 'store/tools/spike/Release/nl_spike_world_store.exe'
+python -m unittest tools.spike.apk_host.test_offline.OfflineTests.test_native_agent_to_guest_world_request -v
+$files = Join-Path $work 'sample-files'
+'{"id":"win64_test","seed":"4389","difficulty":"hard"}' | & $env:NL_WORLD_STORE $files world.create
+& $env:NL_WORLD_STORE $files world.list
+```
+
+给 `--until-world` 追加 `--world-config "$files/nl/worlds/win64_test.json"`，将单份配置快照
+只读挂到 `/data/files/nl/worlds`，世界 ID 取自配置。不会把 Windows 目录暴露给 APK。
+测试验证了 C++ 创建、更新、枚举、客端读取和启动请求参数；没有验证游戏已消费配置。
+这不是双向同步，世界数据和资源包仍需单独挂载。
 
 ## 实测与结论
 
@@ -266,4 +342,4 @@ print(worlds.space(), result["filesystem"])
 - [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
   Python 跳板、有界堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-下一步是通过与 Android 端相同的生命周期接口验证引擎的 Python 桥，再由原生业务层驱动离线存档。
+下一步是定位游戏内模块导入失败的差异，拿到第一条有效 RPC 结果后，再验证离线存档启动和持久化。

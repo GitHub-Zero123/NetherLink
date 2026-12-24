@@ -5,7 +5,23 @@
 #include <cstring>
 
 namespace {
-    enum class Operation : uint32_t { fallback, copy, fill, compare, find, length, strings, prefix, allocate, release };
+    enum class Operation : uint32_t {
+        fallback,
+        copy,
+        fill,
+        compare,
+        find,
+        length,
+        strings,
+        prefix,
+        allocate,
+        release,
+        lock,
+        unlock,
+        checked_length,
+        checked_copy,
+        checked_fill
+    };
 
     struct Slot {
         Operation op;
@@ -18,7 +34,7 @@ namespace {
         uint64_t count;
         Slot*    slots;
         void (*fallback)(uint32_t);
-        uint64_t (*heap)(uint32_t, uint64_t);
+        uint64_t (*unary)(uint32_t, uint64_t);
     };
 
     int order(int n) { return (n > 0) - (n < 0); }
@@ -31,29 +47,37 @@ namespace {
             || uc_reg_read(cpu, UC_ARM64_REG_X2, &c) != UC_ERR_OK)
             return false;
 
+        // Bounds failures use the same error path as the pure Python adapter.
+        if (op == Operation::checked_copy || op == Operation::checked_fill) {
+            uint64_t capacity{};
+            if (uc_reg_read(cpu, UC_ARM64_REG_X3, &capacity) != UC_ERR_OK || c > capacity) return false;
+            op = op == Operation::checked_copy ? Operation::copy : Operation::fill;
+        }
         unsigned char left[4096], right[4096];
-        if (op == Operation::length || op == Operation::strings || op == Operation::prefix) {
-            const auto limit = op == Operation::prefix ? c : UINT64_MAX;
+        const bool    length = op == Operation::length || op == Operation::checked_length;
+        if (length || op == Operation::strings || op == Operation::prefix) {
+            const auto limit = op == Operation::prefix ? c : (op == Operation::checked_length ? b : UINT64_MAX);
             for (uint64_t offset = 0; offset < 4096;) {
                 if (offset == limit) {
+                    if (length) return false;
                     result = 0;
                     return true;
                 }
                 // Stop at page boundaries: even a single-byte C string may
                 // end exactly at the last accessible byte of an ELF segment.
                 auto size = std::min<uint64_t>({128, limit - offset, 4096 - ((a + offset) & 4095)});
-                if (op != Operation::length) {
+                if (!length) {
                     size = std::min<uint64_t>(size, 4096 - ((b + offset) & 4095));
                     if (uc_mem_read(cpu, b + offset, right, size) != UC_ERR_OK) return false;
                 }
                 if (uc_mem_read(cpu, a + offset, left, size) != UC_ERR_OK) return false;
                 for (uint64_t i = 0; i < size; ++i) {
-                    if (op != Operation::length && left[i] != right[i]) {
+                    if (!length && left[i] != right[i]) {
                         result = left[i] < right[i] ? UINT64_MAX : 1;
                         return true;
                     }
                     if (!left[i]) {
-                        result = op == Operation::length ? offset + i : 0;
+                        result = length ? offset + i : 0;
                         return true;
                     }
                 }
@@ -96,11 +120,11 @@ namespace {
             const uint64_t offset = pc - 4 - bridge.base;
             if (offset % 8 == 0 && offset / 8 < bridge.count) {
                 auto& slot = bridge.slots[offset / 8];
-                if (slot.op == Operation::allocate || slot.op == Operation::release) {
+                if (slot.op >= Operation::allocate && slot.op <= Operation::unlock) {
                     uint64_t x0{};
                     if (uc_reg_read(cpu, UC_ARM64_REG_X0, &x0) == UC_ERR_OK) {
-                        // Keep a single allocator. Only the ABI marshalling is native.
-                        result = bridge.heap(static_cast<uint32_t>(slot.op), x0);
+                        // Keep the same heap and lock state. Only argument marshalling is native.
+                        result = bridge.unary(static_cast<uint32_t>(slot.op), x0);
                         ++slot.calls;
                         uc_reg_write(cpu, UC_ARM64_REG_X0, &result);
                         return;
@@ -121,3 +145,7 @@ extern "C" __declspec(dllexport) uc_err nl_libc_attach_v1(uc_engine* cpu, Bridge
 }
 
 extern "C" __declspec(dllexport) uc_err nl_libc_detach(uc_engine* cpu, uc_hook hook) { return uc_hook_del(cpu, hook); }
+
+extern "C" __declspec(dllexport) uint32_t nl_libc_max_operation() {
+    return static_cast<uint32_t>(Operation::checked_fill);
+}

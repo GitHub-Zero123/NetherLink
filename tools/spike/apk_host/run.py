@@ -17,13 +17,16 @@ from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
 
 from .angle import HEIGHT, WIDTH, Angle
 from .assets import AssetProvider
+from .interpreter import inspect_interpreter
 from .loader import load
 from .native import png
+from .offline import DEFAULT_WORLD, ENTRY, OfflineLaunch, mount_world_config
 from .runtime import Host
 from .vfs import FileSystem
 
 # Omit optional profiler startup and its consumers together, in guest relocations only.
 TRACY = {
+    "___tracy_connected",  # C client used by the embedded Python object allocator
     "_ZN5tracy15StartupProfilerEv",
     "_ZN5tracy11GetProfilerEv",
     "_ZN5tracy16ShutdownProfilerEv",
@@ -61,12 +64,31 @@ def run(
     assets: AssetProvider | None = None,
     native_libc=None,
     until_ready=False,
+    until_interpreter=False,
+    until_python=False,
+    until_world=False,
+    world_config=None,
     progress=None,
 ):
-    if until_ready and (not angle or ticks is not None):
-        raise ValueError("--until-ready requires --angle and cannot be combined with --ticks")
+    goals = [
+        name
+        for name, enabled in (
+            ("ready", until_ready),
+            ("interpreter", until_interpreter),
+            ("python", until_python),
+            ("world", until_world),
+        )
+        if enabled
+    ]
+    if goals and (len(goals) > 1 or not angle or ticks is not None):
+        raise ValueError(
+            "choose one of --until-ready, --until-interpreter, --until-python or --until-world "
+            "with --angle, without --ticks"
+        )
     if ticks is not None and (not angle or not 1 <= ticks <= MAX_TICKS):
         raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
+    if world_config is not None and not until_world:
+        raise ValueError("--world-config requires --until-world")
     if frame and not angle:
         raise ValueError("--frame requires --angle")
     if angle:
@@ -86,7 +108,8 @@ def run(
                 fs=fs,
                 assets=assets,
                 native_libc=native_libc,
-                until_ready=until_ready,
+                goal=goals[0] if goals else None,
+                world_config=world_config,
                 progress=progress,
             )
             if graphics and frame and graphics.frame:
@@ -111,14 +134,21 @@ def bootstrap(
     assets=None,
     native_libc=None,
     until_ready=False,
+    goal=None,
+    world_config=None,
     progress=None,
 ):
     host = Host(TRACY if probe else (), fs=fs, assets=assets, native_libc=native_libc)
-    host.until_ready = until_ready
+    if until_ready:
+        goal = "ready"
+    host.until_ready = goal is not None
     if progress:
         host.scheduler.progress = progress
     try:
-        return _bootstrap(host, apk, profile, activity, probe, graphics, ticks)
+        world_id = (
+            mount_world_config(host.fs, world_config) if world_config is not None else DEFAULT_WORLD
+        )
+        return _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal, world_id)
     finally:
         try:
             if host.native_libc:
@@ -127,12 +157,14 @@ def bootstrap(
             host.file_api.close_all()
 
 
-def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
+def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, world_id=DEFAULT_WORLD):
     host.angle = graphics
     jni = host.jni
     name, owner, methods = PROFILES[profile]
     libraries = load(host, apk, name)
     lib = libraries[-1]
+    if goal in ("python", "world"):
+        jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal == "world", world_id=world_id)
     result = {
         "libraries": [s.name for s in libraries],
         "relocations": sum(s.relocations for s in libraries),
@@ -176,6 +208,15 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
                         symbol, lib.exports[symbol], jni.env, jni.clazz("com/mojang/minecraftpe/" + cls)
                     )
             host.resume_worker()
+            # Android MainActivity.onCreate calls this once the game thread has
+            # published the activity. Let the APK select its own asset list.
+            copy_assets = lib.exports.get(
+                "Java_com_mojang_minecraftpe_MainActivity_nativeCopyInnerAsset"
+            )
+            if copy_assets:
+                host.call("nativeCopyInnerAsset", copy_assets, jni.env, jni.activity)
+            if goal in ("interpreter", "python", "world"):
+                OfflineLaunch.check_assets(host.fs)
             for event, signature, params in [
                 ("onStartNative", "(J)V", ()),
                 ("onResumeNative", "(J)V", ()),
@@ -193,20 +234,36 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
             # Empty ALooper polls are not Android ticks. Allow startup slack but
             # bound the run if the activity never begins calling tick().
             budget = 4096 if host.until_ready else POLL_BUDGET + (ticks or 0)
+            next_inspection = 0
             for _ in range(budget):
                 previous = host.scheduler.now
                 swaps = graphics.info["swaps"] if graphics else 0
                 host.resume_worker()
                 if graphics and graphics.info["swaps"] > swaps:
                     host.scheduler.finish_frame(previous)
-                if host.until_ready and jni.ready_at is not None:
-                    result["paused"] = "engine ready"
+                if jni.launch is not None and jni.launch.done:
+                    result["paused"] = "in world" if goal == "world" else "python ready"
                     break
+                if jni.ready_at is not None:
+                    if goal == "ready":
+                        result["paused"] = "engine ready"
+                        break
+                    if goal == "interpreter" and jni.ticks >= next_inspection:
+                        next_inspection = jni.ticks + 32
+                        info = inspect_interpreter(host)
+                        if info and "clientlevel" in info["loaded"]:
+                            result["interpreter"] = info
+                            result["paused"] = "interpreter loaded"
+                            break
                 if ticks is not None and jni.ticks >= ticks:
                     result["paused"] = "tick target reached"
                     break
             else:
                 result["paused"] = "poll budget"
+                if jni.launch and jni.ready_at is not None:
+                    raise RuntimeError(f"offline launch budget exhausted at {jni.launch.stage}")
+                if goal == "interpreter" and jni.ready_at is not None:
+                    raise RuntimeError("guest interpreter not observed")
                 if host.until_ready:
                     raise RuntimeError("engine readiness not observed")
                 if ticks is not None:
@@ -227,6 +284,10 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks):
         result["events"] = host.events
         result["ticks"] = jni.ticks
         result["engine_ready"] = jni.ready_at is not None
+        if jni.launch:
+            result["offline"] = jni.launch.report()
+            if jni.ready_at is not None and not jni.launch.proof:
+                result["interpreter"] = inspect_interpreter(host)
         result["ready_at_tick"] = jni.ready_at
         result["top_screen"] = jni.top_screen
         result["heap"] = host.heap.stats()
@@ -272,6 +333,9 @@ class Progress:
                 "swaps": host.angle.info["swaps"] if host.angle else 0,
                 "heap_reuses": host.heap.reused,
                 "engine_ready": host.jni.ready_at is not None,
+                "stage": host.jni.launch.stage
+                if host.jni.launch and host.jni.ready_at is not None
+                else "bootstrap",
             }
         )
 
@@ -300,6 +364,26 @@ if __name__ == "__main__":
         help="run until setRuntimeMsg reports engineIsReady (requires --angle)",
     )
     parser.add_argument("--progress", action="store_true", help="periodic JSON status on stderr")
+    parser.add_argument(
+        "--until-interpreter",
+        action="store_true",
+        help="check guest CPython modules without issuing RPCs (requires --angle)",
+    )
+    parser.add_argument(
+        "--until-python",
+        action="store_true",
+        help="wait for a verified game Python reply (requires --angle)",
+    )
+    parser.add_argument(
+        "--until-world",
+        action="store_true",
+        help="launch an isolated offline test world and confirm it via game Python",
+    )
+    parser.add_argument(
+        "--world-config",
+        type=Path,
+        help="mount one native agent_core world JSON read-only (requires --until-world)",
+    )
     args = parser.parse_args()
     try:
         report = run(
@@ -312,6 +396,10 @@ if __name__ == "__main__":
             args.ticks,
             native_libc=args.native_libc,
             until_ready=args.until_ready,
+            until_interpreter=args.until_interpreter,
+            until_python=args.until_python,
+            until_world=args.until_world,
+            world_config=args.world_config,
             progress=Progress(lambda item: print(json.dumps(item), file=sys.stderr, flush=True))
             if args.progress
             else None,

@@ -294,17 +294,26 @@ class Angle:
             getattr(self.gl, name)(I(a), ids)
             write(b, bytes(ids))
             return 0
+        if name == "glGetTexParameteriv" and b in (0x2800, 0x2801, 0x2802, 0x2803):
+            value = I()
+            self.gl.glGetTexParameteriv(I(a), I(b), ct.byref(value))
+            write(c, struct.pack("<i", value.value))
+            return 0
         if name == "glTexStorage2D":
             height = h.uc.reg_read(UC_ARM64_REG_X0 + 4) & 0xFFFFFFFF
             if d > 8192 or height > 8192 or d * height > 16 << 20:
                 raise RuntimeError("guest texture storage limit")
             self.gl.glTexStorage2D(I(a), I(b), I(c), I(d), I(height))
             return 0
-        if name == "glTexSubImage2D":
-            width, height, fmt, kind = (
+        if name in ("glTexImage2D", "glTexSubImage2D"):
+            fifth, sixth, fmt, kind = (
                 h.uc.reg_read(UC_ARM64_REG_X0 + i) & 0xFFFFFFFF for i in range(4, 8)
             )
             (ptr,) = struct.unpack("<Q", h.read(h.uc.reg_read(UC_ARM64_REG_SP), 8))
+            full = name == "glTexImage2D"
+            width, height = (d, fifth) if full else (fifth, sixth)
+            if full and (sixth or c not in (0x1908, 0x8058)):
+                raise RuntimeError("unsupported GL border or internal texture format")
             if fmt != 0x1908 or kind != 0x1401 or width * height > 16 << 20:
                 raise RuntimeError(f"unsupported texture format {fmt:#x}/{kind:#x} {width}x{height}")
             # Never expose guest pointers to the driver, even as offsets into a PBO.
@@ -313,10 +322,8 @@ class Angle:
                 self.gl.glGetIntegerv(I(key), ct.byref(value))
                 if value.value not in ((1, 2, 4) if key == 0xCF5 else (0,)):
                     raise RuntimeError(f"non-contiguous GL unpack {key:#x}")
-            data = h.read(ptr, width * height * 4)
-            self.gl.glTexSubImage2D(
-                I(a), I(b), I(c), I(d), I(width), I(height), I(fmt), I(kind), S(data)
-            )
+            data = None if full and not ptr else S(h.read(ptr, width * height * 4))
+            getattr(self.gl, name)(I(a), I(b), I(c), I(d), I(fifth), I(sixth), I(fmt), I(kind), data)
             self.info["texture_uploads"] = self.info.get("texture_uploads", 0) + 1
             return 0
         if name == "glBufferData" and b <= 64 << 20:
@@ -386,14 +393,26 @@ class Angle:
                 write(h.uc.reg_read(UC_ARM64_REG_X0 + i), data)
             return 0
         if (
-            name in ("glUniform4fv", "glUniform1iv", "glUniformMatrix4fv", "glUniformMatrix3fv")
+            name
+            in (
+                "glUniform1fv",
+                "glUniform2fv",
+                "glUniform3fv",
+                "glUniform4fv",
+                "glUniform1iv",
+                "glUniform2iv",
+                "glUniform3iv",
+                "glUniform4iv",
+                "glUniformMatrix4fv",
+                "glUniformMatrix3fv",
+            )
             and b <= 4096
         ):
             if name.startswith("glUniformMatrix"):
                 stride = 64 if name == "glUniformMatrix4fv" else 36
                 getattr(self.gl, name)(I(a), I(b), I(c), S(h.read(d, b * stride)))
             else:
-                stride = 16 if name == "glUniform4fv" else 4
+                stride = int(name[-3]) * 4
                 getattr(self.gl, name)(I(a), I(b), S(h.read(c, b * stride)))
             return 0
         if name == "glVertexAttribPointer":

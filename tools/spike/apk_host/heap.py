@@ -6,9 +6,9 @@ from collections import defaultdict
 
 from unicorn import UC_PROT_READ, UC_PROT_WRITE
 
-BASE = 0x2000000
+BASE = 0x40000000  # Above all guest thread stacks, below the DSOs at 4 GiB.
 INITIAL = 128 << 20
-LIMIT = 416 << 20  # ends below the scheduler's 0x20000000 stack region
+LIMIT = 1536 << 20  # address-space limit; pages are added on demand
 CHUNK = 16 << 20
 
 

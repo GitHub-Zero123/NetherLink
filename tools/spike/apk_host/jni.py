@@ -8,6 +8,7 @@ import uuid
 from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_X0
 
 from .assets import asset_path, install
+from .offline import CALLBACK
 from .package_info import package_hash
 
 MAIN = "com/mojang/minecraftpe/MainActivity"
@@ -19,13 +20,14 @@ MODEL = "NetherLink Win64"
 
 # Class and method lookup is symbolic. Invocation is strict: no universal null/zero stub.
 MAIN_STRINGS = {
-    "getInternalStoragePath": "/data/files",
+    "getInternalStoragePath": "/data",  # getDataDir(), parent of getFilesDir()
     "getExternalStoragePath": "/sdcard/files",
     "getFilesStoragePath": "/data/files",
-    "getFileSharingStoragePath": "/data/files",
+    "getFileSharingStoragePath": "/sdcard/files",
     "getGalleryPath": "/sdcard/Pictures",
     "getDeviceModel": MODEL,
     "getSysLanguage": "zh_CN",
+    "getOSName": "android",
     "getOSVersion": "15",
     "getLegacyDeviceID": "",
 }
@@ -39,6 +41,7 @@ CPU_STRINGS = {
     "getBoard": "netherlink",
 }
 MAIN_INTS = {
+    "getCaretPosition": 0,  # no active input field
     "getLogoStep": 3,  # No Java splash view; final state set by MainActivity$10.
     "getAndroidVersion": 35,
     "getDisplayWidth": 1280,
@@ -84,6 +87,7 @@ class Jni:
         self.invoked = []
         self.ticks = 0
         self.ready_at = None
+        self.launch = None
         self.top_screen = None
         self.natives = {}
         self.fields = {}
@@ -107,6 +111,11 @@ class Jni:
                 return name
         raise RuntimeError(f"unknown jclass {handle:#x}")
 
+    def pause_probe(self):
+        if self.host.scheduler.threads[1].wait == ("host", 0):
+            self.host.scheduler.pause = True
+            self.host.uc.emu_stop()
+
     def runtime_message(self, message):
         # Only retain the two lifecycle signals. Other messages can contain
         # arbitrary game data and should not be echoed in the probe report.
@@ -119,9 +128,8 @@ class Jni:
         if self.ready_at is None and status.get("native_call_rn") == "event:engineIsReady()":
             self.ready_at = self.ticks
             self.host.logs.append(("MainActivity", "event:engineIsReady()"))
-            if self.host.until_ready and self.host.scheduler.threads[1].wait == ("host", 0):
-                self.host.scheduler.pause = True
-                self.host.uc.emu_stop()
+            if self.host.until_ready and self.launch is None:
+                self.pause_probe()
         screen = status.get("top_screen")
         if isinstance(screen, str):
             self.top_screen = screen
@@ -135,6 +143,9 @@ class Jni:
         if static != (slot in (115, 130, 142)) or (static and receiver != self.clazz(owner)):
             raise RuntimeError(f"invalid static dispatch for {method}")
         self.invoked.append(method)
+        if owner == CALLBACK and slot == 62 and self.launch is not None:
+            self.launch.complete(self, receiver, name, sig, self.host.varargs(args))
+            return 0
         if owner == "java/security/Signature":
             arg = self.host.first_vararg(args)
             if slot == 115 and (name, sig) == (
@@ -274,7 +285,16 @@ class Jni:
                     "getLegacyExternalStoragePath",
                     "(Ljava/lang/String;)Ljava/lang/String;",
                 ):
-                    return self.string("/sdcard/files")
+                    # The legacy public directory and the app-specific external
+                    # directory are distinct. Reporting the latter as both causes
+                    # the engine to wait for an impossible migration to itself.
+                    child = self.strings[self.host.first_vararg(args)]
+                    path = "/sdcard/" + child.lstrip("/")
+                    try:
+                        legacy = self.host.fs.stat(path).directory and self.host.fs.writable(path)
+                    except OSError:
+                        legacy = False
+                    return self.string("/sdcard" if legacy else "")
                 if (name, sig) == ("getHardwareInfo", f"()L{HARDWARE};"):
                     return self.hardware
                 if (name, sig) == ("getBatteryMonitor", f"()L{BATTERY};"):
@@ -317,10 +337,7 @@ class Jni:
                 return 0
             if slot == 62 and (name, sig) == ("setVolume", "(F)V"):
                 # JNI ... promotes float to double; AArch64 has its own FP save area.
-                stack, _, top, _, offset = struct.unpack("<QQQii", self.host.read(args, 32))
-                (self.volume,) = struct.unpack(
-                    "<d", self.host.read(top + offset if offset < 0 else stack, 8)
-                )
+                self.volume = self.host.varargs(args).double()
                 return 0
             if slot == 62 and (name, sig) == ("setKeepScreenOnFlag", "(Z)V"):
                 self.keep_screen_on = bool(self.host.first_vararg(args) & 1)
@@ -338,7 +355,7 @@ class Jni:
                 return 0
             if slot == 62 and (name, sig) == ("tick", "()V"):
                 self.ticks += 1
-                return 0
+                return self.launch.tick(self) if self.launch else 0
             if slot == 62 and (name, sig) == ("runNativeCallbackOnUiThread", "(J)V"):
                 self.host.scheduler.invoke_ui(
                     self.ui_entry, (self.env, self.activity, self.host.first_vararg(args))
@@ -374,6 +391,31 @@ class Jni:
                 self.language = self.strings[next(argv)]
                 self.country = self.strings[next(argv)]
                 return 0
+            if slot == 62 and (name, sig) == ("hideLogo", "(Z)V"):
+                self.logo_hidden = True
+                return 0
+            if slot == 62 and (name, sig) == ("deviceIdCorrelationStart", "()V"):
+                self.host.logs.append(("Host", "device correlation unavailable (offline)"))
+                return 0
+            if slot == 62 and (name, sig) == (
+                "postPyErrorDump",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+            ):
+                if self.launch:
+                    message = self.strings.get(self.host.first_vararg(args), "")
+                    self.launch.python_error(self.ticks, message)
+                # Offline diagnostic only: do not forward guest exception data.
+                self.host.logs.append(("Host", "guest reported postPyErrorDump"))
+                return 0
+            if slot == 62 and (name, sig) == ("extendFunc", "(Ljava/lang/String;)V"):
+                request = json.loads(self.strings[self.host.first_vararg(args)])
+                if isinstance(request, dict) and request.get("methodId") == "extMpayConfig":
+                    self.host.logs.append(("Host", "payment SDK unavailable (offline)"))
+                    return 0
+            if slot == 38 and (name, sig) == ("unisdkInit", "()Z"):
+                # Same offline lifecycle as NetherLink's NlGameActivity.
+                self.host.logs.append(("Host", "unisdk_init_skipped"))
+                return 1
             if slot == 50 and sig == "()I" and name in MAIN_INTS:
                 return MAIN_INTS[name]
             if slot == 53 and sig == "()J":

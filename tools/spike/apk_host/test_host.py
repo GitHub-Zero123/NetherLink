@@ -248,6 +248,87 @@ class HostTest(unittest.TestCase):
         verifier.update(b"different")
         self.assertFalse(verifier.verify(signature))
 
+    def test_semaphore_wakeup_and_timeout(self):
+        h = Host()
+        s = h.scheduler
+        sem = h.alloc(32)
+        self.assertEqual(s.semaphore("sem_init", sem, 0, 1), 0)
+        self.assertEqual(s.semaphore("sem_trywait", sem, 0, 0), 0)
+        self.assertEqual(s.semaphore("sem_trywait", sem, 0, 0), -1)
+        self.assertEqual(h.read(s.current.errno, 4), struct.pack("<i", 11))
+        s.semaphore("sem_wait", sem, 0, 0)
+        self.assertEqual(s.current.wait, ("sem", sem))
+        s.spawn(h.trap("gettid"), 0)
+        s.current = s.threads[2]
+        s.semaphore("sem_post", sem, 0, 0)
+        self.assertIsNone(s.threads[1].wait)
+        self.assertEqual(s.semaphores[sem], 0)
+        deadline = h.blob(struct.pack("<qq", *divmod(s.now + s.epoch, 10**9)))
+        s.semaphore("sem_timedwait", sem, deadline, 0)
+        s.choose()
+        s.choose()
+        self.assertEqual(s.threads[2].io_result, (1 << 64) - 1)
+        self.assertEqual(h.read(s.threads[2].errno, 4), struct.pack("<i", 110))
+
+    def test_python_frexp_ldexp_signed_exponent(self):
+        from unicorn.arm64_const import UC_ARM64_REG_D0
+
+        h = Host()
+        output = h.alloc(4)
+
+        def bits(value):
+            return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+        h.uc.reg_write(UC_ARM64_REG_D0, bits(0.125))
+        h.dispatch("frexp", output, 0, 0, 0)
+        self.assertEqual(h.uc.reg_read(UC_ARM64_REG_D0), bits(0.5))
+        self.assertEqual(h.read(output, 4), struct.pack("<i", -2))
+        h.dispatch("ldexp", 0xFFFFFFFE, 0, 0, 0)
+        self.assertEqual(h.uc.reg_read(UC_ARM64_REG_D0), bits(0.125))
+
+    def test_texture_image_upload_copies_a_guest_buffer(self):
+        import ctypes
+        from unittest.mock import Mock
+
+        from unicorn.arm64_const import UC_ARM64_REG_SP, UC_ARM64_REG_X0
+
+        from .angle import Angle
+
+        h = Host()
+        gl = Angle.__new__(Angle)
+        gl.egl, gl.gl, gl.handles, gl.info = None, Mock(), {}, {}
+
+        def get_integer(key, dest):
+            dest._obj.value = 4 if key.value == 0xCF5 else 0
+
+        gl.gl.glGetIntegerv.side_effect = get_integer
+        pixels = b"\x00\x01\x02\x03" * 2
+        sp = h.blob(struct.pack("<Q", h.blob(pixels)))
+        h.uc.reg_write(UC_ARM64_REG_SP, sp)
+        for i, arg in enumerate((1, 0, 0x1908, 0x1401), 4):
+            h.uc.reg_write(UC_ARM64_REG_X0 + i, arg)
+        gl.dispatch(h, "glTexImage2D", 0xDE1, 0, 0x1908, 2)
+        self.assertEqual(ctypes.string_at(gl.gl.glTexImage2D.call_args.args[-1], 8), pixels)
+        h.uc.mem_write(sp, bytes(8))
+        gl.dispatch(h, "glTexImage2D", 0xDE1, 0, 0x1908, 2)
+        self.assertIsNone(gl.gl.glTexImage2D.call_args.args[-1])
+        h.uc.reg_write(UC_ARM64_REG_X0 + 6, 0x1907)
+        with self.assertRaisesRegex(RuntimeError, "unsupported texture format"):
+            gl.dispatch(h, "glTexImage2D", 0xDE1, 0, 0x1908, 2)
+        self.assertEqual(gl.gl.glTexImage2D.call_count, 2)
+
+    def test_checked_guest_strings(self):
+        h = Host()
+        dest = h.alloc(4)
+        src = h.blob(b"abc\0")
+        self.assertEqual(h.dispatch("__strcpy_chk", dest, src, 4, 0), dest)
+        self.assertEqual(h.cstr(dest), b"abc")
+        with self.assertRaises(RuntimeError):
+            h.dispatch("__strcat_chk", dest, src, 4, 0)
+        dup = h.dispatch("strndup", dest, 2, 0, 0)
+        self.assertEqual(h.cstr(dup), b"ab")
+        h.heap.free(dup)
+
     def test_poll_resume_does_not_starve_resource_threads(self):
         h = Host()
         s = h.scheduler
@@ -360,6 +441,20 @@ class HostTest(unittest.TestCase):
         h.uc.mem_write(tail, b"a\0")
         self.assertEqual(call("strlen", tail), 1)
         self.assertEqual(h.native_libc.counts()["strlen"], 1)
+        self.assertEqual(call("__strlen_chk", tail, 2), 1)
+        with self.assertRaisesRegex(RuntimeError, "unterminated"):
+            call("__strlen_chk", tail, 1)
+        self.assertEqual(call("__memmove_chk", b, a, 3, 3), b)
+        with self.assertRaisesRegex(RuntimeError, "buffer too small"):
+            call("__memcpy_chk", b, a, 3, 2)
+        self.assertEqual(call("pthread_mutex_lock", a), 0)
+        self.assertEqual(h.scheduler.locks[a], (1, 1))
+        self.assertEqual(call("pthread_mutex_unlock", a), 0)
+        self.assertNotIn(a, h.scheduler.locks)
+        if h.native_libc.max_op >= 14:
+            self.assertEqual(h.native_libc.counts()["pthread_mutex_lock"], 1)
+            self.assertEqual(h.native_libc.counts()["__memmove_chk"], 1)
+            self.assertEqual(h.native_libc.counts()["__memcpy_chk"], 0)
         big = h.alloc(8192)
         self.assertEqual(call("memset", big, 42, 8192), big)
         self.assertEqual(h.read(big, 8192), b"*" * 8192)
@@ -423,6 +518,44 @@ class HostTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--until-ready"):
             run("not-used", "engine", angle="not-used", ticks=1, until_ready=True)
 
+    def test_va_list_mixed_float_and_integer_arguments(self):
+        h = Host()
+        gp = h.blob(struct.pack("<QQ", h.blob(b"sample\0"), 42))
+        fp = h.blob(struct.pack("<d", 1.25))
+        stack = h.blob(struct.pack("<Qd", 17, 3.5))
+        args = h.blob(struct.pack("<QQQii", stack, gp + 16, fp + 16, -16, -16))
+        self.assertEqual(h.format_args(b"%s,%d,%.2f,%d,%g", h.varargs(args)), b"sample,42,1.25,17,3.5")
+
+    def test_storage_roots_do_not_migrate_onto_themselves(self):
+        from .jni import MAIN, STRING
+        from .memory_volume import MemoryVolume
+
+        h = Host()
+        j = h.jni
+
+        def query(name, arg=None):
+            sig = STRING if arg is None else "(Ljava/lang/String;)Ljava/lang/String;"
+            ident = j.dispatch(
+                "jni:33",
+                j.env,
+                j.clazz(MAIN),
+                h.blob(name.encode() + b"\0"),
+                h.blob(sig.encode() + b"\0"),
+            )
+            stack = h.blob(struct.pack("<Q", j.string(arg))) if arg else 0
+            va = h.blob(struct.pack("<QQQii", stack, 0, 0, 0, 0))
+            return j.strings[j.invoke(35, j.activity, ident, va)]
+
+        self.assertEqual(query("getInternalStoragePath"), "/data")
+        self.assertEqual(query("getFilesStoragePath"), "/data/files")
+        self.assertEqual(query("getFileSharingStoragePath"), "/sdcard/files")
+        self.assertEqual(query("getExternalStoragePath"), "/sdcard/files")
+        legacy = "getLegacyExternalStoragePath"
+        self.assertEqual(query(legacy, "games/com.netease"), "")
+        h.fs.mount("/sdcard/games/com.netease", MemoryVolume())
+        self.assertEqual(query(legacy, "games/com.netease"), "/sdcard")
+        self.assertEqual(query(legacy, "../data/files"), "")
+
     def test_reject_non_elf(self):
         apk = BytesIO()
         with ZipFile(apk, "w") as z:
@@ -460,6 +593,10 @@ class LocalApkTest(unittest.TestCase):
         self.assertGreater(r["calls"]["AAsset_read"], 0)
         self.assertIn("getScreenHeight", [key[2] for key in r["invoked"]])
         self.assertIn("getSecureId", [k[2] for k in r["invoked"]])
+        self.assertIn(
+            ("assets/vanilla.mcp", "/data/files/games/com.netease/vanilla.mcp", 1),
+            r["asset_copies"],
+        )
         self.assertEqual(
             r["lifecycle"],
             [
