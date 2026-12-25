@@ -30,23 +30,41 @@ namespace nldyn {
         std::shared_ptr<uint8_t[]> bytes;
     };
 
-    // Reserve virtual addresses, not physical memory. Keep an uncommitted
-    // guard after the last byte for unaligned vector accesses. No guest page
-    // is executable on the host. High mappings keep using checked callbacks.
+    // Layout: RW page tags | inaccessible guard | guest bytes | inaccessible guard.
+    // The translator folds signed 16-bit displacements, so even an unaligned
+    // vector access at either end cannot reach the tags or another mapping.
     class Arena {
         static constexpr Addr limit = 1ull << addressBits;
-        uint8_t*     data = static_cast<uint8_t*>(VirtualAlloc(nullptr, limit + page, MEM_RESERVE, PAGE_NOACCESS));
-        static DWORD protection(unsigned mode) {
+        static constexpr Addr guard = 65536, tags = limit / page;
+        uint8_t*              flags{};
+        uint8_t*              data{};
+        static DWORD          protection(unsigned mode) {
             if (!(mode & R)) return PAGE_NOACCESS;
             return mode & W ? PAGE_READWRITE : PAGE_READONLY;
         }
 
     public:
-        Arena()                        = default;
+        Arena() {
+#ifdef NL_COUNTED_TRACES
+            flags =
+                static_cast<uint8_t*>(VirtualAlloc(nullptr, tags + guard + limit + guard, MEM_RESERVE, PAGE_NOACCESS));
+            if (!flags) return;
+            if (!VirtualAlloc(flags, tags, MEM_COMMIT, PAGE_READWRITE)) {
+                VirtualFree(flags, 0, MEM_RELEASE);
+                flags = nullptr;
+                return;
+            }
+            data = flags + tags + guard;
+#endif
+        }
+        void publish(Addr start, const Region& r) {
+            if (start >= limit || r.bytes.get() != data + start) return;
+            std::memset(flags + start / page, r.mode == (R | W), (r.end - start) / page);
+        }
         Arena(const Arena&)            = delete;
         Arena& operator=(const Arena&) = delete;
         ~Arena() {
-            if (data) VirtualFree(data, 0, MEM_RELEASE);
+            if (flags) VirtualFree(flags, 0, MEM_RELEASE);
         }
         uintptr_t                  base() const { return reinterpret_cast<uintptr_t>(data); }
         std::shared_ptr<uint8_t[]> allocate(Addr start, size_t size, unsigned mode) {
@@ -120,6 +138,7 @@ namespace nldyn {
         }
 
         void publish(Addr start, const Region& r) {
+            if (arena.base()) return arena.publish(start, r);
             // Only RW pages use direct loads and stores. All others, including
             // high anonymous mappings, fall back to checked memory callbacks.
             for (Addr p = start; p < r.end && p < (1ull << addressBits); p += page)
@@ -130,7 +149,7 @@ namespace nldyn {
 
     public:
         uintptr_t          fastBase() const { return arena.base(); }
-        std::vector<void*> pages = std::vector<void*>(1ull << (addressBits - 12));
+        std::vector<void*> pages = std::vector<void*>(arena.base() ? 0 : (1ull << (addressBits - 12)));
 
         void change(Addr start, Addr size, unsigned mode, int op) {
             const Addr end = start + size;
@@ -264,7 +283,7 @@ namespace nldyn {
             if (cacheDir) {
                 storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                storage.persistent_directory /= L"trace-v2";
+                storage.persistent_directory /= L"trace-v4";
 #endif
                 // Hold the restored hot working set plus the newly warmed world
                 // without repeatedly retiring regions during level loading.
@@ -284,7 +303,7 @@ namespace nldyn {
             cfg.global_monitor                                           = &monitor;
             cfg.shared_code_cache                                        = cache;
             cfg.tpidr_el0                                                = &tls;
-            cfg.page_table                                               = mem.pages.data();
+            cfg.page_table                                               = mem.fastBase() ? nullptr : mem.pages.data();
             cfg.page_table_address_space_bits                            = addressBits;
             cfg.silently_mirror_page_table                               = false;
             cfg.detect_misaligned_access_via_page_table                  = 16 | 32 | 64 | 128;

@@ -1,6 +1,7 @@
 #include "../cpu_api.hpp"
 #include "timing.hpp"
 #include "game_clock.hpp"
+#include "guest_mutex.hpp"
 #include <thread>
 #include <iostream>
 #include <bit>
@@ -98,13 +99,27 @@ namespace {
         pause      = false;
         t.state.pc = code;
         check(t.run() == 2 && t.state.x[0] == 13 && t.slots[0].calls == 2);
+        std::array<uint64_t, 4> stats{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; stats[3] < 128; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < timeout);
+            t.state.pc   = code;
+            t.state.x[0] = 12;
+            check(t.run() == 2 && t.state.x[0] == 13);
+            nl_dyn_counters(t.cpu.get(), stats.data());
+        }
+        pause        = true;
+        t.state.pc   = code;
+        t.state.x[0] = 12;
+        check(t.run() == rescheduleEvent && t.state.pc == code + 4 && t.state.x[0] == 13);
+        const auto handled = t.slots[0].calls;
         // A slow path must see the original arguments, not an uncommitted result.
         nl_dyn_set_fast_call(t.cpu.get(), nullptr, [](void*, uint32_t, const Addr*, Addr* result) noexcept {
             *result = 0;
             return FastResult::defer;
         });
         t.state.pc = code;
-        check(t.run() == 1 && t.state.x[0] == 13 && t.slots[0].calls == 2);
+        check(t.run() == 1 && t.state.pc == code + 4 && t.state.x[0] == 13 && t.slots[0].calls == handled);
         nl_dyn_set_fast_call(t.cpu.get(), nullptr, nullptr);
         t.state.pc = code;
         check(t.run() == 1 && t.state.x[0] == 13);
@@ -150,6 +165,25 @@ namespace {
             std::cerr << "branch=" << branch << " hot=" << hot[0] << "," << hot[1] << " samples=" << after[2]
                       << " hits=" << after[3] << "\n";
         check(hot[0] && hot[1]);
+    }
+    void guardChain() {
+        // Four TBZ instructions can branch straight to the final SVC.
+        Test                    t{0x360000a0, 0x36080080, 0x36100060, 0x36180040, 0x91000442, stop};
+        std::array<uint64_t, 4> stats{};
+        unsigned                hot[5]{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; *std::min_element(hot, hot + 5) < 32; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < timeout);
+            auto edge     = i % 5;
+            t.state.x[0]  = (1u << edge) - 1;
+            t.state.x[2]  = 0;
+            t.state.pc    = code;
+            auto previous = stats;
+            check(t.run() == 2 && t.state.x[2] == (edge == 4));
+            nl_dyn_counters(t.cpu.get(), stats.data());
+            check(stats[0] - previous[0] == edge + 2);
+            if (stats[3] > previous[3]) ++hot[edge];
+        }
     }
     void guardedUnsupported() {
         // A feature check skips CAS (not decoded by this pinned backend).
@@ -255,16 +289,16 @@ namespace {
     }
     void hotMemory() {
         // Force promotion before checking boundaries, permission changes and stale pages.
-        // ldr x0,[x1]; str x0,[x2]; b +4; svc #1
-        Test           t{0xf9400020, 0xf9000040, 0x14000001, stop};
+        // ldr x0,[x1,#8]; str x0,[x2,#8]; b +4; svc #1
+        Test           t{0xf9400420, 0xf9000440, 0x14000001, stop};
         constexpr Addr limit = 1ull << 35;
         check(!nl_dyn_map(t.cpu.get(), data, 2 * page, 3, 0));
         check(!nl_dyn_map(t.cpu.get(), limit - page, page, 1, 0));
         check(!nl_dyn_map(t.cpu.get(), limit, page, 3, 0));
         Addr value = 0x87abcdef12345678;
         t.transfer(data, value, true);
-        t.state.x[1] = data;
-        t.state.x[2] = data + page;
+        t.state.x[1] = data - 8;
+        t.state.x[2] = data + page - 8;
         std::array<uint64_t, 4> stats{};
         auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         for (unsigned i = 0; stats[3] < 128; ++i) {
@@ -275,19 +309,54 @@ namespace {
         }
         // Unaligned read crosses the guard, then reuse the same address after unmap.
         t.transfer(limit - 3, value, true);
-        t.state.x[1] = limit - 3;
+        t.state.x[1] = limit - 11;
+        t.state.pc   = code;
+        check(t.run() == 2 && t.state.x[0] == value);
+        // Even a base inside the arena can have an effective address outside.
+        t.transfer(limit, value, true);
+        t.state.x[1] = limit - 8;
         t.state.pc   = code;
         check(t.run() == 2 && t.state.x[0] == value);
         check(!nl_dyn_map(t.cpu.get(), data, page, 3, 1));
         check(!nl_dyn_map(t.cpu.get(), data, page, 1, 0));
-        t.state.x[1] = data;
+        t.state.x[1] = data - 8;
         t.state.pc   = code;
         check(t.run() == 2 && t.state.x[0] == 0);
         check(!nl_dyn_map(t.cpu.get(), data + page, page, 1, 2));
         t.state.pc = code;
         check(t.run() < 0 && std::string_view(nl_dyn_error(t.cpu.get())).starts_with("write"));
     }
+    void mutexes() {
+        apk::GuestMutexes m;
+        constexpr Addr    a = 8, b = 4096; // collide after folding the page number
+        check(m.acquire(a, 1) && m.acquire(b, 2) && m.acquire(a, 1));
+        check(!m.acquire(a, 3) && !m.acquire(a, 31, true) && !m.acquire(a, 0, true));
+        check(!m.acquire(b, 4, true) && !m.release(a, 1));
+        check(m.release(a, 1) == 0);
+        check(m.acquire(a, 0) && m.release(a, 0) == 31);
+        check(m.release(b, 2) == 4);
+        check(m.acquire(b, 4) && !m.release(b, 4));
+        check(m.acquire(a, 31) && !m.release(a, 31));
+        bool threw = false;
+        try {
+            m.release(a, 31);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw);
+    }
     void frames() {
+        using namespace std::chrono_literals;
+        apk::GameplayMeter live(2);
+        auto               base = apk::FrameMeter::Clock::time_point{};
+        check(!live.record(base, 1280, 720, true));
+        check(!live.record(base + 5ms, 1280, 720, true));
+        check(!live.record(base + 1s, 1280, 720, false));
+        check(!live.record(base + 2s, 1280, 720, true));
+        check(!live.record(base + 3s, 1920, 1080, true));
+        check(!live.record(base + 3s + 15ms, 1920, 1080, true));
+        auto batch = live.record(base + 3s + 35ms, 1920, 1080, true);
+        check(batch && batch->onBudgetPercent == 50 && batch->worst == 20);
         apk::FrameMeter m(100);
         auto            stamp = apk::FrameMeter::Clock::time_point{};
         m.start(stamp);
@@ -303,6 +372,7 @@ int main() {
     try {
         frames();
         gameClock();
+        mutexes();
         loopBudget(0x54ffffe1, 8); // b.ne
         loopBudget(0xb5ffffe0, 8); // cbnz x0
         loopBudget(0x3707ffe0, 2); // tbnz w0,#0
@@ -312,6 +382,7 @@ int main() {
         pageAccess();
         remap();
         nativeFloats();
+        guardChain();
         guardedUnsupported();
         branchBudget(0xb4000060); // cbz x0,+12
         branchBudget(0x36000060); // tbz w0,#0,+12

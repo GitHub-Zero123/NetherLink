@@ -1,6 +1,7 @@
 #pragma once
 #include "apk.hpp"
 #include "game_clock.hpp"
+#include "guest_mutex.hpp"
 #include "storage.hpp"
 #include "input.hpp"
 #include "textbox.hpp"
@@ -43,7 +44,18 @@ namespace apk {
             std::optional<Sort>  sort;
             std::array<Addr, 3>  poll{};
             std::vector<Addr>    returns;
-            std::map<Addr, Addr> tls;
+            std::array<Addr, 64> local{};
+            std::map<Addr, Addr> extra;
+            Addr                 specific(Addr key) const {
+                if (key < local.size()) return local[key];
+                auto i = extra.find(key);
+                return i == extra.end() ? 0 : i->second;
+            }
+            void setSpecific(Addr key, Addr value) {
+                if (key < local.size()) local[key] = value;
+                else if (value) extra[key] = value;
+                else extra.erase(key);
+            }
         };
         uint64_t                 runs{};
         std::exception_ptr       fastError;
@@ -59,7 +71,7 @@ namespace apk {
         std::unordered_map<Addr, size_t>                              sizes;
         std::unordered_map<size_t, std::vector<Addr>>                 freeLists;
         std::deque<Thread>                                            threads;
-        std::unordered_map<Addr, std::pair<size_t, unsigned>>         locks;
+        GuestMutexes                                                  locks;
         std::unordered_map<int, Bytes>                                files;
         uint32_t                                                      nextFd = 10, nextKey = 1;
         size_t                                                        current = 0;
@@ -151,7 +163,8 @@ namespace apk {
         Addr              allocate(size_t size, size_t align = 16, bool clear = false);
         void              release(Addr ptr);
         void              spawn(Addr pc, Addr arg);
-        bool              lock(Addr id);
+        bool              lock(Addr id, bool queue = false);
+        void              notifyCondition(Addr key, bool all);
         void              unlock(Addr id);
         void              schedule();
         Thread&           thread() { return threads.at(current); }

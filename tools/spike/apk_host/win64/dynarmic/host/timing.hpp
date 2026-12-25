@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -42,5 +43,35 @@ namespace apk {
         unsigned            count;
         Clock::time_point   last{};
         std::vector<double> intervals;
+    };
+
+    // Never join a menu, a resize or a minimized interval into a HUD sample.
+    class GameplayMeter {
+        FrameMeter meter;
+        unsigned   samples{};
+        int        w{}, h{};
+
+    public:
+        explicit GameplayMeter(unsigned count = 600) : meter(count) {}
+        std::optional<FrameMeter::Summary>
+        record(FrameMeter::Clock::time_point stamp, int width, int height, bool playing) {
+            if (!playing) {
+                w = h = 0;
+                return {};
+            }
+            if (w != width || h != height) {
+                w       = width;
+                h       = height;
+                samples = 0;
+                meter.start(stamp);
+                return {};
+            }
+            meter.sample(stamp);
+            if (++samples < meter.target()) return {};
+            auto result = meter.summary();
+            samples     = 0;
+            meter.start(stamp);
+            return result;
+        }
     };
 } // namespace apk

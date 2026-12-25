@@ -44,6 +44,9 @@ namespace apk {
             disconnected,
             errLocation,
             clock,
+            timeOfDay,
+            broadcast,
+            signal,
         };
         const std::unordered_map<string, Native> nativeImports{
             {"gettid", Native::self},
@@ -63,7 +66,10 @@ namespace apk {
             {"__errno", Native::errLocation},
             {"_ZN5tracy11GetProfilerEv", Native::profiler},
             {"___tracy_connected", Native::disconnected},
-            {"clock_gettime", Native::clock}
+            {"clock_gettime", Native::clock},
+            {"gettimeofday", Native::timeOfDay},
+            {"pthread_cond_broadcast", Native::broadcast},
+            {"pthread_cond_signal", Native::signal}
         };
         using GLScalar = Graphics::Scalar;
         const std::unordered_map<string, GLScalar> graphicsImports{
@@ -206,9 +212,7 @@ namespace apk {
                 *out = host.current + 1;
                 break;
             case Native::specific: {
-                auto& tls = host.thread().tls;
-                auto  i   = tls.find(a);
-                *out      = i == tls.end() ? 0 : i->second;
+                *out = host.thread().specific(a);
                 break;
             }
             case Native::lock:
@@ -262,11 +266,20 @@ namespace apk {
             case Native::errLocation:
                 *out = host.thread().error;
                 break;
+            case Native::broadcast:
+            case Native::signal:
+                host.notifyCondition(a, op == Native::broadcast);
+                if (host.yield) return Result::reschedule;
+                break;
+            case Native::timeOfDay:
             case Native::clock: {
-                const auto ptr = args[1];
+                const bool timeval = op == Native::timeOfDay;
+                if (timeval && args[1]) return Result::defer;
+                const auto ptr = timeval ? a : args[1];
                 if (ptr >= heapBase || ptr < 0x1000000 || ptr > heapBase - 16) return Result::defer;
-                auto                stamp = host.gameTime.read() + (a ? 0 : host.epoch);
+                auto                stamp = host.gameTime.read() + (timeval || !a ? host.epoch : 0);
                 std::array<Addr, 2> time{stamp / 1000000000, stamp % 1000000000};
+                if (timeval) time[1] /= 1000;
                 host.write(ptr, time.data(), sizeof time);
                 break;
             }
@@ -337,25 +350,21 @@ namespace apk {
         t.error       = alloc(4);
     }
 
-    bool Host::lock(Addr id) {
-        auto& [owner, depth] = locks[id];
-        if (depth && owner != current) return false;
-        owner = current;
-        ++depth;
-        return true;
-    }
+    bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
     void Host::unlock(Addr id) {
-        auto& [owner, depth] = locks.at(id);
-        if (!depth || owner != current) throw std::runtime_error("guest mutex not owned");
-        if (!--depth) {
-            locks.erase(id);
-            for (auto& t : threads)
-                if (t.wait == Thread::mutex && t.key == id) {
-                    t.wait = Thread::ready;
-                    if (&t == &threads[0]) yield = true;
-                    break;
-                }
+        if (auto wake = locks.release(id, unsigned(current))) {
+            threads[*wake].wait = Thread::ready;
+            if (!*wake) yield = true;
         }
+    }
+    void Host::notifyCondition(Addr key, bool all) {
+        for (auto& t : threads)
+            if (t.wait == Thread::condition && t.key == key) {
+                t.wait     = Thread::ready;
+                t.deadline = 0;
+                if (&t == &threads[0]) yield = true;
+                if (!all) break;
+            }
     }
     void Host::schedule() {
         if (pendingUi) {
@@ -389,7 +398,7 @@ namespace apk {
                 if (t.wait != Thread::ready) continue;
                 current = j;
                 if (t.relock) {
-                    if (!lock(t.relock)) {
+                    if (!lock(t.relock, true)) {
                         t.wait = Thread::mutex;
                         t.key  = t.relock;
                         continue;
@@ -498,7 +507,7 @@ namespace apk {
         if (name == "pthread_attr_destroy" || name == "pthread_attr_setstacksize" || name == "pthread_setname_np")
             return 0;
         if (name == "pthread_key_delete") {
-            for (auto& t : threads) t.tls.erase(a);
+            for (auto& t : threads) t.setSpecific(a, 0);
             return 0;
         }
         if (name == "pthread_create") {
@@ -526,12 +535,12 @@ namespace apk {
             return 0;
         }
         if (name == "pthread_setspecific") {
-            thread().tls[a] = b;
+            thread().setSpecific(a, b);
             return 0;
         }
-        if (name == "pthread_getspecific") return thread().tls[a];
+        if (name == "pthread_getspecific") return thread().specific(a);
         if (name == "pthread_mutex_lock" || name == "pthread_mutex_trylock") {
-            if (!lock(a)) {
+            if (!lock(a, name == "pthread_mutex_lock")) {
                 if (name == "pthread_mutex_trylock") return 16;
                 thread().wait = Thread::mutex;
                 thread().key = thread().relock = a;
@@ -558,13 +567,7 @@ namespace apk {
             return 0;
         }
         if (name == "pthread_cond_broadcast" || name == "pthread_cond_signal") {
-            for (auto& t : threads)
-                if (t.wait == Thread::condition && t.key == a) {
-                    t.wait     = Thread::ready;
-                    t.deadline = 0;
-                    if (&t == &threads[0]) yield = true;
-                    if (name == "pthread_cond_signal") break;
-                }
+            notifyCondition(a, name == "pthread_cond_broadcast");
             return 0;
         }
         if (name == "pthread_mutex_init" || name == "pthread_mutex_destroy" || name == "pthread_cond_init"

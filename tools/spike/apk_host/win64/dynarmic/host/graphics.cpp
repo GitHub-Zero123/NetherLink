@@ -60,6 +60,7 @@ namespace apk {
         int                           forcedInterval = -1, requestedInterval = 1;
         FrameMeter::Clock::time_point lastTitle{};
         unsigned                      lastSwap{};
+        GameplayMeter                 gameplay;
         FrameMeter::Clock::duration   swapTime{};
         std::map<Addr, void*>         handles{{0, nullptr}};
         EGLDisplay                    display{};
@@ -349,6 +350,21 @@ namespace apk {
                     driver->window->update(swaps, unsigned((swaps - driver->lastSwap) * 10 / seconds + 0.5));
                     driver->lastSwap  = swaps;
                     driver->lastTitle = now;
+                }
+                if (!meter.target() && warmSwap && swaps >= warmSwap) {
+                    bool playing = h.controls.inGame && !IsIconic(driver->window->handle());
+                    if (auto stats = driver->gameplay.record(now, layout.width, layout.height, playing))
+                        std::cout << std::format(
+                            "hud_frames=600 size={}x{} fps={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} "
+                            "within_60hz_pct={:.1f}",
+                            layout.width,
+                            layout.height,
+                            stats->fps,
+                            stats->p95,
+                            stats->p99,
+                            stats->worst,
+                            stats->onBudgetPercent
+                        ) << std::endl;
                 }
                 if (measuring && IsIconic(driver->window->handle()))
                     throw std::runtime_error("window minimized during benchmark");
