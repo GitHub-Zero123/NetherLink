@@ -5,7 +5,7 @@
 void TryPageAccess(unsigned bytes, bool load, Xbyak::Label& done) {
     if (!config.page_table || config.page_table_address_space_bits != 35 ||
         config.page_table_pointer_mask_bits || !config.absolute_offset_page_table ||
-        config.silently_mirror_page_table || config.fastmem_pointer)
+        config.silently_mirror_page_table || (config.fastmem_pointer && config.fastmem_address_space_bits != 35))
         return;
     Xbyak::Label slow;
     mov(rdx, rbx);

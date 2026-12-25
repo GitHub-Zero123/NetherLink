@@ -126,10 +126,12 @@ namespace apk {
     }
     void Graphics::report() const {
         auto summary = meter.summary();
+        auto tail    = meter.summary(meter.target() / 2);
         std::cout << std::format(
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
             "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
-            "swap_ms={:.3f} surface={} interval={}\n",
+            "swap_ms={:.3f} within_60hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
+            "guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
             meter.target(),
             summary.fps,
             summary.p50,
@@ -144,6 +146,11 @@ namespace apk {
             measuredCounters[3],
             std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target(),
             std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
+            summary.onBudgetPercent,
+            tail.fps,
+            tail.p95,
+            measuredGuestNs / 1e6,
+            1000.0 * meter.target() / summary.fps,
             driver->window ? "window" : "pbuffer",
             driver->forcedInterval >= 0 ? driver->forcedInterval : driver->requestedInterval
         );
@@ -352,14 +359,16 @@ namespace apk {
                 auto stamp = FrameMeter::Clock::now();
                 if (swaps == warmSwap) {
                     nl_dyn_counters(h.cpu.get(), firstCounters.data());
-                    firstRuns = h.runs;
-                    firstDraw = draws;
-                    measuring = true;
+                    firstGuestNs = h.gameTime.read();
+                    firstRuns    = h.runs;
+                    firstDraw    = draws;
+                    measuring    = true;
                     meter.start(stamp);
                 } else {
                     meter.sample(stamp);
                     if (swaps == warmSwap + meter.target()) {
-                        measuring = false;
+                        measuring       = false;
+                        measuredGuestNs = h.gameTime.read() - firstGuestNs;
                         nl_dyn_counters(h.cpu.get(), measuredCounters.data());
                         for (size_t i = 0; i < measuredCounters.size(); ++i) measuredCounters[i] -= firstCounters[i];
                     }

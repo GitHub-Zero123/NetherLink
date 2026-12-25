@@ -9,6 +9,15 @@ namespace {
     // between the highest-performance cores, without pinning ANGLE or the JIT
     // compiler workers. Leave explicit affinity / CPU set policies alone.
     void preferPerformanceCores() {
+        // Request HighQoS for the latency-sensitive guest thread only; Windows
+        // still controls scheduling, turbo limits and system power policy.
+        THREAD_POWER_THROTTLING_STATE qos{
+            THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            0
+        };
+        if (SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &qos, sizeof(qos)))
+            std::cout << "guest_thread=HighQoS" << std::endl;
         ULONG count{};
         if (!GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) || count) return;
         if (!GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) || count) return;

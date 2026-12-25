@@ -6,11 +6,16 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
+#include <optional>
 #include <cstdio>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 namespace nldyn {
     namespace A64                  = Dynarmic::A64;
@@ -25,7 +30,57 @@ namespace nldyn {
         std::shared_ptr<uint8_t[]> bytes;
     };
 
+    // Reserve virtual addresses, not physical memory. Keep an uncommitted
+    // guard after the last byte for unaligned vector accesses. No guest page
+    // is executable on the host. High mappings keep using checked callbacks.
+    class Arena {
+        static constexpr Addr limit = 1ull << addressBits;
+        uint8_t*     data = static_cast<uint8_t*>(VirtualAlloc(nullptr, limit + page, MEM_RESERVE, PAGE_NOACCESS));
+        static DWORD protection(unsigned mode) {
+            if (!(mode & R)) return PAGE_NOACCESS;
+            return mode & W ? PAGE_READWRITE : PAGE_READONLY;
+        }
+
+    public:
+        Arena()                        = default;
+        Arena(const Arena&)            = delete;
+        Arena& operator=(const Arena&) = delete;
+        ~Arena() {
+            if (data) VirtualFree(data, 0, MEM_RELEASE);
+        }
+        uintptr_t                  base() const { return reinterpret_cast<uintptr_t>(data); }
+        std::shared_ptr<uint8_t[]> allocate(Addr start, size_t size, unsigned mode) {
+            if (!data || start >= limit || size > limit - start) return std::make_shared<uint8_t[]>(size);
+            if (!VirtualAlloc(data + start, size, MEM_COMMIT, protection(mode))) throw std::bad_alloc();
+            // The reservation owns these bytes, including after a region splits.
+            return std::shared_ptr<uint8_t[]>(std::shared_ptr<uint8_t[]>{}, data + start);
+        }
+        void update(Addr start, const Region& region, unsigned mode, bool unmap) {
+            if (!data || start >= limit || region.bytes.get() != data + start) return;
+            DWORD previous;
+            if (unmap) {
+                if (!VirtualFree(data + start, region.end - start, MEM_DECOMMIT))
+                    throw std::runtime_error("cannot decommit guest pages");
+            } else if (!VirtualProtect(data + start, region.end - start, protection(mode), &previous))
+                throw std::runtime_error("cannot protect guest pages");
+        }
+        // The single guest CPU is stopped during loader/debugger transfers.
+        // Temporarily open only the requested pages, never the whole image.
+        template <bool Store>
+        void transfer(Addr addr, uint8_t* mapped, uint8_t* buffer, size_t n, unsigned mode) {
+            DWORD old{};
+            if (data && addr < limit && mapped == data + addr && (!(mode & R) || (Store && !(mode & W)))) {
+                if (!VirtualProtect(mapped, n, PAGE_READWRITE, &old))
+                    throw std::runtime_error("cannot populate guest pages");
+            }
+            if constexpr (Store) std::memcpy(mapped, buffer, n);
+            else std::memcpy(buffer, mapped, n);
+            if (old && !VirtualProtect(mapped, n, old, &old)) throw std::runtime_error("cannot restore guest pages");
+        }
+    };
+
     class Memory {
+        Arena                  arena;
         std::map<Addr, Region> regions;
         // The baseline compiler still calls MemoryRead/Write for many scalar loads.
         // Cache complete pages only; never treat readable pages as writable.
@@ -46,7 +101,7 @@ namespace nldyn {
                 if (it == regions.end()) return nullptr;
                 entry = {base, it->second.bytes.get() + (base - it->first), it->second.mode};
             }
-            return (entry.mode & access) == access ? entry.data + offset : nullptr;
+            return (entry.mode & (access | R)) == (access | R) ? entry.data + offset : nullptr;
         }
 
         auto containing(Addr p) {
@@ -74,6 +129,7 @@ namespace nldyn {
         }
 
     public:
+        uintptr_t          fastBase() const { return arena.base(); }
         std::vector<void*> pages = std::vector<void*>(1ull << (addressBits - 12));
 
         void change(Addr start, Addr size, unsigned mode, int op) {
@@ -84,7 +140,7 @@ namespace nldyn {
                 auto next = regions.lower_bound(start);
                 if ((next != regions.end() && next->first < end) || containing(start) != regions.end())
                     throw std::runtime_error("overlapping guest map");
-                auto it = regions.emplace(start, Region{end, mode, std::make_shared<uint8_t[]>(size)}).first;
+                auto it = regions.emplace(start, Region{end, mode, arena.allocate(start, size, mode)}).first;
                 publish(start, it->second);
                 return;
             }
@@ -100,11 +156,44 @@ namespace nldyn {
             split(end);
             auto it = regions.lower_bound(start);
             while (it != regions.end() && it->first < end) {
-                it->second.mode = mode;
+                arena.update(it->first, it->second, mode, op == 1);
+                it->second.mode = op == 1 ? 0 : mode;
                 publish(it->first, it->second);
                 if (op == 1) it = regions.erase(it);
                 else ++it;
             }
+        }
+
+        // Single-page libc operations can use checked pointers directly. Keep the
+        // generic bounce buffer for split pages and the bounded string routines.
+        bool transfer(guest::Operation op, const uint64_t* x, uint64_t& result) {
+            using enum guest::Operation;
+            const auto a = x[0], b = x[1], n = x[2];
+            if (op == checked_copy || op == checked_fill) {
+                if (n > x[3]) return false;
+                op = op == checked_copy ? guest::Operation::copy : fill;
+            }
+            if (n && n <= page && op >= guest::Operation::copy && op <= find) {
+                auto left = translate(a, n, op == guest::Operation::copy || op == fill ? W : R);
+                if (left) {
+                    result = a;
+                    if (op == fill) {
+                        std::memset(left, int(b & 255), n);
+                        return true;
+                    }
+                    if (op == find) {
+                        auto p = static_cast<uint8_t*>(std::memchr(left, int(b & 255), n));
+                        result = p ? a + (p - left) : 0;
+                        return true;
+                    }
+                    if (auto right = translate(b, n, R)) {
+                        if (op == compare) result = guest::order(std::memcmp(left, right, n));
+                        else std::memmove(left, right, n);
+                        return true;
+                    }
+                }
+            }
+            return guest::transfer(*this, op, a, b, n, x[3], result);
         }
 
         size_t list(uint64_t* out, size_t count) const {
@@ -122,7 +211,7 @@ namespace nldyn {
         bool copy(Addr addr, void* buffer, size_t n, unsigned access) {
             if (addr + n < addr) return false;
             if (n && n <= page) {
-                if (auto p = translate(addr, n, access)) {
+                if (auto p = translate(addr, n, access | (Store ? W : R))) {
                     if constexpr (Store) std::memcpy(p, buffer, n);
                     else std::memcpy(buffer, p, n);
                     return true;
@@ -134,8 +223,7 @@ namespace nldyn {
                 if (it == regions.end() || (it->second.mode & access) != access) return false;
                 const auto bytes  = std::min(n, it->second.end - addr);
                 auto       mapped = it->second.bytes.get() + (addr - it->first);
-                if constexpr (Store) std::memcpy(mapped, ptr, bytes);
-                else std::memcpy(ptr, mapped, bytes);
+                arena.transfer<Store>(addr, mapped, ptr, bytes, it->second.mode);
                 addr += bytes;
                 ptr  += bytes;
                 n    -= bytes;
@@ -154,10 +242,14 @@ namespace nldyn {
     };
 
     struct Cpu final : A64::UserCallbacks {
-        Memory                                mem;
-        Dynarmic::ExclusiveMonitor            monitor{1};
-        uint64_t                              tls{}, remaining{}, elapsed{};
-        guest::Bridge&                        bridge;
+        Memory                     mem;
+        Dynarmic::ExclusiveMonitor monitor{1};
+        uint64_t                   tls{}, remaining{}, elapsed{};
+        guest::Bridge&             bridge;
+        using Clock = std::chrono::steady_clock;
+        std::optional<Clock::time_point>      counterStart;
+        uint64_t                              counterBase{};
+        static constexpr unsigned             frequency = 600000000;
         FastCall                              fastCall{};
         void*                                 fastContext{};
         Addr                                  stop{};
@@ -172,7 +264,7 @@ namespace nldyn {
             if (cacheDir) {
                 storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                storage.persistent_directory /= L"trace-v1";
+                storage.persistent_directory /= L"trace-v2";
 #endif
                 // Hold the restored hot working set plus the newly warmed world
                 // without repeatedly retiring regions during level loading.
@@ -180,8 +272,15 @@ namespace nldyn {
             }
             cache = std::make_shared<A64::SharedCodeCache>(storage);
             A64::UserConfig cfg{};
+            if (auto base = mem.fastBase()) {
+                cfg.fastmem_pointer              = base;
+                cfg.fastmem_address_space_bits   = addressBits;
+                cfg.silently_mirror_fastmem      = false;
+                cfg.recompile_on_fastmem_failure = false;
+            }
             cfg.code_cache_size                                          = 192u << 20;
             cfg.callbacks                                                = this;
+            cfg.cntfrq_el0                                               = frequency;
             cfg.global_monitor                                           = &monitor;
             cfg.shared_code_cache                                        = cache;
             cfg.tpidr_el0                                                = &tls;
@@ -244,7 +343,11 @@ namespace nldyn {
             elapsed   += n;
         }
         uint64_t GetTicksRemaining() override { return remaining; }
-        uint64_t GetCNTPCT() override { return elapsed; }
+        uint64_t GetCNTPCT() override {
+            if (!counterStart) return elapsed;
+            using CounterTicks = std::chrono::duration<uint64_t, std::ratio<1, frequency>>;
+            return counterBase + std::chrono::duration_cast<CounterTicks>(Clock::now() - *counterStart).count();
+        }
 
         void CallSVC(uint32_t imm) override {
             if (event < 0) return;
@@ -295,7 +398,7 @@ namespace nldyn {
                 auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 value      = std::ldexp(value, int32_t(x[0]));
                 jit->SetVector(0, {std::bit_cast<uint32_t>(value), 0});
-            } else if (op == Operation::fallback || !guest::transfer(mem, op, x[0], x[1], x[2], x[3], result)) {
+            } else if (op == Operation::fallback || !mem.transfer(op, x.data(), result)) {
                 // Never mutate PC or invalidate translated code inside a JIT
                 // callback. The host dispatches the call once Run has returned.
                 event = 1;
@@ -353,6 +456,11 @@ namespace nldyn {
         } catch (...) {
             return nullptr;
         }
+    }
+    void nl_dyn_realtime(Cpu* cpu) {
+        if (cpu->counterStart) return;
+        cpu->counterBase  = cpu->elapsed;
+        cpu->counterStart = Cpu::Clock::now();
     }
     void nl_dyn_set_fast_call(Cpu* cpu, void* context, FastCall call) {
         cpu->fastContext = context;

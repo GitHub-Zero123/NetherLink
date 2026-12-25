@@ -10,7 +10,7 @@ namespace apk {
     public:
         using Clock = std::chrono::steady_clock;
         struct Summary {
-            double fps, p50, p95, p99, worst;
+            double fps, p50, p95, p99, worst, onBudgetPercent;
         };
         explicit FrameMeter(unsigned count = 0) : count(count) { intervals.reserve(count); }
         unsigned target() const { return count; }
@@ -22,17 +22,19 @@ namespace apk {
             intervals.push_back(std::chrono::duration<double, std::milli>(now - last).count());
             last = now;
         }
-        Summary summary() const {
-            if (!count || intervals.size() != count) throw std::runtime_error("incomplete benchmark");
-            auto sorted = intervals;
+        Summary summary(unsigned skip = 0) const {
+            if (skip >= count || intervals.size() != count) throw std::runtime_error("incomplete benchmark");
+            const auto          nFrames = count - skip;
+            std::vector<double> sorted(intervals.begin() + skip, intervals.end());
             std::sort(sorted.begin(), sorted.end());
-            auto percentile = [&](unsigned n) { return sorted[(n * count + 99) / 100 - 1]; };
+            auto percentile = [&](unsigned n) { return sorted[(n * nFrames + 99) / 100 - 1]; };
             return {
-                1000.0 * count / std::accumulate(sorted.begin(), sorted.end(), 0.0),
+                1000.0 * nFrames / std::accumulate(sorted.begin(), sorted.end(), 0.0),
                 percentile(50),
                 percentile(95),
                 percentile(99),
-                sorted.back()
+                sorted.back(),
+                100.0 * (std::upper_bound(sorted.begin(), sorted.end(), 1000.0 / 60) - sorted.begin()) / nFrames
             };
         }
 

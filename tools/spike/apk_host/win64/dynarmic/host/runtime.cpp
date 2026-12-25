@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <bit>
 #include <cmath>
+#include <thread>
 #include <format>
 
 namespace apk {
@@ -89,9 +90,8 @@ namespace apk {
         if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
         nl_dyn_set_fast_call(cpu.get(), this, fastImport);
         using namespace std::chrono;
-        now      = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-        epoch    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() - now;
-        start    = now;
+        start    = gameTime.read();
+        epoch    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() - start;
         storage  = memoryStorage(source);
         profiler = alloc(page);
         map(traps, stop - traps + page, 5);
@@ -222,10 +222,10 @@ namespace apk {
                 *out = host.lock(a); // libc++ returns bool, not pthread's errno.
                 break;
             case Native::steadyClock:
-                *out = host.now;
+                *out = host.gameTime.read();
                 break;
             case Native::systemClock:
-                *out = (host.now + host.epoch) / 1000;
+                *out = (host.gameTime.read() + host.epoch) / 1000;
                 break;
             case Native::duplicateString: {
                 // Heap expansion belongs to the scheduler, not the JIT callback.
@@ -265,7 +265,7 @@ namespace apk {
             case Native::clock: {
                 const auto ptr = args[1];
                 if (ptr >= heapBase || ptr < 0x1000000 || ptr > heapBase - 16) return Result::defer;
-                auto                stamp = a ? host.now : host.now + host.epoch;
+                auto                stamp = host.gameTime.read() + (a ? 0 : host.epoch);
                 std::array<Addr, 2> time{stamp / 1000000000, stamp % 1000000000};
                 host.write(ptr, time.data(), sizeof time);
                 break;
@@ -370,48 +370,51 @@ namespace apk {
             pendingUi.reset();
             return;
         }
-        Addr next = UINT64_MAX;
-        for (auto& t : threads)
-            if (t.deadline) {
-                if (t.deadline <= now) {
-                    if (t.wait == Thread::condition) t.state.x[0] = 110;
-                    t.deadline = 0;
-                    t.wait     = Thread::ready;
-                } else next = std::min(next, t.deadline);
-            }
-        auto count = threads.size();
-        for (size_t i = 1; i <= count; ++i) {
-            size_t j = (current + i) % count;
-            auto&  t = threads[j];
-            if (t.wait != Thread::ready) continue;
-            current = j;
-            if (t.relock) {
-                if (!lock(t.relock)) {
-                    t.wait = Thread::mutex;
-                    t.key  = t.relock;
-                    schedule();
-                    return;
+        for (;;) {
+            const auto now  = gameTime.read();
+            Addr       next = UINT64_MAX;
+            for (auto& t : threads)
+                if (t.deadline) {
+                    if (t.deadline <= now) {
+                        if (t.wait == Thread::condition) t.state.x[0] = 110;
+                        t.deadline = 0;
+                        t.wait     = Thread::ready;
+                    } else next = std::min(next, t.deadline);
                 }
-                t.relock = 0;
+            const auto count    = threads.size();
+            const auto previous = current;
+            for (size_t i = 1; i <= count; ++i) {
+                size_t j = (previous + i) % count;
+                auto&  t = threads[j];
+                if (t.wait != Thread::ready) continue;
+                current = j;
+                if (t.relock) {
+                    if (!lock(t.relock)) {
+                        t.wait = Thread::mutex;
+                        t.key  = t.relock;
+                        continue;
+                    }
+                    t.relock = 0;
+                }
+                return;
             }
-            return;
+            if (next == UINT64_MAX) throw std::runtime_error("guest deadlock");
+            if (!gameTime.realtime()) gameTime.advanceTo(next);
+            else {
+                if (graphics) graphics->checkWindow();
+                std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<Addr>(next - now, 4000000)));
+            }
         }
-        if (next != UINT64_MAX) {
-            now = next;
-            schedule();
-            return;
-        }
-        throw std::runtime_error("guest deadlock");
     }
 
     void Host::run() {
         paused = false;
         for (unsigned slice = 0; slice < 32768; ++slice) {
             if (graphics) graphics->checkWindow();
-            uint64_t budget  = current > 1 && ticks >= 180 ? 8000000 : 500000;
-            now             += 500000;
-            yield            = false;
-            bool switched    = true;
+            uint64_t budget = current > 1 && ticks >= 180 ? 8000000 : 500000;
+            gameTime.slice();
+            yield         = false;
+            bool switched = true;
             while (budget && !yield && thread().wait == Thread::ready) {
                 ++runs;
                 const bool measure = graphics && graphics->measuring;
@@ -675,13 +678,13 @@ namespace apk {
         if (n == "dlerror") return std::exchange(linkError, 0);
         if (n == "__errno") return thread().error;
         if (n == "clock_gettime") {
-            Addr stamp = a ? now : now + epoch;
+            Addr stamp = gameTime.read() + (a ? 0 : epoch);
             put<Addr>(b, stamp / 1000000000);
             put<Addr>(b + 8, stamp % 1000000000);
             return 0;
         }
         if (n == "time") {
-            Addr stamp = (now + epoch) / 1000000000;
+            Addr stamp = (gameTime.read() + epoch) / 1000000000;
             if (a) put(a, stamp);
             return stamp;
         }

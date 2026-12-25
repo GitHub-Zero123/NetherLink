@@ -1,5 +1,6 @@
 #pragma once
 #include "apk.hpp"
+#include "game_clock.hpp"
 #include "storage.hpp"
 #include "input.hpp"
 #include "textbox.hpp"
@@ -120,7 +121,8 @@ namespace apk {
         friend class Graphics;
         Graphics*         graphics = nullptr;
         std::mt19937      random{1};
-        Addr              now = 0, epoch = 0;
+        GameClock         gameTime;
+        Addr              epoch = 0;
         Addr              classLoader{}, config{}, linkError{}, profiler{}, window{}, pixels{};
         bool              locked = false;
         void              check(int result) const;

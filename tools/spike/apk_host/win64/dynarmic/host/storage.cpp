@@ -138,7 +138,7 @@ namespace apk {
             if (result || !uint32_t(d)) return result;
             thread().wait = Thread::io;
             thread().poll = {a, b, c};
-            if (int32_t(d) > 0) thread().deadline = now + uint32_t(d) * 1000000ull;
+            if (int32_t(d) > 0) thread().deadline = gameTime.read() + uint32_t(d) * 1000000ull;
             return 0;
         }
         if (n == "write" && pipes.contains(a - 1)) {
@@ -205,7 +205,7 @@ namespace apk {
                 st[6] = f->directory ? 4096 : f->asset.empty() ? f->data.size() : source.size(f->asset);
                 st[7] = 4096;
                 st[8] = (st[6] + 511) / 512;
-                st[9] = st[11] = st[13] = (now + epoch) / 1000000000;
+                st[9] = st[11] = st[13] = (gameTime.read() + epoch) / 1000000000;
                 write(b, st.data(), 128);
                 return 0;
             }

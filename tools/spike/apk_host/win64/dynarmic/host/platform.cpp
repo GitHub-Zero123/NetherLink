@@ -345,7 +345,7 @@ namespace apk {
             }
             if (sig == "()I" && nums.contains(n)) return nums.at(n);
             if (sig == "()J" && memory.contains(n)) return memory.at(n) << 20;
-            if (n == "getTimeFromProcessStart") return (now - start) / 1000000;
+            if (n == "getTimeFromProcessStart") return (gameTime.read() - start) / 1000000;
             if (n == "getNtesAppInitStartTime") return (start + epoch) / 1000000;
             if (n == "getLegacyExternalStoragePath") return makeString("");
             if (n == "createUUID") return makeString(identifier(true));

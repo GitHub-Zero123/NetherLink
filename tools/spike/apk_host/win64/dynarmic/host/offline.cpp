@@ -43,7 +43,7 @@ namespace apk {
         ++ticks;
         if (ticks % 100 == 0) std::cout << report() << std::endl;
         if (stage == Stage::frame && graphics->swaps >= graphics->finishSwap) stage = Stage::done;
-        if (!ready || rpcCallback || now < nextRequest || stage == Stage::idle || stage == Stage::done
+        if (!ready || rpcCallback || gameTime.read() < nextRequest || stage == Stage::idle || stage == Stage::done
             || stage == Stage::frame)
             return 0;
         Json   args      = Json::array();
@@ -89,7 +89,7 @@ namespace apk {
         if (stage == Stage::startWorld || attempts >= (stage == Stage::probe ? 60u : 300u))
             throw std::runtime_error("guest RPC rejected or retry budget exhausted");
         rpcCallback = 0;
-        nextRequest = now + 1000000000;
+        nextRequest = gameTime.read() + 1000000000;
     }
     void Host::reply(Addr receiver, const Method& m, Addr va) {
         if (!rpcCallback || receiver != rpcCallback) throw std::runtime_error("stale guest callback");
@@ -136,6 +136,8 @@ namespace apk {
                 return;
             }
             setGameplay(true);
+            gameTime.startRealtime();
+            nl_dyn_realtime(cpu.get());
             graphics->beginHud();
             stage = Stage::frame;
         } else throw std::runtime_error("unexpected callback stage");

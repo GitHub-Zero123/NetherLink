@@ -150,7 +150,7 @@ namespace apk {
                 return;
             }
         }
-        controls.when    = now / 1000000;
+        controls.when    = gameTime.read() / 1000000;
         controls.current = event;
         if (event.kind == Input::key) {
             if (event.down && !controls.keys.emplace(event.code, GameInput::Press{event.scan, controls.when}).second)

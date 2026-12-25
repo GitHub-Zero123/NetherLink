@@ -31,6 +31,20 @@ foreach(src IN ITEMS frontend/A64/translate/a64_translate backend/x64/a64_shared
         nl_hook("conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.enable_cycle_counting);"
                 "conf.HasOptimization(OptimizationFlag::GetSetElimination));")
     else()
+        # Let the upstream selector fuse CMP+B.cond and CBZ/TBZ. At the
+        # terminal all SSA values are dead (loop-carried GPRs exclude RAX).
+        # Account the block without clobbering the live x64 flags with SUB.
+        nl_hook("if (!shared_optimized || conf.enable_cycle_counting || conf.very_verbose_debugging_output)"
+                "if (!shared_optimized || conf.very_verbose_debugging_output)")
+        nl_hook("        EmitAddCycles(block.CycleCount());" [=[
+        if (shared_branch_flags || shared_check_bit_producer) {
+            const auto budget = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)];
+            code.mov(rax, budget);
+            code.lea(rax, ptr[rax - static_cast<s32>(block.CycleCount())]);
+            code.mov(budget, rax);
+        } else {
+            EmitAddCycles(block.CycleCount());
+        }]=])
         nl_hook("ASSERT(shared_optimized && !conf.enable_cycle_counting);"
                 "ASSERT(shared_optimized);")
         nl_hook("this, exit, target, initial = ctx.Location(), single_step = ctx.IsSingleStep()"

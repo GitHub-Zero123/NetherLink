@@ -494,7 +494,7 @@ namespace apk {
             return len;
         }
         if (n == "gettimeofday") {
-            auto stamp = (now + epoch) / 1000;
+            auto stamp = (gameTime.read() + epoch) / 1000;
             if (a) {
                 put<Addr>(a, stamp / 1000000);
                 put<Addr>(a + 8, stamp % 1000000);
@@ -506,7 +506,7 @@ namespace apk {
         if (n == "usleep" || n == "nanosleep") {
             auto delay        = n == "usleep" ? a * 1000 : get<Addr>(a) * 1000000000 + get<Addr>(a + 8);
             thread().wait     = Thread::sleeping;
-            thread().deadline = now + delay;
+            thread().deadline = gameTime.read() + delay;
             return 0;
         }
         if (n == "signal" || n == "setvbuf") return 0;

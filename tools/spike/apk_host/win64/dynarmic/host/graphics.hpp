@@ -33,7 +33,7 @@ namespace apk {
         std::chrono::steady_clock::duration cpuTime{};
         bool                                capture;
         std::array<uint64_t, 4>             firstCounters{}, measuredCounters{};
-        uint64_t                            firstRuns{}, measuredRuns{};
+        uint64_t                            firstRuns{}, measuredRuns{}, firstGuestNs{}, measuredGuestNs{};
         unsigned                            warmSwap{}, finishSwap{}, firstDraw{}, measuredDraws{};
         void                                beginHud();
         void                                report() const;

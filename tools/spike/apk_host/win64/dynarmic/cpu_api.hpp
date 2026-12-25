@@ -27,6 +27,7 @@ namespace nldyn {
     extern "C" {
     NL_DYN Cpu*        nl_dyn_create(guest::Bridge*, uint64_t, const wchar_t*) noexcept;
     NL_DYN void        nl_dyn_set_fast_call(Cpu*, void*, FastCall);
+    NL_DYN void        nl_dyn_realtime(Cpu*);
     NL_DYN void        nl_dyn_destroy(Cpu*);
     NL_DYN const char* nl_dyn_error(Cpu*);
     NL_DYN void        nl_dyn_stop(Cpu*);

@@ -1,5 +1,7 @@
 #include "../cpu_api.hpp"
 #include "timing.hpp"
+#include "game_clock.hpp"
+#include <thread>
 #include <iostream>
 #include <bit>
 #include <memory>
@@ -169,6 +171,122 @@ namespace {
         }
         check(hits == 128);
     }
+    void gameClock() {
+        using namespace std::chrono;
+        using Clock = apk::GameClock::Clock;
+        for (auto fps : {30, 48, 60, 120}) {
+            apk::GameClock t(42);
+            t.slice();
+            check(t.read() == 500042);
+            t.advanceTo(1000000);
+            t.advanceTo(0);
+            const auto base = t.read();
+            check(base == 1000000);
+            Clock::time_point start{};
+            t.startRealtime(start);
+            for (int i = 1; i <= fps; ++i) {
+                t.slice();
+                t.advanceTo(UINT64_MAX);
+                auto delta = nanoseconds(1000000000ll * i / fps);
+                check(t.at(start + delta) == base + delta.count());
+            }
+            t.startRealtime(start + 1s);
+            check(t.at(start + 1500ms) == base + 1500000000);
+        }
+        // MRS x0, CNTPCT_EL0; MRS x1, CNTFRQ_EL0; SVC #1.
+        Test t{0xd53be020, 0xd53be001, stop};
+        nl_dyn_realtime(t.cpu.get());
+        check(t.run() == 2);
+        auto counter = t.state.x[0], rate = t.state.x[1];
+        check(rate == 600000000);
+        std::this_thread::sleep_for(5ms);
+        nl_dyn_realtime(t.cpu.get());
+        t.state.pc = code;
+        check(t.run() == 2 && t.state.x[0] >= counter + rate / 250);
+        std::array<uint64_t, 4> stats{};
+        nl_dyn_counters(t.cpu.get(), stats.data());
+        check(stats[0] == 6);
+    }
+
+    void loopBudget(uint32_t branch, unsigned n) {
+        // subs x0,x0,#1; branch back; svc #1
+        Test                    t{0xf1000400, branch, stop};
+        std::array<uint64_t, 4> stats{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 1; stats[3] < 128; ++i) {
+            if (i % 1024 == 0 && std::chrono::steady_clock::now() > timeout) break;
+            t.state.pc   = code;
+            t.state.x[0] = n;
+            check(t.run() == 2 && t.state.x[0] == 0 && (t.state.pstate & 0xf0000000) == 0x60000000);
+            nl_dyn_counters(t.cpu.get(), stats.data());
+            check(stats[0] == i * (2 * n + 1));
+        }
+        check(stats[3] >= 128);
+    }
+    void transfers() {
+        Test t{svc, 0xd65f03c0, stop};
+        check(!nl_dyn_map(t.cpu.get(), data, page * 2, 3, 0));
+        auto call = [&](guest::Operation op, Addr a, Addr b, Addr n, Addr capacity = 0, int event = 2) {
+            t.state.pc    = code;
+            t.state.x[30] = code + 8;
+            t.state.x[0]  = a;
+            t.state.x[1]  = b;
+            t.state.x[2]  = n;
+            t.state.x[3]  = capacity;
+            t.slots[0].op = op;
+            check(t.run() == event);
+            return t.state.x[0];
+        };
+        using enum guest::Operation;
+        for (auto p : {data, data + page - 2}) {
+            std::array<uint8_t, 5> buf{1, 2, 3, 4, 5};
+            t.transfer(p, buf, true);
+            check(call(copy, p + 1, p, 4) == p + 1);
+            t.transfer(p, buf, false);
+            check(buf == std::array<uint8_t, 5>{1, 1, 2, 3, 4});
+            check(call(find, p, 3, 5) == p + 3 && call(find, p, 5, 5) == 0);
+            check(call(compare, p, p + 1, 3) == UINT64_MAX);
+            check(call(checked_fill, p, 8, 5, 5) == p);
+            check(call(compare, p, p + 1, 3) == 0);
+            check(call(checked_copy, p, p + 1, 4, 3, 1) == p);
+        }
+        check(!nl_dyn_map(t.cpu.get(), data, page, 1, 2));
+        check(call(fill, data, 0, 1, 0, 1) == data);
+    }
+    void hotMemory() {
+        // Force promotion before checking boundaries, permission changes and stale pages.
+        // ldr x0,[x1]; str x0,[x2]; b +4; svc #1
+        Test           t{0xf9400020, 0xf9000040, 0x14000001, stop};
+        constexpr Addr limit = 1ull << 35;
+        check(!nl_dyn_map(t.cpu.get(), data, 2 * page, 3, 0));
+        check(!nl_dyn_map(t.cpu.get(), limit - page, page, 1, 0));
+        check(!nl_dyn_map(t.cpu.get(), limit, page, 3, 0));
+        Addr value = 0x87abcdef12345678;
+        t.transfer(data, value, true);
+        t.state.x[1] = data;
+        t.state.x[2] = data + page;
+        std::array<uint64_t, 4> stats{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; stats[3] < 128; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < timeout);
+            t.state.pc = code;
+            check(t.run() == 2 && t.state.x[0] == value);
+            nl_dyn_counters(t.cpu.get(), stats.data());
+        }
+        // Unaligned read crosses the guard, then reuse the same address after unmap.
+        t.transfer(limit - 3, value, true);
+        t.state.x[1] = limit - 3;
+        t.state.pc   = code;
+        check(t.run() == 2 && t.state.x[0] == value);
+        check(!nl_dyn_map(t.cpu.get(), data, page, 3, 1));
+        check(!nl_dyn_map(t.cpu.get(), data, page, 1, 0));
+        t.state.x[1] = data;
+        t.state.pc   = code;
+        check(t.run() == 2 && t.state.x[0] == 0);
+        check(!nl_dyn_map(t.cpu.get(), data + page, page, 1, 2));
+        t.state.pc = code;
+        check(t.run() < 0 && std::string_view(nl_dyn_error(t.cpu.get())).starts_with("write"));
+    }
     void frames() {
         apk::FrameMeter m(100);
         auto            stamp = apk::FrameMeter::Clock::time_point{};
@@ -176,12 +294,20 @@ namespace {
         for (int i = 1; i <= 100; i++) m.sample(stamp += std::chrono::milliseconds(i));
         auto result = m.summary();
         check(result.p50 == 50 && result.p95 == 95 && result.p99 == 99 && result.worst == 100);
-        check(result.fps > 19.8 && result.fps < 19.81);
+        check(result.fps > 19.8 && result.fps < 19.81 && result.onBudgetPercent == 16);
+        auto tail = m.summary(50);
+        check(tail.p50 == 75 && tail.p95 == 98 && tail.onBudgetPercent == 0);
     }
 } // namespace
 int main() {
     try {
         frames();
+        gameClock();
+        loopBudget(0x54ffffe1, 8); // b.ne
+        loopBudget(0xb5ffffe0, 8); // cbnz x0
+        loopBudget(0x3707ffe0, 2); // tbnz w0,#0
+        hotMemory();
+        transfers();
         callback();
         pageAccess();
         remap();

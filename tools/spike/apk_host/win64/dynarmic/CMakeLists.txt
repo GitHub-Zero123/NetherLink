@@ -98,12 +98,14 @@ target_compile_options(nl_cpu_tests PRIVATE /W4 /EHsc)
 target_link_libraries(nl_cpu_tests PRIVATE nl_guest_dynarmic)
 add_test(NAME apk_cpu COMMAND nl_cpu_tests)
 set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp")
 
 # On localized MSVC installs Ninja can miss /showIncludes lines if the developer
 # shell and CMake use different code pages. Never mix different Host layouts.
 get_target_property(host_sources nl_apk_host SOURCES)
 set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"

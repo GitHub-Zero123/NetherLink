@@ -251,10 +251,10 @@ namespace apk {
                 };
                 auto advance = [&] {
                     processInput(handle);
-                    auto last   = now;
+                    auto last   = gameTime.realtime() ? 0 : gameTime.read();
                     auto frames = graphics->swaps;
                     resume();
-                    if (graphics->swaps > frames) now = std::max<Addr>(now, last + 16666666);
+                    if (!gameTime.realtime() && graphics->swaps > frames) gameTime.advanceTo(last + 16666666);
                 };
                 for (unsigned i = 0; i < target + 128 && ticks < target && !reached(); ++i) advance();
                 if (!reached()) throw std::runtime_error("tick budget: " + report());
