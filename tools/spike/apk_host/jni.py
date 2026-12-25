@@ -5,9 +5,8 @@ import secrets
 import struct
 import uuid
 
-from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_X0
-
 from .adapters import MissingAdapter
+from .arm64 import UC_ARM64_REG_S0, UC_ARM64_REG_X0
 from .assets import asset_path, install
 from .offline import CALLBACK
 from .package_info import package_hash

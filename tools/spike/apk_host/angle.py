@@ -4,9 +4,8 @@ import ctypes as ct
 import struct
 from pathlib import Path
 
-from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_SP, UC_ARM64_REG_X0
-
 from .adapters import MissingAdapter
+from .arm64 import UC_ARM64_REG_S0, UC_ARM64_REG_SP, UC_ARM64_REG_X0
 
 NONE = 0x3038
 WIDTH, HEIGHT = 1280, 720

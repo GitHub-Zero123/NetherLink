@@ -3,9 +3,8 @@
 import copy
 import ctypes as ct
 
-from unicorn import UC_PROT_WRITE
-
 from . import angle
+from .arm64 import UC_PROT_WRITE
 from .assets import ApkAssets
 from .mappings import LOW
 from .memory_volume import MemoryVolume

@@ -13,9 +13,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "apk_host"
 
-from unicorn import UcError
-
-from . import offline, runtime
+from . import arm64, offline, runtime
 from .adapters import bind_adapters, prompt_retry, reload_adapters
 from .checkpoint import Checkpoint, RecordedAngle
 from .run import MAX_TICKS, TRACY, Progress, _bootstrap, advance
@@ -61,7 +59,7 @@ def trial(snapshot, count, *, reload=False, probe=False, world=False, hud=False)
                 break
         else:
             raise RuntimeError("trial exhausted poll budget")
-    except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:
+    except (*arm64.errors, KeyError, ValueError, TypeError) as exc:
         report["blocked"] = str(exc)
     report.update(summary(host))
     if probe:
@@ -76,6 +74,8 @@ def main():
     parser.add_argument("apk")
     parser.add_argument("--angle", required=True)
     parser.add_argument("--native-libc")
+    parser.add_argument("--dynarmic")
+    parser.add_argument("--jit-cache")
     parser.add_argument("--fast", action="store_true")
     parser.add_argument(
         "--retry-imports", action="store_true", help="pause on missing adapters for interactive reload"
@@ -92,6 +92,10 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.at <= MAX_TICKS or not 1 <= args.steps <= MAX_TICKS:
         parser.error(f"--at and --steps must be in 1..{MAX_TICKS}")
+    if args.dynarmic and (args.fast or args.native_libc):
+        parser.error("--dynarmic replaces --native-libc and --fast")
+    if args.jit_cache and not args.dynarmic:
+        parser.error("--jit-cache requires --dynarmic")
     if args.fast and not args.native_libc:
         parser.error("--fast requires --native-libc")
     if args.repeat is not None and args.repeat < 1:
@@ -101,7 +105,9 @@ def main():
         apk = stack.enter_context(ZipFile(args.apk))
         graphics = RecordedAngle(args.angle)
         stack.callback(graphics.close)
-        host = runtime.Host(TRACY, native_libc=args.native_libc)
+        host = runtime.Host(
+            TRACY, native_libc=args.native_libc, dynarmic=args.dynarmic, jit_cache=args.jit_cache
+        )
         stack.callback(host.file_api.close_all)
         if host.native_libc:
             stack.callback(host.native_libc.close)
@@ -145,7 +151,7 @@ def main():
                 emit(trial(snapshot, args.steps, reload=cmd == "r", **mode_args))
             except (SyntaxError, ImportError) as exc:
                 emit({"reload_error": str(exc)})
-            except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:
+            except (*arm64.errors, KeyError, ValueError, TypeError) as exc:
                 emit({"restore_error": str(exc)})
     return 0
 

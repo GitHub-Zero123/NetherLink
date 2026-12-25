@@ -12,8 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "apk_host"
 
-from unicorn import UcError
-
+from . import arm64
 from .loader import load
 from .runtime import Host
 
@@ -21,8 +20,8 @@ WIDTH, HEIGHT = 320, 180
 
 
 class WindowHost(Host):
-    def __init__(self, *, fs=None, assets=None):
-        super().__init__(fs=fs, assets=assets)
+    def __init__(self, *, fs=None, assets=None, dynarmic=None):
+        super().__init__(fs=fs, assets=assets, dynarmic=dynarmic)
         self.window = self.alloc(8)
         self.buffer = self.alloc(WIDTH * HEIGHT * 4)
         self.locked = False
@@ -46,12 +45,14 @@ class WindowHost(Host):
         return super().dispatch(name, a, b, c, d)
 
 
-def render(apk, library="libsmoke.so", *, fs=None, assets=None):
+def render(apk, library="libsmoke.so", *, fs=None, assets=None, dynarmic=None):
     with ZipFile(apk) as archive:
-        host = WindowHost(fs=fs, assets=assets)
+        host = WindowHost(fs=fs, assets=assets, dynarmic=dynarmic)
         try:
             return render_native(host, archive, library)
         finally:
+            if host.native_libc:
+                host.native_libc.close()
             host.file_api.close_all()
 
 
@@ -118,11 +119,12 @@ if __name__ == "__main__":
     parser.add_argument("apk")
     parser.add_argument("output", type=Path)
     parser.add_argument("--lib", default="libsmoke.so")
+    parser.add_argument("--dynarmic")
     args = parser.parse_args()
     try:
-        data = png(render(args.apk, args.lib))
+        data = png(render(args.apk, args.lib, dynarmic=args.dynarmic))
         with args.output.open("xb") as file:
             file.write(data)
         print(f"{WIDTH}x{HEIGHT}: {args.output}")
-    except (RuntimeError, KeyError, ValueError, OSError, BadZipFile, UcError) as error:
+    except (*arm64.errors, KeyError, ValueError, OSError, BadZipFile) as error:
         sys.exit(str(error))

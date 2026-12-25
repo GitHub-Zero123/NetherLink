@@ -10,17 +10,9 @@ import uuid
 from collections import Counter
 from pathlib import PurePosixPath
 
-from unicorn import (
-    UC_ARCH_ARM64,
-    UC_HOOK_INTR,
-    UC_MODE_ARM,
-    UC_PROT_EXEC,
-    UC_PROT_READ,
-    UC_PROT_WRITE,
-    Uc,
-    UcError,
-)
-from unicorn.arm64_const import (
+from . import arm64
+from .adapters import MissingAdapter
+from .arm64 import (
     UC_ARM64_REG_D0,
     UC_ARM64_REG_LR,
     UC_ARM64_REG_PC,
@@ -28,9 +20,10 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_S1,
     UC_ARM64_REG_SP,
     UC_ARM64_REG_X0,
+    UC_PROT_EXEC,
+    UC_PROT_READ,
+    UC_PROT_WRITE,
 )
-
-from .adapters import MissingAdapter
 from .assets import ApkAssets, AssetProvider, asset_path
 from .file_api import IMPORTS as FILE_IMPORTS
 from .file_api import FileAPI, urandom_stat
@@ -106,8 +99,20 @@ class Host:
         fs: FileSystem | None = None,
         assets: AssetProvider | None = None,
         native_libc=None,
+        dynarmic=None,
+        jit_cache=None,
     ):
-        cpu = self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        if dynarmic and native_libc:
+            raise ValueError("Dynarmic includes its own short-call adapter; omit --native-libc")
+        if jit_cache and not dynarmic:
+            raise ValueError("--jit-cache requires --dynarmic")
+        self.cpu_backend = "dynarmic" if dynarmic else "unicorn"
+        if dynarmic:
+            from .dynarmic import Dynarmic
+
+            cpu = self.uc = Dynarmic(self, dynarmic, TRAPS, RETURN, jit_cache)
+        else:
+            cpu = self.uc = arm64.unicorn_cpu()
         cpu.mem_map(STACK, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         self.heap = GuestHeap(cpu)
         cpu.mem_map(TRAPS, RETURN - TRAPS + PAGE, UC_PROT_READ | UC_PROT_EXEC)
@@ -146,7 +151,7 @@ class Host:
         self.surface = self.alloc(8)
         self.window = self.alloc(8)
         self.until_ready = False
-        self.native_libc = None
+        self.native_libc = cpu if dynarmic else None
         self.jni = Jni(self)
         streams = self.alloc(PAGE)
         self.data_symbols = {"__sF": streams, "environ": self.blob(struct.pack("<Q", self.alloc(8)))}
@@ -154,7 +159,11 @@ class Host:
             self.data_symbols[name] = self.blob(struct.pack("<Q", streams + i * 152))
         if native_libc is not None:
             self.native_libc = NativeLibc(self, native_libc, TRAPS, (RETURN - TRAPS) // 8)
+        elif dynarmic:
+            cpu.mem_write(RETURN, struct.pack("<I", 0xD4000021))  # svc #1: return to host
         else:
+            from unicorn import UC_HOOK_INTR
+
             cpu.hook_add(UC_HOOK_INTR, self.interrupt)
 
     def alloc(self, size, align=16):
@@ -241,7 +250,7 @@ class Host:
             cpu.reg_write(UC_ARM64_REG_X0 + i, arg)
         try:
             self.resume(address)
-        except (RuntimeError, UcError, KeyError, ValueError) as exc:
+        except (*arm64.errors, KeyError, ValueError) as exc:
             pc = cpu.reg_read(UC_ARM64_REG_PC)
             lr = cpu.reg_read(UC_ARM64_REG_LR)
             raise RuntimeError(f"{label} @ {address:#x}: {exc} (pc={pc:#x}, lr={lr:#x})") from exc

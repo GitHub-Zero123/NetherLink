@@ -1,0 +1,334 @@
+// Win64 only. All guest addresses are translated through this instance's mappings.
+#include "../guest_ops.hpp"
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/shared_code_cache.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+    namespace A64                  = Dynarmic::A64;
+    using Addr                     = uint64_t;
+    constexpr Addr     page        = 4096;
+    constexpr unsigned addressBits = 35;
+    constexpr unsigned R = 1, W = 2, X = 4;
+
+    // Flat C ABI, also used for parked threads. Never serialize JIT pointers.
+    struct State {
+        std::array<uint64_t, 31>    x;
+        uint64_t                    sp, pc, tls;
+        std::array<A64::Vector, 32> v;
+        uint32_t                    pstate, fpcr, fpsr, reserved;
+    };
+    static_assert(sizeof(State) == 800);
+
+    struct Region {
+        Addr                       end;
+        unsigned                   mode;
+        std::shared_ptr<uint8_t[]> bytes;
+    };
+
+    class Memory {
+        std::map<Addr, Region> regions;
+
+        auto containing(Addr p) {
+            auto i = regions.upper_bound(p);
+            if (i == regions.begin() || (--i)->second.end <= p) return regions.end();
+            return i;
+        }
+
+        void split(Addr p) {
+            auto i = containing(p);
+            if (i == regions.end() || i->first == p) return;
+            auto& r    = i->second;
+            auto  tail = std::shared_ptr<uint8_t[]>(r.bytes, r.bytes.get() + (p - i->first));
+            regions.emplace(p, Region{r.end, r.mode, tail});
+            r.end = p;
+        }
+
+        void publish(Addr start, const Region& r) {
+            // Only RW pages use direct loads and stores. All others, including
+            // high anonymous mappings, fall back to checked memory callbacks.
+            for (Addr p = start; p < r.end && p < (1ull << addressBits); p += page)
+                pages[p / page] = r.mode == (R | W) ? r.bytes.get() + (p - start) : nullptr;
+        }
+
+    public:
+        std::vector<void*> pages = std::vector<void*>(1ull << (addressBits - 12));
+
+        void change(Addr start, Addr size, unsigned mode, int op) {
+            const Addr end = start + size;
+            if (!size || end <= start || start % page || size % page || mode > 7)
+                throw std::runtime_error("invalid guest map");
+            if (op == 0) {
+                auto next = regions.lower_bound(start);
+                if ((next != regions.end() && next->first < end) || containing(start) != regions.end())
+                    throw std::runtime_error("overlapping guest map");
+                auto it = regions.emplace(start, Region{end, mode, std::make_shared<uint8_t[]>(size)}).first;
+                publish(start, it->second);
+                return;
+            }
+            for (Addr p = start; p < end;) {
+                auto i = containing(p);
+                if (i == regions.end()) throw std::runtime_error("unmapped guest range");
+                p = i->second.end;
+            }
+            split(start);
+            split(end);
+            auto it = regions.lower_bound(start);
+            while (it != regions.end() && it->first < end) {
+                it->second.mode = mode;
+                publish(it->first, it->second);
+                if (op == 1) it = regions.erase(it);
+                else ++it;
+            }
+        }
+
+        size_t list(uint64_t* out, size_t count) const {
+            if (out && count >= regions.size()) {
+                for (const auto& [lo, r] : regions) {
+                    *out++ = lo;
+                    *out++ = r.end - 1;
+                    *out++ = r.mode;
+                }
+            }
+            return regions.size();
+        }
+
+        template <bool Store>
+        bool copy(Addr addr, void* buffer, size_t n, unsigned access) {
+            if (addr + n < addr) return false;
+            auto ptr = static_cast<uint8_t*>(buffer);
+            while (n) {
+                auto it = containing(addr);
+                if (it == regions.end() || (it->second.mode & access) != access) return false;
+                const auto bytes  = std::min(n, it->second.end - addr);
+                auto       mapped = it->second.bytes.get() + (addr - it->first);
+                if constexpr (Store) std::memcpy(mapped, ptr, bytes);
+                else std::memcpy(ptr, mapped, bytes);
+                addr += bytes;
+                ptr  += bytes;
+                n    -= bytes;
+            }
+            return true;
+        }
+        bool read(Addr p, void* out, size_t n) { return copy<false>(p, out, n, R); }
+        bool write(Addr p, const void* in, size_t n) { return copy<true>(p, const_cast<void*>(in), n, W); }
+        bool executable(Addr p, size_t n) {
+            auto i = regions.upper_bound(p);
+            if (i != regions.begin()) --i;
+            for (; i != regions.end() && i->first < p + n; ++i)
+                if (i->second.end > p && (i->second.mode & X)) return true;
+            return false;
+        }
+    };
+
+    struct Cpu final : A64::UserCallbacks {
+        Memory                                mem;
+        Dynarmic::ExclusiveMonitor            monitor{1};
+        uint64_t                              tls{}, remaining{}, elapsed{};
+        guest::Bridge&                        bridge;
+        Addr                                  stop{};
+        int                                   event{};
+        bool                                  started{};
+        char                                  error[192]{};
+        std::shared_ptr<A64::SharedCodeCache> cache;
+        std::unique_ptr<A64::Jit>             jit;
+
+        Cpu(guest::Bridge& imports, Addr stopPc, const wchar_t* cacheDir) : bridge(imports), stop(stopPc) {
+            A64::SharedCodeCacheConfig storage;
+            if (cacheDir) storage.persistent_directory = cacheDir;
+            cache = std::make_shared<A64::SharedCodeCache>(storage);
+            A64::UserConfig cfg{};
+            cfg.callbacks                                                = this;
+            cfg.global_monitor                                           = &monitor;
+            cfg.shared_code_cache                                        = cache;
+            cfg.tpidr_el0                                                = &tls;
+            cfg.page_table                                               = mem.pages.data();
+            cfg.page_table_address_space_bits                            = addressBits;
+            cfg.silently_mirror_page_table                               = false;
+            cfg.detect_misaligned_access_via_page_table                  = 16 | 32 | 64 | 128;
+            cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
+            cfg.check_halt_on_memory_access                              = true;
+            jit                                                          = std::make_unique<A64::Jit>(cfg);
+        }
+
+        void fail(const char* what, Addr addr, size_t detail) {
+            if (event != -1) std::snprintf(error, sizeof(error), "%s at %#llx (%zu)", what, addr, detail);
+            event = -1;
+            jit->HaltExecution();
+        }
+        std::optional<uint32_t> MemoryReadCode(Addr p) override {
+            uint32_t insn;
+            if (!mem.copy<false>(p, &insn, sizeof(insn), X)) return std::nullopt;
+            return insn;
+        }
+        template <class T>
+        T load(Addr p) {
+            T v{};
+            if (!mem.read(p, &v, sizeof(v))) fail("read", p, sizeof(v));
+            return v;
+        }
+        template <class T>
+        void store(Addr p, T v) {
+            if (!mem.write(p, &v, sizeof(v))) fail("write", p, sizeof(v));
+        }
+        // A single JIT executes all guest threads cooperatively. A context
+        // switch clears its reservation before another guest thread can run.
+        template <class T>
+        bool exclusive(Addr p, T value, T expected) {
+            if (load<T>(p) != expected || event < 0) return false;
+            store(p, value);
+            return event >= 0;
+        }
+#define MEMORY_CALLBACKS(bits, T)                                                                                      \
+    T    MemoryRead##bits(Addr p) override { return load<T>(p); }                                                      \
+    void MemoryWrite##bits(Addr p, T v) override { store(p, v); }                                                      \
+    bool MemoryWriteExclusive##bits(Addr p, T v, T old) override { return exclusive(p, v, old); }
+        MEMORY_CALLBACKS(8, uint8_t)
+        MEMORY_CALLBACKS(16, uint16_t)
+        MEMORY_CALLBACKS(32, uint32_t)
+        MEMORY_CALLBACKS(64, uint64_t)
+        MEMORY_CALLBACKS(128, A64::Vector)
+#undef MEMORY_CALLBACKS
+
+        void InterpreterFallback(Addr pc, size_t n) override { fail("unsupported instruction", pc, n); }
+        void ExceptionRaised(Addr pc, A64::Exception ex) override { fail("guest exception", pc, size_t(ex)); }
+        void AddTicks(uint64_t n) override {
+            remaining -= std::min(n, remaining);
+            elapsed   += n;
+        }
+        uint64_t GetTicksRemaining() override { return remaining; }
+        uint64_t GetCNTPCT() override { return elapsed; }
+
+        void CallSVC(uint32_t imm) override {
+            using guest::Operation;
+            const auto pc = jit->GetPC() - 4;
+            if (pc == stop && imm == 1) {
+                event = 2;
+                jit->HaltExecution();
+                return;
+            }
+            auto offset = pc - bridge.base;
+            if (imm || offset % 8 || offset / 8 >= bridge.count) {
+                fail("unexpected SVC", pc, imm);
+                return;
+            }
+            auto&      slot = bridge.slots[offset / 8];
+            const auto op   = slot.op;
+            const auto x    = jit->GetRegisterData();
+            uint64_t   result{};
+            if (op >= Operation::allocate && op <= Operation::unlock) {
+                result = bridge.unary(static_cast<uint32_t>(op), x[0]);
+            } else if (op == Operation::scale_float) {
+                auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
+                value      = std::ldexp(value, int32_t(x[0]));
+                jit->SetVector(0, {std::bit_cast<uint32_t>(value), 0});
+            } else if (op == Operation::fallback || !guest::transfer(mem, op, x[0], x[1], x[2], x[3], result)) {
+                // Never mutate PC or invalidate translated code inside a JIT
+                // callback. Python dispatches the call once Run has returned.
+                event = 1;
+                jit->HaltExecution();
+                return;
+            }
+            ++slot.calls;
+            jit->SetRegister(0, result);
+        }
+
+        int run(State& s, uint64_t& budget, bool switched) {
+            started   = true;
+            remaining = budget;
+            event     = 0;
+            if (switched) jit->ClearExclusiveState();
+            tls = s.tls;
+            jit->SetRegisters(s.x);
+            jit->SetSP(s.sp);
+            jit->SetPC(s.pc);
+            jit->SetVectors(s.v);
+            jit->SetPstate(s.pstate);
+            jit->SetFpcr(s.fpcr);
+            jit->SetFpsr(s.fpsr);
+            const auto reason = jit->Run();
+            s.x               = jit->GetRegisters();
+            s.sp              = jit->GetSP();
+            s.pc              = event == 2 ? stop : jit->GetPC();
+            s.tls             = tls;
+            s.v               = jit->GetVectors();
+            s.pstate          = jit->GetPstate();
+            s.fpcr            = jit->GetFpcr();
+            s.fpsr            = jit->GetFpsr();
+            budget            = remaining;
+            if (Dynarmic::Has(reason, Dynarmic::HaltReason::CacheInvalidation) && !event) return 3;
+            return event;
+        }
+    };
+
+    template <class F>
+    int checked(Cpu* cpu, F fn) noexcept {
+        try {
+            return fn();
+        } catch (const std::exception& e) {
+            std::snprintf(cpu->error, sizeof(cpu->error), "%s", e.what());
+        } catch (...) {
+            std::snprintf(cpu->error, sizeof(cpu->error), "Dynarmic failure");
+        }
+        return -1;
+    }
+} // namespace
+
+#define ABI extern "C" __declspec(dllexport)
+ABI Cpu* nl_dyn_create(guest::Bridge* bridge, Addr stop, const wchar_t* cacheDir) noexcept {
+    try {
+        return new Cpu(*bridge, stop, cacheDir);
+    } catch (...) {
+        return nullptr;
+    }
+}
+ABI void        nl_dyn_destroy(Cpu* cpu) { delete cpu; }
+ABI const char* nl_dyn_error(Cpu* cpu) { return cpu->error; }
+ABI void        nl_dyn_stop(Cpu* cpu) { cpu->jit->HaltExecution(); }
+ABI int         nl_dyn_run(Cpu* cpu, State* state, uint64_t* budget, bool switched) {
+    return checked(cpu, [&] { return cpu->run(*state, *budget, switched); });
+}
+ABI int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {
+    return checked(cpu, [&] {
+        if (cpu->started && cpu->mem.executable(start, size)) cpu->jit->InvalidateCacheRange(start, size);
+        cpu->mem.change(start, size, mode, op);
+        return 0;
+    });
+}
+ABI size_t nl_dyn_regions(Cpu* cpu, uint64_t* out, size_t count) { return cpu->mem.list(out, count); }
+ABI int    nl_dyn_copy(Cpu* cpu, Addr p, void* data, size_t n, bool write) {
+    return checked(cpu, [&] {
+        // Debugger/loader writes may initialize read-only ELF segments.
+        if (write && cpu->started && cpu->mem.executable(p, n)) cpu->jit->InvalidateCacheRange(p, n);
+        bool ok = write ? cpu->mem.copy<true>(p, data, n, 0) : cpu->mem.copy<false>(p, data, n, 0);
+        if (!ok) throw std::runtime_error("unmapped host transfer");
+        return 0;
+    });
+}
+ABI int nl_dyn_register(Cpu* cpu, const char* identity, Addr addr, size_t size) {
+    return checked(cpu, [&] {
+        cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->MemoryReadCode(p); }, false);
+        return 0;
+    });
+}
+ABI int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
+    return checked(cpu, [&] {
+        cpu->cache->FlushPersistence();
+        auto s = cpu->cache->GetStatistics();
+        out[0] = cpu->jit->GetCacheStatistics().compiled_blocks;
+        out[1] = s.compiled_blocks;
+        out[2] = s.restored_blocks;
+        out[3] = s.persisted_regions;
+        out[4] = s.persistence_failures;
+        out[5] = cpu->elapsed;
+        return 0;
+    });
+}

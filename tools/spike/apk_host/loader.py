@@ -4,7 +4,8 @@ import io
 import struct
 
 from elftools.elf.elffile import ELFFile
-from unicorn import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+
+from .arm64 import UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
 
 PAGE = 4096
 MAX_IMAGE = 512 << 20
@@ -110,6 +111,8 @@ class Library:
             host.uc.mem_map(self.base + page, (end - page + PAGE - 1) & -PAGE, prot)
             for pos in range(start, start + s["p_filesz"], 1 << 22):
                 host.uc.mem_write(self.base + pos, bytes(image[pos : min(pos + (1 << 22), end)]))
+            if prot & UC_PROT_EXEC and not prot & UC_PROT_WRITE and getattr(host.uc, "cache", None):
+                host.uc.register_image(self.name, self.base + page, (end - page + PAGE - 1) & -PAGE)
         del self.elf, self.segments, self.symbols
 
 

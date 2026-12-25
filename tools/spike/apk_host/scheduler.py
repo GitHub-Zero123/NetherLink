@@ -4,15 +4,15 @@ import struct
 import time
 from dataclasses import dataclass, field
 
-from unicorn import UC_PROT_READ, UC_PROT_WRITE
-from unicorn.arm64_const import (
+from .arm64 import (
     UC_ARM64_REG_LR,
     UC_ARM64_REG_PC,
     UC_ARM64_REG_SP,
     UC_ARM64_REG_TPIDR_EL0,
     UC_ARM64_REG_X0,
+    UC_PROT_READ,
+    UC_PROT_WRITE,
 )
-
 from .loader import PAGE
 
 

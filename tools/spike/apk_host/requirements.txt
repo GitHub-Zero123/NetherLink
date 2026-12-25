@@ -1,4 +1,2 @@
+-r requirements-base.txt
 unicorn==2.1.4
-pyelftools==0.32
-asn1crypto==1.5.1
-cryptography==51.0.1

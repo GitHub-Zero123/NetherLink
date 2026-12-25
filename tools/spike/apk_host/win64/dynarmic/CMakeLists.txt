@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.24)
+project(nl_guest_dynarmic LANGUAGES C CXX)
+
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
+   OR NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    message(FATAL_ERROR "Only Windows x64 (MSVC) is supported by this backend")
+endif()
+
+set(DYNARMIC_DIR "" CACHE PATH "h-sumiya/dynarmic checkout; see apk_host/README.md")
+if(NOT EXISTS "${DYNARMIC_DIR}/src/dynarmic/interface/A64/shared_code_cache.h")
+    message(FATAL_ERROR "Set DYNARMIC_DIR to the pinned Dynarmic checkout")
+endif()
+
+# One guest ISA and one host backend. No A32, test fixtures, LLVM or shared dependency DLLs.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(BUILD_SHARED_LIBS OFF)
+set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
+set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_LLVM OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
+set(CMAKE_POLICY_DEFAULT_CMP0167 OLD)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(Boost_NO_BOOST_CMAKE ON)
+add_subdirectory("${DYNARMIC_DIR}" dyn EXCLUDE_FROM_ALL)
+# The common IR printer requires a32_types.cpp for register names even
+# without an A32 decoder. Reject any extra architecture-specific sources.
+get_target_property(dyn_sources dynarmic SOURCES)
+foreach(src IN LISTS dyn_sources)
+    if(src MATCHES "(^|/)frontend/A32/.*[.]cpp$" AND NOT src MATCHES "/a32_types[.]cpp$")
+        message(FATAL_ERROR "Unexpected A32 frontend: ${src}")
+    endif()
+    if(src MATCHES "(^|/)backend/(arm64|riscv|arm32)/|backend/x64/a32_.*[.]cpp$")
+        message(FATAL_ERROR "Unexpected CPU backend: ${src}")
+    endif()
+endforeach()
+get_directory_property(host_arch DIRECTORY "${DYNARMIC_DIR}" DEFINITION ARCHITECTURE)
+if(NOT host_arch STREQUAL "x86_64")
+    message(FATAL_ERROR "Unexpected Dynarmic backend: ${host_arch}")
+endif()
+
+add_library(nl_guest_dynarmic SHARED cpu.cpp)
+target_compile_features(nl_guest_dynarmic PRIVATE cxx_std_20)
+target_link_libraries(nl_guest_dynarmic PRIVATE dynarmic)
+target_compile_options(nl_guest_dynarmic PRIVATE /W4 /EHsc)
+target_link_options(nl_guest_dynarmic PRIVATE /OPT:REF /OPT:ICF)

@@ -17,6 +17,47 @@ $src = 'tools/spike/apk_host'
 python -m pip install --disable-pip-version-check --no-cache-dir --target $env:PYTHONPATH -r "$src/requirements.txt"
 ```
 
+### 可选：只构建 Win64 x64 的 Dynarmic 后端
+
+在仓库根目录的 **x64 Native Tools** 环境中运行（MSVC、CMake 3.24+、Ninja、Git、curl 和 tar）。
+首次构建脚本下载固定的 [Dynarmic 版本](https://github.com/h-sumiya/dynarmic/tree/91b91175be4ea35733da9e40329fad3adef7dfcc)、
+该版本的 x64 依赖及 Boost 头文件到 `.tmp/apk-host/dyn-check`，不修改全局依赖或加入主产品构建。
+如果只需要 Dynarmic，可在上述 pip 命令中改用 `requirements-base.txt`，不安装 Unicorn。
+执行完整双后端对照测试仍需 `requirements.txt`。
+
+```powershell
+$env:NL_DYNARMIC = .\tools\spike\apk_host\win64\dynarmic\build.ps1
+$env:NL_ENGINE_APK = 'local/apk/dev_launcher_3.10.100.301421.apk'
+$env:NL_ANGLE = Join-Path $env:ANDROID_HOME 'emulator/lib64/gles_angle'
+$cache = Join-Path $work 'dynarmic-code'
+$frame = Join-Path $work "dyn-$(Get-Date -Format yyyyMMdd-HHmmss).png"
+python -B "$src/run.py" engine $env:NL_ENGINE_APK --dynarmic $env:NL_DYNARMIC --jit-cache $cache --angle $env:NL_ANGLE --ticks 160 --frame $frame --progress > "$work/dyn.json"
+Get-Content -Raw "$work/dyn.json" | ConvertFrom-Json | Format-List cpu_backend,paused,blocked,jit,graphics
+python -B -m unittest tools.spike.apk_host.test_dynarmic -v
+.\tools\spike\apk_host\warm.ps1 --at 25 --steps 7 --repeat 2 --jit-cache $cache
+```
+
+- `run.py`、`native.py`、`warm.py` 通过 `--dynarmic DLL路径` 选择新后端；`warm.ps1` 还识别
+  `NL_DYNARMIC`，不设置它时沿用 Unicorn。Dynarmic 自带原生短调用和时间片，不与
+  `--native-libc` 或 `--fast` 混用。没有静默切换到 Unicorn 的回退路径。
+- [CMake](win64/dynarmic/CMakeLists.txt) 只接受 Windows x64 输出，只开启 A64 客端前端；
+  不编译 A32 指令翻译器、其他宿主代码生成器、LLVM、Zydis 编码器或上游测试。
+  唯一仍需要的 A32 源文件是公共 IR 打印器引用的寄存器名称表 `a32_types.cpp`。
+  本机 Release DLL 为 5,306,368 字节（5.06 MiB），PE 导入表只有 KERNEL32.dll。
+  这是替代 Unicorn 和短调用 DLL 的组件，不含 ANGLE、Python 或游戏。分发还需随附上游和依赖的许可说明。
+- [C++ 核心](win64/dynarmic/cpu.cpp) 只用一个 JIT，客端线程使用独立的 ARM64 上下文和 TLS。
+  低 35 位地址范围内的普通读写页可走直接页表，其他地址、权限检查和跨页访问走受检回调。
+  只使用本地可信样本；不支持动态自修改代码、任意系统调用或未实现指令的解释器回退。
+- `--jit-cache` 可选，只使用自己控制的私有目录，**缓存含可执行机器码**，不要指向下载目录、共享目录、
+  APK 或业务卷。只注册重定位后只读可执行的 ELF 段，以段内容、基址和库名作标识。
+  优化代码能跨进程恢复，普通编译块、客端堆和 GPU 状态不能；不要把缓存当成快照。
+  更换 DLL、CPU 或编译配置后使用新的缓存目录。
+- 同机 3.10.100.301421 实测：两后端到 32 和 160 tick 的 PNG 哈希分别一致。
+  160 tick（145 次换帧、2,584 次绘制）Unicorn 快速模式约 54.4 秒，Dynarmic 两次约 35.4 / 35.1 秒。
+  第二次恢复 16,225 个优化块，但仍编译约 53 万个基础块，缓存本身的收益有限。
+  进程内 25 → 32 tick 恢复加重测约 2.1 秒。数据来自单机短窗口，不外推完整启动或游戏帧率。
+  下文关于 Python 回调和建档的长测记录来自 Unicorn，尚未用 Dynarmic 验证。
+
 ### 从零构建一个无 DEX 的 APK，验证 ARM64 软件绘制
 
 仅构建样本时需要 `ANDROID_NDK_HOME`（实测 r27）和 `ANDROID_HOME`（平台 35、Build Tools 35.0.1）。
@@ -127,7 +168,7 @@ python -m unittest tools.spike.apk_host.test_host tools.spike.apk_host.test_vfs 
 
 在仓库根目录，完成上面的 Python 依赖和 SDK 环境设置后，使用 [warm.ps1](warm.ps1)。
 默认使用本地 3.10.100.301421 APK 和 SDK ANGLE，可设 `NL_ENGINE_APK`、`NL_ANGLE` 覆盖。
-脚本用 MSVC x64 构建或复用 `.tmp/apk-host/rapid` 的加速 DLL，不改变发布包。
+未指定 Dynarmic 时脚本用 MSVC x64 构建或复用 `.tmp/apk-host/rapid` 的加速 DLL，不改变发布包。
 
 ```powershell
 # 等到 checkpoint_s 出现。回车：从检查点重跑；r 回车：重载适配层然后跑；q 回车：结束。
@@ -428,7 +469,7 @@ print(worlds.space(), result["filesystem"])
   绘制子集，客端地址不直接交给驱动。没有完整 GL、窗口输入或音频服务。
 - [mappings.py](mappings.py) 分离匿名地址保留和实际页分配；8 GiB 的 PROT_NONE 请求
   不会立即消耗同等物理内存。不是文件映射实现。
-- [Unicorn](https://www.unicorn-engine.org/) 做 ARM64 到宿主 CPU 的动态翻译，不是整机虚拟机。
+- 默认使用 [Unicorn](https://www.unicorn-engine.org/)，也可选择上述 Win64 Dynarmic 后端。两者都不是整机虚拟机。
   Python 跳板、有界堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
 下一步需要分别验证进入关卡、首个可交互帧和存档持久化，不以加载动画或存档存在作为可玩证据。

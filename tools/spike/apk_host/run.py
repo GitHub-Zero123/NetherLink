@@ -12,11 +12,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "apk_host"
 
-from unicorn import UcError
-from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
-
+from . import arm64
 from .adapters import prompt_retry
 from .angle import HEIGHT, WIDTH, Angle
+from .arm64 import UC_ARM64_REG_LR, UC_ARM64_REG_PC
 from .assets import AssetProvider
 from .heap import BASE as HEAP_BASE
 from .interpreter import inspect_interpreter
@@ -66,6 +65,8 @@ def run(
     fs: FileSystem | None = None,
     assets: AssetProvider | None = None,
     native_libc=None,
+    dynarmic=None,
+    jit_cache=None,
     fast=False,
     on_missing=None,
     until_ready=False,
@@ -96,6 +97,10 @@ def run(
         raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
     if world_config is not None and not (until_world or until_hud):
         raise ValueError("--world-config requires --until-world or --until-hud")
+    if dynarmic and (native_libc or fast):
+        raise ValueError("--dynarmic replaces --native-libc and --fast")
+    if jit_cache and not dynarmic:
+        raise ValueError("--jit-cache requires --dynarmic")
     if fast and not native_libc:
         raise ValueError("--fast requires --native-libc")
     if frame and not angle:
@@ -117,6 +122,8 @@ def run(
                 fs=fs,
                 assets=assets,
                 native_libc=native_libc,
+                dynarmic=dynarmic,
+                jit_cache=jit_cache,
                 fast=fast,
                 on_missing=on_missing,
                 goal=goals[0] if goals else None,
@@ -144,6 +151,8 @@ def bootstrap(
     fs=None,
     assets=None,
     native_libc=None,
+    dynarmic=None,
+    jit_cache=None,
     until_ready=False,
     fast=False,
     on_missing=None,
@@ -151,7 +160,14 @@ def bootstrap(
     world_config=None,
     progress=None,
 ):
-    host = Host(TRACY if probe else (), fs=fs, assets=assets, native_libc=native_libc)
+    host = Host(
+        TRACY if probe else (),
+        fs=fs,
+        assets=assets,
+        native_libc=native_libc,
+        dynarmic=dynarmic,
+        jit_cache=jit_cache,
+    )
     host.on_missing = on_missing
     if until_ready:
         goal = "ready"
@@ -160,7 +176,7 @@ def bootstrap(
         host.scheduler.progress = progress
     try:
         if fast:
-            if not host.native_libc:
+            if not native_libc:
                 raise ValueError("--fast requires --native-libc")
             host.native_libc.enable_block_budget()
         world_id = (
@@ -301,7 +317,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
                     raise RuntimeError("engine readiness not observed")
                 if ticks is not None:
                     raise RuntimeError("tick target not reached")
-        except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:
+        except (*arm64.errors, KeyError, ValueError, TypeError) as exc:
             result["blocked"] = str(exc)
             result["pc"] = hex(host.uc.reg_read(UC_ARM64_REG_PC))
             result["lr"] = hex(host.uc.reg_read(UC_ARM64_REG_LR))
@@ -329,6 +345,9 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
         result["assets"] = host.asset_reads
         result["asset_opens"] = sum(size is not None for _, size in host.asset_reads)
         result["threads"] = host.scheduler.states()
+    result["cpu_backend"] = host.cpu_backend
+    if host.cpu_backend == "dynarmic":
+        result["jit"] = host.uc.stats()
     if host.native_libc:
         result["native_calls"] = host.native_libc.counts()
         host.calls.update(result["native_calls"])
@@ -399,6 +418,8 @@ if __name__ == "__main__":
         type=int,
         help=f"stop after N MainActivity.tick callbacks (1..{MAX_TICKS}, requires --angle)",
     )
+    parser.add_argument("--dynarmic", help="trusted x64 nl_guest_dynarmic.dll, instead of Unicorn")
+    parser.add_argument("--jit-cache", help="private trusted directory for Dynarmic optimized code")
     parser.add_argument("--native-libc", help="trusted Win64 guest libc accelerator DLL")
     parser.add_argument(
         "--fast", action="store_true", help="schedule at basic block boundaries (requires new Win64 DLL)"
@@ -448,6 +469,8 @@ if __name__ == "__main__":
             args.frame,
             args.ticks,
             native_libc=args.native_libc,
+            dynarmic=args.dynarmic,
+            jit_cache=args.jit_cache,
             fast=args.fast,
             on_missing=prompt_retry if args.retry_imports else None,
             until_ready=args.until_ready,
@@ -463,5 +486,5 @@ if __name__ == "__main__":
         print(json.dumps(report, indent=2))
         if "blocked" in report:
             sys.exit(2)
-    except (RuntimeError, KeyError, ValueError, OSError, BadZipFile, UcError) as error:
+    except (*arm64.errors, KeyError, ValueError, OSError, BadZipFile) as error:
         sys.exit(str(error))

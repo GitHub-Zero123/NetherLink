@@ -4,7 +4,7 @@ from array import array
 from bisect import bisect_right
 from collections import defaultdict
 
-from unicorn import UC_PROT_READ, UC_PROT_WRITE
+from .arm64 import UC_PROT_READ, UC_PROT_WRITE
 
 BASE = 0x40000000  # Above all guest thread stacks, below the DSOs at 4 GiB.
 INITIAL = 128 << 20
