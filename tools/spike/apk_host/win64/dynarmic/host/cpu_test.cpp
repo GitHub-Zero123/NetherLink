@@ -194,6 +194,86 @@ namespace {
             if (stats[3] > previous[3]) ++hot[edge];
         }
     }
+    void directContinuation() {
+        // cmp x0,#0; b.eq end; b second; brk; second: cmp x1,#2;
+        // b.hi high; mov x2,#11; b end; high: mov x2,#22; end: svc #1.
+        Test t{
+            0xf100001f,
+            0x54000100,
+            0x14000002,
+            0xd4200000,
+            0xf100083f,
+            0x54000068,
+            0xd2800162,
+            0x14000002,
+            0xd28002c2,
+            stop
+        };
+        auto                    until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        std::array<uint64_t, 4> counters{};
+        unsigned                hits[3]{};
+        for (unsigned i = 0; *std::min_element(hits, hits + 3) < 32; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < until);
+            const auto path = i % 3;
+            t.state.pc      = code;
+            t.state.x[0]    = path;
+            t.state.x[1]    = path + 1;
+            t.state.x[2]    = 0;
+            auto before     = counters;
+            check(t.run() == 2);
+            nl_dyn_counters(t.cpu.get(), counters.data());
+            check(t.state.x[2] == path * 11);
+            check(counters[0] - before[0] == (path == 0 ? 3 : path == 1 ? 8 : 7));
+            if (counters[3] > before[3]) ++hits[path];
+        }
+    }
+    void lastFlagWriter() {
+        // Start at +8. The backwards HI edge leaves the current trace, so
+        // its terminal must use the second CMP, not the earlier EQ guard.
+        // add x2,x2,#1; b done; cmp x0,#0; b.eq done; cmp x1,#2;
+        // b.hi start; add x2,x2,#2; done: svc #1
+        Test t{0x91000442, 0x14000006, 0xf100001f, 0x54000080, 0xf100083f, 0x54ffff68, 0x91000842, stop};
+        std::array<uint64_t, 4> stats{};
+        unsigned                hits[4]{};
+        auto                    until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; *std::min_element(hits, hits + 4) < 32; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < until);
+            auto path    = i % 4;
+            t.state.pc   = code + 8;
+            t.state.x[0] = path;
+            t.state.x[1] = path;
+            t.state.x[2] = 0;
+            auto before  = stats;
+            check(t.run() == 2);
+            nl_dyn_counters(t.cpu.get(), stats.data());
+            check(t.state.x[2] == (path == 0 ? 0 : path == 3 ? 1 : 2));
+            check((t.state.pstate & 0xf0000000u) == (path == 1 ? 0x80000000u : path == 3 ? 0x20000000u : 0x60000000u));
+            check(stats[0] - before[0] == (path == 0 ? 3 : path == 3 ? 7 : 6));
+            if (stats[3] > before[3]) ++hits[path];
+        }
+    }
+
+    void guardedCall() {
+        // cmp x0,#0; b.eq done; bl callee; add x2,x2,#1; b done
+        // callee: add x2,x2,#2; ret; brk; done: svc #1.
+        Test t{0xf100001f, 0x540000e0, 0x94000003, 0x91000442, 0x14000004, 0x91000842, 0xd65f03c0, 0xd4200000, stop};
+        std::array<uint64_t, 4> previous{}, stats{};
+        unsigned                hot[2]{};
+        auto                    until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; std::min(hot[0], hot[1]) < 32; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < until);
+            const auto call = i % 2;
+            t.state.pc      = code;
+            t.state.x[0]    = call;
+            t.state.x[2] = t.state.x[30] = 0;
+            check(t.run() == 2 && t.state.x[2] == 3 * call);
+            check(t.state.x[30] == (call ? code + 12 : 0));
+            nl_dyn_counters(t.cpu.get(), stats.data());
+            check(stats[0] - previous[0] == (call ? 8 : 3));
+            if (stats[3] > previous[3]) ++hot[call];
+            previous = stats;
+        }
+    }
     void guardedUnsupported() {
         // A feature check skips CAS (not decoded by this pinned backend).
         // The skipped instruction must not prevent the branch from getting hot.
@@ -441,6 +521,18 @@ namespace {
         t.transfer(data, value, false);
         check(value == lowCount);
     }
+    void corePools() {
+        using Pool = apk::PerformancePool;
+        check(Pool::from({}).ids.empty());
+        // Six logical processors but only three physical cores.
+        auto small = Pool::from({{10, 0, 0}, {11, 0, 0}, {12, 0, 1}, {13, 0, 1}, {14, 0, 2}, {15, 0, 2}});
+        check(!small.split);
+        // Core numbers may restart in another Windows processor group.
+        auto split = Pool::from({{1, 1, 0}, {8, 0, 1}, {7, 0, 0}, {3, 1, 1}, {2, 0, 0}, {4, 1, 1}});
+        check(split.split == 3 && split.ids == std::vector<unsigned long>{2, 7, 8, 1, 3, 4});
+        auto odd = Pool::from({{1, 0, 1}, {2, 0, 2}, {3, 0, 3}, {4, 0, 4}, {5, 0, 5}});
+        check(odd.split == 3 && odd.ids.size() == 5);
+    }
     void boundedRendezvous() {
         // subs x0,x0,#1; b.ne retry; svc #1
         Test  t{0xf1000400, 0x54ffffe1, stop};
@@ -565,6 +657,7 @@ int main() {
     try {
         exclusiveFallbacks();
         pairedExecution();
+        corePools();
         boundedRendezvous();
         pairedCallbacks();
         frames();
@@ -580,6 +673,9 @@ int main() {
         remap();
         nativeFloats();
         guardChain();
+        directContinuation();
+        guardedCall();
+        lastFlagWriter();
         guardedUnsupported();
         branchBudget(0xb4000060); // cbz x0,+12
         branchBudget(0x36000060); // tbz w0,#0,+12

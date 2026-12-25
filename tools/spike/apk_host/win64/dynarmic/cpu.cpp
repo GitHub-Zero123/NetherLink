@@ -330,7 +330,7 @@ namespace nldyn {
                 if (cacheDir) {
                     storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                    storage.persistent_directory /= L"trace-v5";
+                    storage.persistent_directory /= L"trace-v6";
 #endif
                     // Hold the restored hot working set plus the newly warmed world
                     // without repeatedly retiring regions during level loading.

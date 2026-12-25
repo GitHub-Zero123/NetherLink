@@ -239,7 +239,7 @@ namespace apk {
         auto lane = nldyn::nl_dyn_peer(cpu.get());
         if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
         nldyn::nl_dyn_set_fast_call(lane, this, workerImport);
-        worker.emplace(lane);
+        worker.emplace(lane, performancePool);
     }
     nldyn::FastResult Host::invokeFast(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         // Thread IDs, TLS keys, errno slots and clock anchors cannot change

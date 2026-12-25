@@ -5,10 +5,8 @@
 #include <windows.h>
 
 namespace {
-    // The guest threads share one CPU. On hybrid machines let Windows pick
-    // between the highest-performance cores, without pinning ANGLE or the JIT
-    // compiler workers. Leave explicit affinity / CPU set policies alone.
-    void preferPerformanceCores() {
+    // Only the guest lanes opt in. Leave ANGLE and JIT compilers alone.
+    apk::PerformancePool preferPerformanceCores() {
         // Request HighQoS for the latency-sensitive guest thread only; Windows
         // still controls scheduling, turbo limits and system power policy.
         THREAD_POWER_THROTTLING_STATE qos{
@@ -19,11 +17,11 @@ namespace {
         if (SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &qos, sizeof(qos)))
             std::cout << "guest_thread=HighQoS" << std::endl;
         ULONG count{};
-        if (!GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) || count) return;
-        if (!GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) || count) return;
+        if (!GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) || count) return {};
+        if (!GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) || count) return {};
         ULONG bytes{};
         GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
-        if (!bytes) return;
+        if (!bytes) return {};
         std::vector<BYTE> buffer(bytes);
         if (!GetSystemCpuSetInformation(
                 reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
@@ -32,12 +30,12 @@ namespace {
                 GetCurrentProcess(),
                 0
             ))
-            return;
-        unsigned           best = 0, lowest = UINT_MAX;
-        std::vector<ULONG> ids;
+            return {};
+        unsigned                                   best = 0, lowest = UINT_MAX;
+        std::vector<apk::PerformancePool::Logical> cores;
         for (ULONG pos = 0; pos < bytes;) {
             auto info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data() + pos);
-            if (!info->Size) return;
+            if (!info->Size) return {};
             pos += info->Size;
             if (info->Type != CpuSetInformation) continue;
             auto& spec = info->CpuSet;
@@ -45,14 +43,16 @@ namespace {
             auto tier = unsigned(spec.EfficiencyClass);
             lowest    = std::min(lowest, tier);
             if (tier > best) {
-                ids.clear();
+                cores.clear();
                 best = tier;
             }
-            if (tier == best) ids.push_back(spec.Id);
+            if (tier == best) cores.push_back({spec.Id, spec.Group, spec.CoreIndex});
         }
-        if (best > lowest && !ids.empty()
-            && SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), ULONG(ids.size())))
-            std::cout << "preferred_cpus=" << ids.size() << std::endl;
+        if (best <= lowest || cores.empty()) return {};
+        auto pool = apk::PerformancePool::from(std::move(cores));
+        if (!SetThreadSelectedCpuSets(GetCurrentThread(), pool.ids.data(), ULONG(pool.ids.size()))) return {};
+        std::cout << "preferred_cpus=" << pool.ids.size() << std::endl;
+        return pool;
     }
     void saveBitmap(const std::filesystem::path& path, apk::Bytes pixels, int w, int h, bool bottomUp) {
         if (pixels.size() != size_t(w) * h * 4) throw std::runtime_error("no frame captured");
@@ -155,7 +155,7 @@ int wmain(int argc, wchar_t** argv) {
         auto graphics = angle.empty()
                           ? nullptr
                           : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval, cache);
-        if (graphics) preferPerformanceCores();
+        if (graphics) host.performancePool = preferPerformanceCores();
         if (profile == L"engine") host.engine(activity, graphics.get(), ticks, goal);
         else {
             host.render();

@@ -195,6 +195,7 @@ namespace apk {
         explicit Host(Source& source, const wchar_t* cache = nullptr, bool parallel = false);
         Host(const Host&)                                                         = delete;
         Host&                                              operator=(const Host&) = delete;
+        PerformancePool                                    performancePool;
         Source&                                            source;
         Symbols                                            dataSymbols;
         std::map<std::tuple<string, string, string>, Addr> natives;

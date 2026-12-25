@@ -50,6 +50,10 @@ foreach(src IN ITEMS frontend/A64/translate/a64_translate frontend/A64/translate
         nl_hook("++guard_count;" [=[ASSERT(guard_count < 4 && block.CycleCount() <= 64);
                         block.ConditionFailedCycleCount() |= block.CycleCount() << (guard_count * 8);
                         ++guard_count;]=])
+        # Permit a guarded path to cross an immediate B/BL. Retain the
+        # snapshot, visit and guard limits; never guess an indirect target.
+        nl_hook("guard_count && ((!branch && !condition) || guard_count == 4)"
+                "guard_count && ((!branch && !condition && !direct) || guard_count == 4)")
         # A feature probe often jumps over an instruction the translator
         # cannot decode (e.g. an optional LSE atomic). Reject just the merge,
         # not the whole frequently executed prefix.
@@ -87,6 +91,21 @@ foreach(src IN ITEMS frontend/A64/translate/a64_translate frontend/A64/translate
         nl_hook("conf.fastmem_address_space_bits != 64 || conf.page_table ||"
                 "conf.fastmem_address_space_bits != 35 || conf.page_table ||")
         nl_hook("|| displacement == 0)" "|| displacement == 0 || displacement < -32768 || displacement > 32767)")
+        # The ordinary branch need only inspect the final flag writer, not
+        # require a single writer for the entire trace as loop retention does.
+        nl_hook([=[    return false;
+}
+
+void A64EmitX64::PrepareSharedBranch]=] [=[    return !guard && after_producer;
+}
+
+void A64EmitX64::PrepareSharedBranch]=])
+        nl_hook("    shared_branch_flags = SharedLoopNativeFlags(block);" "")
+        nl_hook("    if (!branch || !direct(branch->then_) || !direct(branch->else_) || block.empty())" [=[
+    if (const auto* cond = boost::get<IR::Term::If>(&terminal);
+        cond && direct(cond->then_) && direct(cond->else_))
+        shared_branch_flags = SharedNativeFlagsBeforeGuard(block, nullptr);
+    if (!branch || !direct(branch->then_) || !direct(branch->else_) || block.empty())]=])
         # Consume native flags before charging the chosen direct edge.
         # The SUB then supplies the budget check without a second load.
         nl_hook("if (!shared_optimized || conf.enable_cycle_counting || conf.very_verbose_debugging_output)"

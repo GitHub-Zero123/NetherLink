@@ -3,8 +3,21 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 namespace apk {
+    // Windows CPU-set IDs are opaque ULONGs. Group SMT siblings by physical
+    // core, and keep at least two physical cores available to each lane.
+    struct PerformancePool {
+        struct Logical {
+            unsigned long id;
+            unsigned      group, core;
+        };
+        std::vector<unsigned long> ids;
+        size_t                     split{};
+        static PerformancePool     from(std::vector<Logical> cores);
+    };
+
     // One persistent execution lane. Only the scheduler can submit a slice;
     // completion publishes the entire register bank before host dispatch.
     class GuestWorker {
@@ -26,7 +39,7 @@ namespace apk {
         std::thread executor;
 
     public:
-        explicit GuestWorker(nldyn::Cpu* lane);
+        explicit GuestWorker(nldyn::Cpu* lane, const PerformancePool& pool = {});
         ~GuestWorker();
         bool executingHere() const { return executor.get_id() == std::this_thread::get_id(); }
         bool busy() const { return phase.load(std::memory_order_acquire) == Phase::run; }
