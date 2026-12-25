@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import socket
+import struct
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from .config import Config
 log = logging.getLogger("netherlink.tailscale")
 
 CONSOLE_HTTPS = 8443
+OPERATOR = "netherlink"
 
 
 def _run(config: Config, *args: str, timeout: float = 10) -> tuple[int, str]:
@@ -68,16 +71,43 @@ def tailnet_url(state: dict[str, Any]) -> str:
     return f"https://{name}" if name and state.get("BackendState") == "Running" else ""
 
 
+def _own_uid() -> int:
+    """This process's user as other processes see it. Platforms that emulate the image's user
+    (proot) make getuid() say something else."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        return struct.unpack("3i", ours.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+
+def _allow_ourselves(directory: Path) -> tuple[Path, dict[str, str]]:
+    """Lets this process control its tailscaled even where the two seem to be different users.
+
+    tailscaled obeys its own user, root and one named operator. It looks the name up with getent,
+    so a getent that knows this one name spares changing /etc/passwd. Returns its config and environment.
+    """
+    getent = directory / "bin" / "getent"
+    getent.parent.mkdir(mode=0o700, exist_ok=True)
+    uid = _own_uid()
+    getent.write_text(
+        f'#!/bin/sh\nfor name; do :; done\n[ "$name" = {OPERATOR} ] && echo "{OPERATOR}:x:{uid}:{uid}::/tmp:/bin/sh"\n'
+    )
+    getent.chmod(0o700)
+    settings = directory / "config.json"
+    settings.write_text(json.dumps({"Version": "alpha0", "Locked": False, "OperatorUser": OPERATOR}))
+    return settings, {"PATH": f"{getent.parent}:{os.environ.get('PATH', os.defpath)}"}
+
+
 async def supervise(config: Config) -> None:
     """Runs tailscaled in this container, for platforms that allow only one."""
-    socket, state = Path(config.tailscale_socket), config.tailscale_state
-    for directory in (socket.parent, state):
+    path, state = Path(config.tailscale_socket), config.tailscale_state
+    for directory in (path.parent, state):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings, environment = _allow_ourselves(path.parent)
     while True:
         process = await asyncio.create_subprocess_exec(
-            "tailscaled", "--tun=userspace-networking", f"--statedir={state}", f"--socket={socket}",
+            "tailscaled", f"--config={settings}", "--tun=userspace-networking", f"--statedir={state}", f"--socket={path}",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            env={"PATH": os.environ.get("PATH", os.defpath), "HOME": str(state)},
+            env=environment | {"HOME": str(state)},
         )  # fmt: skip
         try:
             code = await process.wait()
@@ -96,6 +126,8 @@ async def supervise(config: Config) -> None:
 def connect(config: Config, key: str = "") -> str:
     """Starts signing in. Returns "" if connected, else the link to open; raises ValueError without either."""
     args = ["up", "--reset", "--timeout=8s", f"--hostname={config.tailscale_hostname}"]
+    if config.tailscale_state:
+        args.append(f"--operator={OPERATOR}")  # --reset would drop it
     if config.tailscale_login_server:
         args.append(f"--login-server={config.tailscale_login_server}")
     if key:
