@@ -48,13 +48,17 @@ services:
       TS_LOGIN_SERVER: ${TS_LOGIN_SERVER:-}
       PUBLIC_ADDR: ${PUBLIC_ADDR:-}
       PUBLIC_URL: ${PUBLIC_URL:-}
-      UPLOAD_LIMIT_MB: ${UPLOAD_LIMIT_MB:-256}
+      CONSOLE_USER: ${CONSOLE_USER:-}
+      CONSOLE_PASSWORD: ${CONSOLE_PASSWORD:-}
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_ALLOW: ${MCP_ALLOW:-}
+      MAX_FILE_MB: ${MAX_FILE_MB:-64}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - data:/data
       - socket:/socket
-    # Pushed mods live here, in memory: the old version, the new one and its zip at the same time.
-    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700,size=${TMP_SIZE:-768m}"]
+    # In memory. Pushed mods pass through here in small batches; nothing stays.
+    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700,size=${TMP_SIZE:-256m}"]
     stop_grace_period: 20s
 
 volumes:

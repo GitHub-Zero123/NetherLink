@@ -1,6 +1,4 @@
-import io
 import json
-import zipfile
 
 import httpx
 from conftest import TOKEN
@@ -39,7 +37,7 @@ def test_groups_decide_which_tools_exist(start, use_tools):
     assert server.ctl("mcp", "allow", "read,everything").returncode == 1
     assert server.ctl("mcp", "allow", "read,control,exec,sync,worlds").returncode == 0
     assert names(server, use_tools) - READ - CONTROL == {
-        "run_python", "run_test", "mod_list", "mod_upload_url", "mod_write", "mod_remove", "sync_mod",
+        "run_python", "run_test", "mod_push_url", "mod_write", "mod_files",
         "world_create", "world_delete",
     }  # fmt: skip
 
@@ -109,76 +107,3 @@ def test_an_agent_never_sees_the_pairing_code(start, use_tools):
             assert json.loads(result.content[0].text)["error"]["needs_user_action"]
 
     use_tools(server, body)
-
-
-def pack(files: dict[str, str]) -> bytes:
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, content in files.items():
-            archive.writestr(name, content)
-    return out.getvalue()
-
-
-def test_push_and_sync(start, use_tools):
-    server = start(allow="read,sync")
-    local = lambda url: url.replace("https://nlk.example", server.mcp)
-
-    async def body(client):
-        async def call(name, **arguments):
-            result = await client.call_tool(name, arguments)
-            return result, result.content[0].text
-
-        _, url = await call("mod_upload_url", mod="demo")
-        content = pack({"bp/manifest.json": "one", "rp/a.txt": "a"})
-        async with httpx.AsyncClient() as http:
-            assert (await http.get(local(url))).status_code == 405
-            assert (await http.put(local(url), content=content)).json()["files"] == 2
-            assert (await http.put(local(url), content=content)).status_code == 404  # only once
-            assert (await http.put(server.mcp + "/upload/x", content=content)).status_code == 404
-
-        await call("mod_write", mod="demo", files={"bp/manifest.json": "二", "bp/new/b.py": "b"}, delete=["rp"])
-        demo = server.mods / "demo"
-        assert (demo / "bp/manifest.json").read_text() == "二" and (demo / "bp/new/b.py").exists()
-        assert not (demo / "rp").exists()
-
-        preview = data(await client.call_tool("sync_mod", {"mod": "demo", "world": "w", "paths": ["bp"]}))
-        assert preview["data"]["dry_run"] is True and preview["data"]["dirs"] == [str(demo / "bp")]
-        applied = data(await client.call_tool("sync_mod", {"mod": "demo", "world": "w", "apply": True}))
-        assert applied["data"]["dry_run"] is False
-
-        for path in ("../x", "/etc/x", "a/../../x", "a//b", "", "a\\b", "bp"):
-            assert (await call("mod_write", mod="demo", files={path: "x"}))[0].is_error, path
-        for mod in ("..", ".hidden", "a/b", ""):
-            assert (await call("mod_write", mod=mod, files={"a": "x"}))[0].is_error, mod
-        for wrong in ({"mod": "other"}, {"mod": "demo", "paths": [".."]}, {"mod": "demo", "paths": ["rp"]}):
-            assert (await client.call_tool("sync_mod", {"world": "w", **wrong})).is_error, wrong
-
-        await call("mod_remove", mod="demo")
-        assert "demo" not in (await call("mod_list"))[1]
-
-    use_tools(server, body)
-
-
-def test_bad_archives_change_nothing(start, use_tools):
-    server = start(allow="sync", UPLOAD_LIMIT_MB="1")
-    link = zipfile.ZipInfo("bp/link")
-    link.external_attr = 0o120777 << 16
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w") as archive:
-        archive.writestr(link, "/etc/passwd")
-    bad = [b"no zip", pack({"../escape": "x"}), pack({"/abs": "x"}), pack({"a": "x", "a/b": "y"}), pack({"big": "0" * 2_000_000})]
-
-    async def body(client):
-        async def push(content):
-            url = (await client.call_tool("mod_upload_url", {"mod": "shop"})).content[0].text
-            async with httpx.AsyncClient() as http:
-                return await http.put(url.replace("https://nlk.example", server.mcp), content=content)
-
-        for content in bad:
-            assert (await push(content)).status_code == 400
-            assert (server.mods / "shop" / ".mcdev.json").exists()
-        assert (await push(out.getvalue())).status_code == 200
-        assert not (server.mods / "shop" / "bp" / "link").is_symlink()
-
-    use_tools(server, body)
-    assert [item.name for item in server.mods.iterdir()] == ["shop"]

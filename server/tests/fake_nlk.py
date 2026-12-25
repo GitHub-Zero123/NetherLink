@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stands in for nlk: a daemon with the control protocol and one phone that is in a world.
 
+The phone keeps synced files in $NLK_HOME/phone/<type>/<uuid> and enabled packs in phone/active.json.
 Appends every command line to $NLK_HOME/calls.jsonl. With $NLK_HOME/unpaired there is no phone.
 """
 import json
@@ -36,6 +37,57 @@ class State:
     revision = 1
 
 
+def fnv(content: bytes) -> str:
+    state = 0xCBF29CE484222325
+    for byte in content:
+        state = ((state ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{state:016x}"
+
+
+def phone(method: str, params: dict) -> dict:
+    root, active = HOME / "phone", HOME / "phone" / "active.json"
+    root.mkdir(exist_ok=True)
+    enabled = json.loads(active.read_text()) if active.exists() else {}
+    if method == "device.state":
+        return {"state": {"game": GAME}}
+    if method == "device.upload":
+        with (HOME / "batches").open("a") as out:
+            out.write(f"{len(params['files'])}\n")
+        for file in params["files"]:
+            content = Path(file["local"]).read_bytes()
+            assert (len(content), fnv(content)) == (file["size"], file["hash"])
+            target = root / file["type"] / file["name"] / file["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        return {}
+    method, params = params["method"], params["params"]
+    if method == "sync.manifest":
+        packs = []
+        for pack in params["packs"]:
+            folder = root / pack["type"] / pack["name"]
+            files = [
+                {"path": str(path.relative_to(folder)), "size": path.stat().st_size, "hash": fnv(path.read_bytes())}
+                for path in sorted(folder.rglob("*"))
+                if path.is_file()
+            ]
+            packs.append({**pack, "exists": folder.is_dir(), "files": files})
+        reply = {"packs": packs, "active": enabled.get(params["world"], {})}
+        # Two pages, as for a pack with many files.
+        if packs and len(packs[0]["files"]) > 1:
+            if "cursor" not in params:
+                packs[0]["files"] = packs[0]["files"][:1]
+                return {**reply, "packs": packs[:1], "next": {"pack": 0}}
+            packs[0]["files"] = packs[0]["files"][1:]
+        return reply
+    if method == "sync.delete":
+        for path in params["paths"]:
+            (root / params["type"] / params["name"] / path).unlink()
+    if method == "sync.commit":
+        enabled[params.pop("world")] = params
+        active.write_text(json.dumps(enabled))
+    return {}
+
+
 class Control(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         size = struct.unpack(">I", self.rfile.read(4))[0]
@@ -53,7 +105,13 @@ class Control(socketserver.StreamRequestHandler):
                 events = [event for event in State.events if event["seq"] > params["after"]]
                 devices = [PHONE] if paired() else []
                 result = {"cursor": State.revision, "devices": devices, "events": events, "gap": False}
-        body = json.dumps({"ok": True, "result": result}).encode()
+        reply = {"ok": True, "result": result}
+        if method.startswith("device."):
+            if paired():
+                reply["result"] = phone(method, params)
+            else:
+                reply = {"ok": False, "error": {"code": "device_offline", "message": "The phone is not connected"}}
+        body = json.dumps(reply).encode()
         self.wfile.write(struct.pack(">I", len(body)) + body)
         if method == "daemon.stop":
             threading.Thread(target=self.server.shutdown).start()
@@ -133,8 +191,6 @@ def answer(command: str, args: list[str]) -> dict:
         return data | ({"shot": shot()} if "--shot" in args else {})
     if command == "world":
         return {"action": args[0], "default_world": "netherlink_test", "worlds": WORLDS}
-    if command == "sync":
-        return {"dry_run": "--dry-run" in args, "upload_files": 2, "remove_files": 0, "dirs": [a for a in args if a[0] == "/"]}
     if command == "profile":
         if "start" in args:
             return {"started": True}

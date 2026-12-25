@@ -8,7 +8,7 @@ Claude ──公网 HTTPS（令牌）──> Tailscale Funnel ──> MCP ─┐
 ```
 
 - 所有容器都以 UID 10001 运行：没有 root、没有任何 Linux capability，根文件系统只读。宿主机上只在 `127.0.0.1:8081` 开后台端口，用于首次连接 Tailscale。
-- 容器**不保存项目**。Agent 自己持有仓库，把 Mod 文件推送过来；文件只在内存里，闲置 6 小时或容器停止就清除。
+- 容器**不保存 Mod 文件**。Agent 自己持有仓库，文件以流的方式穿过容器直接写进手机，每次只有一小批在内存里，传完即删。
 - 公网只能访问 MCP。后台和手机连接只在你的 Tailscale 网络内。
 
 只能运行单个容器的托管平台见 [在 Altare 上运行](altare.md)。
@@ -35,7 +35,14 @@ cd docker
 docker compose up -d --build
 ```
 
-用户名和密码在第一次启动时随机生成，这样查看：
+想自己指定用户名和密码，就在启动前把 `.env.example` 复制成 `.env` 并填写：
+
+```bash
+CONSOLE_USER=admin
+CONSOLE_PASSWORD='至少 12 位的密码'
+```
+
+同样可以用 `MCP_TOKEN`（至少 32 位）和 `MCP_ALLOW` 指定 Agent 的令牌和权限。改完 `.env` 后重新运行 `docker compose up -d` 生效。这里填了的值每次启动都会覆盖 `nlkctl` 的修改；留空的在第一次启动时随机生成，这样查看：
 
 ```bash
 docker compose exec netherlink nlkctl show
@@ -101,23 +108,34 @@ claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/
 | `read` | 状态、日志、截图、控件、存档列表 | 开 |
 | `control` | 启动、停止、重载、点击和输入 | 开 |
 | `exec` | 在游戏里执行任意 Python、运行测试 | 关 |
-| `sync` | 推送 Mod 并同步到存档，会**替换**该存档启用的包 | 关 |
+| `sync` | 把 Mod 推送到手机。推送整个 Mod 会**替换**该存档启用的包 | 关 |
 | `worlds` | 新建、删除存档，清空存档数据 | 关 |
 
 拿到令牌的人就有这里开放的全部权限，怀疑泄露时立即换令牌。Agent 看不到配对码，配对只能在后台完成。
 
 ### Agent 怎样推送 Mod
 
-- 少量文本文件：`mod_write` 直接写入，每次只传改过的文件。
-- 整个 Mod：`mod_upload_url` 给出 10 分钟内有效、只能用一次的地址，Agent 用 `curl` 上传 zip。Agent 的运行环境要能访问你的 Funnel 域名；Claude 网页版的代码环境默认可能不允许，需要在设置里放行，否则用 `mod_write`。
+文件直接流式写进手机，只传手机上没有或内容不同的部分，容器里不留副本。
 
-然后 `sync_mod` 默认只预览改动，带 `apply=true` 才真正同步。
+**整个 Mod**：`mod_push_url` 给出一次性地址（10 分钟内有效），Agent 在仓库目录里运行：
+
+```bash
+git archive --format=tar.gz HEAD | curl -sST - 地址
+```
+
+包含未提交的修改时用 `tar -cz . | curl -sST - 地址`。这一遍只比较、不改动手机，返回预览和一个 `apply` 地址；确认后对 `apply` 地址再运行一次同样的命令，才会写入手机并重载。两遍的内容必须相同。
+
+**少量文件**：`mod_write` 直接改手机上某个包里的文件，不影响存档启用的其他包。`mod_files` 查看手机上现有的包和文件。
+
+- Agent 的运行环境要能访问你的 Funnel 域名；Claude 网页版的代码环境默认可能不允许，需要在设置里放行，否则用 `mod_write`。
+- 手机必须在线。中途断线时，手机上可能只更新了一部分文件，重新推送即可，已传完的不会重传。
+- 单个文件默认不超过 64 MB（`MAX_FILE_MB`）。
 
 ## 网页后台
 
 地址是 `https://<主机名>.<tailnet>.ts.net:8443/`，只有 Tailscale 网络内的设备能打开；在服务器本机也可以用 `http://localhost:8081/`（Safari 不支持这种方式登录）。它就是桌面工作台编译成的 WebAssembly，页面和快捷键相同，区别是：
 
-- 项目的 Mod 目录只能选 Agent 已推送的 Mod，文件清除后要重新推送才能同步。
+- 服务器没有 Mod 文件，所以不能在后台选择目录、导入项目文件或点同步，这些由 Agent 完成。
 - 右上角的 × 打开「连接与账户」：连接或断开 Tailscale、查看各个地址、退出登录。浏览器不能打开本地文件位置，手机上按横屏缩放显示。
 - 连续输错 5 次密码后要等待，时间逐次加长，最多 5 分钟。登录 12 小时后失效。
 

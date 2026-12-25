@@ -1,8 +1,7 @@
 """Runs nlk for both services and keeps its daemon alive.
 
 Arguments never pass through a shell. Callers are remote, so every command line is checked against
-nlk's own schema first: options that name files on this machine are refused, and sync only reads
-uploaded mods.
+nlk's own schema first, and options that name files on this machine are refused.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from .config import Config
 log = logging.getLogger("netherlink.nlk")
 
 COMMANDS = frozenset(
-    "act devices exec fps input launch logs observe pair profile reload shot status stop sync test ui world".split()
+    "act devices exec fps input launch logs observe pair profile reload shot status stop test ui world".split()
 )
 # These run beside others; everything else takes turns, because it changes the game.
 READS = frozenset("devices fps logs observe status".split())
@@ -66,15 +65,11 @@ class Parsed:
     positionals: list[str] = field(default_factory=list)
 
 
-def inside(path: Path, root: Path) -> bool:
-    return path.is_relative_to(root.resolve())
-
-
 class Nlk:
     def __init__(self, config: Config):
         self.config = config
         self._schema: dict[str, Any] = {}
-        self._turn = asyncio.Lock()
+        self.turn = asyncio.Lock()  # held by whatever changes the game
         self._reads = asyncio.Semaphore(4)
 
     # ---- Checking ----
@@ -96,6 +91,8 @@ class Nlk:
     def check(self, args: list[str]) -> Parsed:
         """Reads the arguments the way nlk does and refuses what remote callers may not use."""
         if not args or args[0] not in COMMANDS:
+            if args[:1] == ["sync"]:
+                raise Refused("服务器不保存 Mod 文件，请让 Agent 直接推送到手机")
             raise Refused(f"不允许的命令：{args[0] if args else ''}")
         if sum(map(len, args)) > MAX_ARGUMENTS or any("\0" in arg for arg in args):
             raise Refused("参数无效")
@@ -126,13 +123,6 @@ class Nlk:
             raise Refused(f"{parsed.command} 只接受直接传入的代码")
         if parsed.command == "pair" and set(parsed.options) & {"--usb", "--serial", "--wait"}:
             raise Refused("服务器只支持用配对码配对")
-        if parsed.command == "sync":
-            if not parsed.positionals:
-                raise Refused("请指定要同步的 Mod 目录")
-            for directory in parsed.positionals:
-                path = Path(directory)
-                if not path.is_absolute() or not inside(path.resolve(), self.config.uploads):
-                    raise Refused(f"只能同步推送到服务器的 Mod：{directory}")
         return parsed
 
     # ---- Running ----
@@ -173,7 +163,7 @@ class Nlk:
             limit = float(parsed.options.get("--timeout", ["120"])[0]) + 30
         except ValueError:
             raise Refused("--timeout 必须是数字") from None
-        async with self._reads if parsed.command in READS else self._turn:
+        async with self._reads if parsed.command in READS else self.turn:
             # Screenshots and log files land in the working directory, which goes away afterwards.
             with tempfile.TemporaryDirectory(prefix="nlk-") as directory:
                 try:
@@ -225,8 +215,29 @@ class Nlk:
         except (OSError, ValueError, AttributeError):
             return None
 
+    async def request(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Like call, but says what went wrong."""
+        try:
+            reply = await asyncio.wait_for(self._exchange(method, params), timeout)
+        except TimeoutError:
+            reply = {"error": {"message": "手机没有在限定时间内回应"}}
+        if reply is None:
+            raise Refused("nlk 正在启动或已停止，请稍后再试。")
+        if not reply.get("ok"):
+            problem = reply.get("error") or {}
+            if problem.get("code") == "device_offline":
+                raise Refused("手机没有连接。请让用户打开手机上的 NetherLink App；还没配对的话，在网页后台里点“连接设备”。")
+            raise Refused(" ".join(filter(None, (problem.get("message", "手机拒绝了请求"), problem.get("hint")))))
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {}
+
     async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
-        """One request on the daemon's loopback control port; None if it is not there."""
+        """One request to the daemon; None if it is not there or refuses."""
+        reply = await self._exchange(method, params)
+        return reply.get("result") if reply and reply.get("ok") else None
+
+    async def _exchange(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """The daemon listens on a loopback control port."""
         info = self.daemon_info()
         if not info:
             return None
@@ -240,7 +251,7 @@ class Nlk:
             if size > 64 * 1024 * 1024:
                 return None
             reply = json.loads(await reader.readexactly(size))
-            return reply.get("result") if reply.get("ok") else None
+            return reply if isinstance(reply, dict) else None
         except (OSError, EOFError, ValueError):
             return None
         finally:

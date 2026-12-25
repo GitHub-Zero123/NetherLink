@@ -86,56 +86,10 @@ async function save(text) {
   }
 }
 
-// ---- Folder dialog: folders on the server ----
-async function choose(folders) {
-  const dialog = $("picker"), list = $("pickerList");
-  let current = "", chosen = null;
-  $("pickerTitle").textContent = folders ? "选择 Agent 推送的 Mod 目录" : "选择 MCDevTool 项目文件";
-  $("pickerOk").hidden = !folders;
-  const entry = (label, action) => {
-    const item = document.createElement("li"), button = document.createElement("button");
-    button.type = "button";
-    button.textContent = label;
-    button.onclick = action;
-    item.append(button);
-    list.append(item);
-  };
-  const open = async (path) => {
-    try {
-      const data = await (await api("browse?path=" + encodeURIComponent(path))).json();
-      current = data.path;
-      $("pickerPath").textContent = current || (data.folders.length ? "已推送的 Mod" : "还没有 Agent 推送过 Mod");
-      $("pickerOk").disabled = !current;
-      $("pickerError").hidden = true;
-      list.replaceChildren();
-      if (current) entry("↑ 上一级", () => open(data.parent));
-      for (const folder of data.folders) entry("📁 " + folder.name, () => open(folder.path));
-      if (!folders)
-        for (const file of data.files)
-          entry("📄 " + file.name, () => {
-            chosen = file.path;
-            dialog.close("ok");
-          });
-    } catch (error) {
-      $("pickerError").textContent = error.message;
-      $("pickerError").hidden = false;
-    }
-  };
-  dialog.returnValue = "";
-  dialog.showModal();
-  open("");
-  await new Promise((done) => dialog.addEventListener("close", done, { once: true }));
-  const path = dialog.returnValue !== "ok" ? null : folders ? current : chosen;
-  ime.focus({ preventScroll: true });
-  if (!path) return;
-  let content = "";
-  try {
-    if (!folders) content = await (await api("project?path=" + encodeURIComponent(path))).text();
-  } catch (error) {
-    return banner(error.message);
-  }
-  withText(JSON.stringify([path]), (paths) => withText(content, (text) => wasm._nl_picked(folders ? 1 : 0, paths, text)));
-  wake();
+// The workbench asks for a folder on the machine nlk runs on. This server has none.
+function choose() {
+  banner("服务器不保存 Mod 文件。请让 Agent 用 MCP 直接推送到手机。");
+  setTimeout(() => banner(""), 8000);
 }
 
 // ---- Account dialog, on the workbench's close button: Tailscale and signing out ----
@@ -232,7 +186,7 @@ const host = {
   },
   confirm: (question) => window.confirm(question),
   // From a task of its own: the workbench is still running the action that asked.
-  pick: (folders) => void setTimeout(() => choose(folders)),
+  pick: () => choose(),
   open: (url) => void window.open(url, "_blank", "noopener"),
   fullscreen() {
     if (document.fullscreenElement) document.exitFullscreen();

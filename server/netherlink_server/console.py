@@ -27,7 +27,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import tailscale
 from .config import Config
 from .credentials import Store, same
-from .nlk import Activity, Nlk, Refused, inside
+from .nlk import Activity, Nlk, Refused
 
 log = logging.getLogger("netherlink.console")
 
@@ -36,7 +36,6 @@ MAX_SESSIONS = 32
 FREE_ATTEMPTS = 5
 MAX_LOCK_SECONDS = 300
 MAX_BODY = 4 * 1024 * 1024
-MAX_PROJECT_FILE = 1024 * 1024
 PUBLIC_FILES = frozenset({"login.js", "style.css"})
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; "
@@ -186,8 +185,6 @@ class Console:
                 Route("/api/activity", private(self.events)),
                 Route("/api/workspace", private(self.workspace)),
                 Route("/api/workspace", private(self.save_workspace), methods=["PUT"]),
-                Route("/api/browse", private(self.browse)),
-                Route("/api/project", private(self.project)),
                 Route("/api/tailscale", private(self.network)),
                 Route("/api/tailscale", private(self.change_network), methods=["POST"]),
                 Route("/", self.page),
@@ -313,32 +310,3 @@ class Console:
                     os.unlink(temporary)
                 raise
             return JSONResponse({"version": self._projects()[1]})
-
-    def _allowed(self, text: str) -> Path:
-        path = Path(text).resolve() if "\0" not in text else Path("/")
-        if not inside(path, self.config.uploads):
-            raise Refused("只能选择推送到服务器的 Mod")
-        return path
-
-    async def browse(self, request: Request) -> Response:
-        root = self.config.uploads.resolve()
-        path = self._allowed(request.query_params.get("path") or str(root))
-        folders, files = [], []
-        try:
-            for item in sorted(path.iterdir(), key=lambda item: item.name.lower())[:2000]:
-                entry = {"name": item.name, "path": str(item)}
-                if item.is_dir() and not item.name.startswith("."):
-                    folders.append(entry)
-                elif item.name.endswith(".json") and item.is_file():
-                    files.append(entry)
-        except OSError as problem:
-            raise Refused(f"无法读取目录：{problem.strerror}") from problem
-        # The list of mods is not itself a mod to choose.
-        shown, parent = ("", "") if path == root else (str(path), str(path.parent))
-        return JSONResponse({"path": shown, "parent": parent, "folders": folders, "files": files})
-
-    async def project(self, request: Request) -> Response:
-        path = self._allowed(request.query_params.get("path", ""))
-        if path.suffix != ".json" or not path.is_file() or path.stat().st_size > MAX_PROJECT_FILE:
-            raise Refused("不是可用的项目文件")
-        return PlainTextResponse(path.read_text(errors="replace"))

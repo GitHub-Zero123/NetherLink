@@ -27,7 +27,7 @@ def test_nothing_without_signing_in(start):
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
         assert client.get("/style.css").status_code == 200
         assert client.get("/index.html").status_code == 404
-        for path in ("/app.js", "/api/workspace", "/api/activity", "/api/browse", "/api/project?path=/etc/passwd"):
+        for path in ("/app.js", "/api/workspace", "/api/activity"):
             assert client.get(path).status_code == 401, path
         assert run(client, "status").status_code == 401
         assert client.put("/api/workspace", content="{}").status_code == 401
@@ -75,14 +75,11 @@ def test_other_sites_are_refused(start):
 
 def test_commands_are_limited(start):
     server = start()
-    mod = str(server.mods / "shop")
-    (server.mods / "out").symlink_to("/etc")
     refused = [
         ["daemon", "stop"], ["usb", "on"], ["call", "agent.status"], ["exec", "-f", "/etc/passwd"], ["exec", "-"],
         ["exec", "--file=/etc/passwd"], ["test", "/etc/passwd"], ["act", "--file", "/etc/passwd"],
         ["shot", "-o", "/tmp/x"], ["shot", "--output=/tmp/x"], ["launch", "--config", "/etc/passwd"],
-        ["sync"], ["sync", "/etc"], ["sync", mod + "/../../.."], ["sync", "relative"], ["sync", mod, "--project", "/"],
-        ["sync", str(server.mods / "out")], ["sync", "--", "/etc"], ["pair", "--usb"], ["--json", "daemon"], [],
+        ["sync"], ["sync", "/etc"], ["pair", "--usb"], ["--json", "daemon"], [],
     ]  # fmt: skip
     with browser(server) as client:
         sign_in(client)
@@ -91,9 +88,8 @@ def test_commands_are_limited(start):
         assert server.calls() == []
         # A value that looks like an option is still a value.
         assert run(client, "exec", "--side", "client", "-c", "--file").status_code == 200
-        assert run(client, "sync", mod, "--world", "w", "--dry-run").json()["payload"]["data"]["dirs"] == [mod]
     calls = server.calls()
-    assert [call["actor"] for call in calls] == ["WEB", "WEB"]
+    assert [call["actor"] for call in calls] == ["WEB"]
     assert "PUBLIC_URL" not in calls[0]["environment"]
 
 
@@ -123,23 +119,6 @@ def test_project_file_versions(start):
         assert client.put("/api/workspace", content="no", headers={"If-Match": saved.json()["version"]}).status_code == 400
         again = client.get("/api/workspace")
         assert again.text == '{"version":1}' and again.headers["etag"] == saved.json()["version"]
-
-
-def test_folders_stay_inside_the_roots(start):
-    server = start()
-    (server.mods / "out").symlink_to("/etc")
-    with browser(server) as client:
-        sign_in(client)
-        get = lambda path: client.get("/api/browse", params={"path": str(path)})
-        assert [folder["name"] for folder in get("").json()["folders"]] == ["out", "shop"]
-        shop = get(server.mods / "shop").json()
-        assert [folder["name"] for folder in shop["folders"]] == ["behavior"]
-        assert [file["name"] for file in shop["files"]] == [".mcdev.json"]
-        for path in ("/etc", server.home, server.mods / "..", server.mods / "out", server.mods / "missing"):
-            assert get(path).status_code == 400, path
-        project = lambda path: client.get("/api/project", params={"path": str(path)})
-        assert project(server.mods / "shop" / ".mcdev.json").text == "{}"
-        assert project(server.home / "daemon.json").status_code == 400
 
 
 def test_activity_reaches_every_tab(start):

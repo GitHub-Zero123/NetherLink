@@ -25,17 +25,16 @@ def free_port() -> int:
 
 class Running:
     def __init__(self, root: Path, allow: str = "read,control", **env: str):
-        self.home, self.mods, self.site = root / "home", root / "mods", root / "site"
-        for path in (self.home, self.mods / "shop" / "behavior", self.site):
+        self.home, self.site, self.temporary = root / "home", root / "site", root / "tmp"
+        for path in (self.home, self.site, self.temporary):
             path.mkdir(parents=True)
         for name in ("index.html", "login.html", "login.js", "style.css", "app.js"):
             (self.site / name).write_text(f"<{name}>")
-        (self.mods / "shop" / ".mcdev.json").write_text("{}")
         self.mcp_port, self.console_port = free_port(), free_port()
         self.mcp, self.console = (f"http://127.0.0.1:{port}" for port in (self.mcp_port, self.console_port))
         settings = {
             "PATH": os.environ["PATH"], "NLK_BIN": str(HERE / "fake_nlk.py"), "NLK_HOME": str(self.home),
-            "UPLOAD_DIR": str(self.mods), "PUBLIC_URL": "https://nlk.example", "CONSOLE_SITE": str(self.site), "PUBLIC_ADDR": "100.64.0.9",
+            "TMPDIR": str(self.temporary), "PUBLIC_URL": "https://nlk.example", "CONSOLE_SITE": str(self.site), "PUBLIC_ADDR": "100.64.0.9",
             "MCP_PORT": str(self.mcp_port), "CONSOLE_PORT": str(self.console_port),
             "CONSOLE_INSECURE": "1", "PYTHONPATH": str(HERE.parent),
         }  # fmt: skip

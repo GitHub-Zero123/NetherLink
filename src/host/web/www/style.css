@@ -46,10 +46,3 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; margin: 16px 0
 #networkFacts { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 12px 0; }
 #networkFacts dt { color: var(--muted); }
 #networkFacts dd { margin: 0; overflow-wrap: anywhere; user-select: all; }
-#picker { width: min(520px, 92vw); padding: 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--card);
-  color: inherit; }
-#picker::backdrop { background: rgb(0 0 0 / .4); }
-#pickerPath { margin: 0 0 12px; color: var(--muted); word-break: break-all; }
-#pickerList { height: 46vh; margin: 0; padding: 0; overflow: auto; list-style: none; }
-#pickerList button { width: 100%; border: 0; border-radius: 8px; text-align: left; }
-#pickerList button:hover { background: var(--bg); }

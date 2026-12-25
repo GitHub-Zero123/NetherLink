@@ -18,7 +18,7 @@ from . import config as settings
 from . import console, tailscale, tools
 from .credentials import Store
 from .nlk import Activity, Nlk
-from .uploads import Uploads
+from .push import Pusher
 
 log = logging.getLogger("netherlink")
 
@@ -80,7 +80,7 @@ async def serve(config: settings.Config) -> None:
     try:
         if not await nlk.ready():
             raise RuntimeError(f"The nlk daemon did not start; see {config.home / 'daemon.log'}")
-        uploads = Uploads(config.uploads, config.upload_limit)
+        pusher = Pusher(nlk, config.file_limit)
         activity = Activity(nlk)
         background.append(asyncio.create_task(activity.follow()))
         publisher = tailscale.Publisher(config)
@@ -90,7 +90,7 @@ async def serve(config: settings.Config) -> None:
             background.append(asyncio.create_task(typed_commands()))
         if config.tailscale_socket:
             background.append(asyncio.create_task(publisher.follow()))
-        mcp = tools.app(tools.create(config, store, nlk, uploads), store, uploads)
+        mcp = tools.app(tools.create(config, store, nlk, pusher), config, store, pusher)
         web = console.Console(config, store, nlk, activity, publisher).app()
         servers = [http(mcp, config.bind, config.mcp_port), http(web, config.console_bind, config.console_port)]
         log.info("MCP on %s:%s, console on %s:%s", config.bind, config.mcp_port, config.console_bind, config.console_port)

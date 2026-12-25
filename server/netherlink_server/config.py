@@ -16,9 +16,7 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class Config:
     home: Path = Path("/data")
-    # Mod files that agents push. Meant to be in memory: nothing here outlives the container.
-    uploads: Path = Path("/tmp/netherlink-mods")
-    upload_limit: int = 256 * 1024 * 1024
+    file_limit: int = 64 * 1024 * 1024  # of one file in a pushed mod
     nlk: str = "nlk"
     listen: str = "nl+tcp://127.0.0.1:47100"
     public_address: str = ""
@@ -66,7 +64,7 @@ def _all_in_one(env: Mapping[str, str]) -> dict[str, str]:
         "CONSOLE_PORT": "8082" if port == "8081" else "8081",
         "TAILSCALE_SOCKET": "/tmp/netherlink-tailscale/tailscaled.sock",
         "TAILSCALE_STATE": str(home / "tailscale"),
-        "UPLOAD_LIMIT_MB": "32",
+        "MAX_FILE_MB": "48",
     } | {key: value for key, value in env.items() if value}
 
 
@@ -77,8 +75,7 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
     try:
         config = Config(
             home=Path(text("NLK_HOME", "/data")),
-            uploads=Path(text("UPLOAD_DIR", "/tmp/netherlink-mods")),
-            upload_limit=int(text("UPLOAD_LIMIT_MB", "256")) * 1024 * 1024,
+            file_limit=int(text("MAX_FILE_MB", "64")) * 1024 * 1024,
             nlk=text("NLK_BIN", "nlk"),
             listen=text("NLK_LISTEN", Config.listen),
             public_address=text("PUBLIC_ADDR", ""),
