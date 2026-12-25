@@ -28,12 +28,22 @@ namespace apk {
         uint64_t&         budget,
         Clock::time_point mainStart,
         Clock::time_point mainEnd,
-        Clock::duration&  overlap
+        Clock::duration&  overlap,
+        bool              rendezvous
     ) {
+        // The foreground can hit a host trap before the worker uses its
+        // budget. Stop only at a JIT boundary, without cancelling the guest.
+        const bool requested = rendezvous && allowEarlyReturn && busy();
+        if (requested) nldyn::nl_dyn_slice_yield(cpu, true);
         for (unsigned i = 0; i < 256 && phase.load(std::memory_order_acquire) == Phase::run; ++i) YieldProcessor();
         phase.wait(Phase::run, std::memory_order_acquire);
-        budget   = remaining;
-        overlap += std::max(Clock::duration::zero(), std::min(ended, mainEnd) - std::max(began, mainStart));
+        // A late request can land after Run exchanged its halt bits. Do not
+        // let it leak into the next job or clear any other halt reason.
+        if (requested) nldyn::nl_dyn_slice_yield(cpu, false);
+        // If the wakeup raced submission, guarantee a full turn next time.
+        allowEarlyReturn  = !requested || remaining < budget;
+        budget            = remaining;
+        overlap          += std::max(Clock::duration::zero(), std::min(ended, mainEnd) - std::max(began, mainStart));
         return event;
     }
 

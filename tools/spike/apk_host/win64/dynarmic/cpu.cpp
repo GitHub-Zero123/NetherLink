@@ -622,7 +622,12 @@ namespace nldyn {
     void        nl_dyn_destroy(Cpu* cpu) { delete cpu; }
     const char* nl_dyn_error(Cpu* cpu) { return cpu->error; }
     void        nl_dyn_stop(Cpu* cpu) { cpu->jit->HaltExecution(); }
-    int         nl_dyn_run(Cpu* cpu, State* state, uint64_t* budget, bool switched) {
+    void        nl_dyn_slice_yield(Cpu* cpu, bool request) {
+        constexpr auto reason = Dynarmic::HaltReason::UserDefined2;
+        if (request) cpu->jit->HaltExecution(reason);
+        else cpu->jit->ClearHalt(reason);
+    }
+    int nl_dyn_run(Cpu* cpu, State* state, uint64_t* budget, bool switched) {
         return checked(cpu, [&] { return cpu->run(*state, *budget, switched); });
     }
     int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {

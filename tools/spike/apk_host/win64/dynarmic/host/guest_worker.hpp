@@ -13,6 +13,7 @@ namespace apk {
         nldyn::State*      state{};
         uint64_t           remaining{};
         bool               switched{};
+        bool               allowEarlyReturn = true;
         int                event{};
         using Clock = std::chrono::steady_clock;
         Clock::time_point began{}, ended{};
@@ -30,6 +31,12 @@ namespace apk {
         bool executingHere() const { return executor.get_id() == std::this_thread::get_id(); }
         bool busy() const { return phase.load(std::memory_order_acquire) == Phase::run; }
         void start(nldyn::State& regs, uint64_t budget, bool reset);
-        int  finish(uint64_t& budget, Clock::time_point mainStart, Clock::time_point mainEnd, Clock::duration& overlap);
+        int  finish(
+            uint64_t&         budget,
+            Clock::time_point mainStart,
+            Clock::time_point mainEnd,
+            Clock::duration&  overlap,
+            bool              rendezvous = false
+        );
     };
 } // namespace apk

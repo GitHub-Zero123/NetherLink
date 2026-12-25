@@ -440,6 +440,34 @@ namespace {
         t.transfer(data, value, false);
         check(value == lowCount);
     }
+    void boundedRendezvous() {
+        // subs x0,x0,#1; b.ne retry; svc #1
+        Test  t{0xf1000400, 0x54ffffe1, stop};
+        auto* cpu = nl_dyn_peer(t.cpu.get());
+        check(cpu != nullptr);
+        apk::GuestWorker worker(cpu);
+        using Clock = std::chrono::steady_clock;
+        Clock::duration    overlap{};
+        constexpr uint64_t iterations = 500000;
+        State              state{};
+        state.x[0]      = iterations;
+        state.pc        = code;
+        uint64_t budget = 4 * iterations;
+        int      event  = 0;
+        for (unsigned round = 0; round < 128 && !event; ++round) {
+            worker.start(state, budget, !round);
+            auto now = Clock::now();
+            event    = worker.finish(budget, now, now, overlap, true);
+        }
+        if (!event) event = nl_dyn_run(cpu, &state, &budget, false);
+        check(event == 2 && !state.x[0] && budget == 2 * iterations - 1);
+        // A late request must not stop a subsequent, unrelated run.
+        nl_dyn_slice_yield(cpu, true);
+        nl_dyn_slice_yield(cpu, false);
+        state.pc   = code;
+        state.x[0] = 1;
+        check(nl_dyn_run(cpu, &state, &budget, true) == 2 && state.x[0] == 0);
+    }
     void pairedExecution() {
         // ldaxr x2,[x1]; add x2,x2,#1; stlxr w3,x2,[x1]; cbnz w3,retry
         // subs x0,x0,#1; b.ne retry; mrs x4,tpidr_el0; svc #1
@@ -526,6 +554,7 @@ int main() {
     try {
         exclusiveFallbacks();
         pairedExecution();
+        boundedRendezvous();
         pairedCallbacks();
         frames();
         gameClock();

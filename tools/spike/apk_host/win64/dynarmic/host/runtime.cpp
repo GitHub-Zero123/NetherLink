@@ -585,7 +585,7 @@ namespace apk {
         }
         const auto                  mainEnd = FrameMeter::Clock::now();
         FrameMeter::Clock::duration overlap{};
-        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap);
+        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap, true);
         pairedThread                          = 0;
         if (measure) {
             graphics->cpuTime     += FrameMeter::Clock::now() - before;
@@ -614,10 +614,9 @@ namespace apk {
             const auto scheduled = current;
             const auto other     = partner();
             if (other) current = 1;
-            // A long simulation burst can stall the foreground at the next
-            // rendezvous. Limit only paired turns; a worker whose foreground
-            // is waiting still receives its full standalone time slice.
-            uint64_t workerBudget = 90000;
+            // Use idle foreground time up to a full slice, but request a
+            // yield at the next safe block edge whenever the foreground stops.
+            uint64_t workerBudget = 500000;
             uint64_t budget       = current > 1 && ticks >= 180 ? 8000000 : 500000;
             gameTime.slice();
             yield         = false;

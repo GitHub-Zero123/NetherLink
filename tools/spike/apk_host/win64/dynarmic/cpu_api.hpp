@@ -34,11 +34,14 @@ namespace nldyn {
     NL_DYN void        nl_dyn_destroy(Cpu*);
     NL_DYN const char* nl_dyn_error(Cpu*);
     NL_DYN void        nl_dyn_stop(Cpu*);
-    NL_DYN int         nl_dyn_run(Cpu*, State*, uint64_t*, bool);
-    NL_DYN int         nl_dyn_map(Cpu*, uint64_t, size_t, unsigned, int);
-    NL_DYN size_t      nl_dyn_regions(Cpu*, uint64_t*, size_t);
-    NL_DYN int         nl_dyn_copy(Cpu*, uint64_t, void*, size_t, bool);
-    NL_DYN int         nl_dyn_register(Cpu*, const char*, uint64_t, size_t);
+    // Request a scheduler return at the next safe block edge. Reset only
+    // after the worker has published its result, never during Run.
+    NL_DYN void   nl_dyn_slice_yield(Cpu*, bool request);
+    NL_DYN int    nl_dyn_run(Cpu*, State*, uint64_t*, bool);
+    NL_DYN int    nl_dyn_map(Cpu*, uint64_t, size_t, unsigned, int);
+    NL_DYN size_t nl_dyn_regions(Cpu*, uint64_t*, size_t);
+    NL_DYN int    nl_dyn_copy(Cpu*, uint64_t, void*, size_t, bool);
+    NL_DYN int    nl_dyn_register(Cpu*, const char*, uint64_t, size_t);
     // No persistent-cache flush: safe to sample at frame boundaries.
     NL_DYN void nl_dyn_counters(Cpu*, uint64_t* out);
     NL_DYN int  nl_dyn_stats(Cpu*, uint64_t*);
