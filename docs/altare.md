@@ -9,9 +9,13 @@ Altare 的 Docker Apps 一个应用只运行一个容器，所以用一体化镜
 - Altare 的服务条款禁止运行**公共代理或 VPN**。这里的 Tailscale 只连你自己的设备，但部署前请向 Altare 客服确认允许，以免被停用。
 - 容器里保存着手机配对密钥和登录密码，能进入你 Altare 团队的人都看得到。
 
-## 1. 构建并上传镜像
+## 1. 准备镜像
 
-在自己电脑的仓库目录里运行（先拉取子模块：`git submodule update --init --recursive`，并用 `docker login ghcr.io` 登录）：
+GitHub Actions 的「Docker image」工作流会在代码更新后自动测试、构建并发布 `ghcr.io/你的用户名/netherlink:latest`（用户名小写，只有 x86-64 版）。自己的 fork 要先在 Actions 页面启用工作流。
+
+镜像里没有任何密码。第一次发布后到 GitHub 的 Packages 页面确认它是 Public，否则 Altare 拉取不到：打开该包 → Package settings → Change visibility。
+
+也可以自己构建。在仓库目录里先运行 `git submodule update --init --recursive` 和 `docker login ghcr.io`，然后：
 
 ```bash
 docker build -f docker/Dockerfile --target all-in-one --platform linux/amd64 -t ghcr.io/你的用户名/netherlink:latest .
@@ -20,8 +24,6 @@ docker build -f docker/Dockerfile --target all-in-one --platform linux/amd64 -t 
 ```bash
 docker push ghcr.io/你的用户名/netherlink:latest
 ```
-
-镜像里没有任何密码。第一次上传后默认私有，在 GitHub 的 Packages 设置里改成 Public，Altare 才能直接拉取。
 
 ## 2. 创建应用
 
