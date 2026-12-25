@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <format>
 #include <bit>
 #include <cstdint>
 #include <optional>
@@ -7,7 +8,7 @@
 #include <unordered_map>
 
 namespace apk {
-    // Only one guest thread runs at a time. Keep the common uncontended
+    // Host imports are serialized across guest execution lanes. Keep the common uncontended
     // lock/unlock pair allocation-free. At most 32 guest threads can wait.
     class GuestMutexes {
         struct Entry {
@@ -45,7 +46,10 @@ namespace apk {
         }
         std::optional<unsigned> release(uint64_t addr, unsigned thread) {
             auto& e = lookup(addr);
-            if (!e.depth || e.owner != thread) throw std::runtime_error("guest mutex not owned");
+            if (!e.depth || e.owner != thread)
+                throw std::runtime_error(
+                    std::format("guest mutex {:#x}: release by {}, owner {} depth {}", addr, thread, e.owner, e.depth)
+                );
             if (--e.depth) return {};
             std::optional<unsigned> wake;
             if (e.waiters) {

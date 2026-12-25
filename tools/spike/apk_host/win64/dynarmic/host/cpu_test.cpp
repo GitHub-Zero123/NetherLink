@@ -2,6 +2,7 @@
 #include "timing.hpp"
 #include "game_clock.hpp"
 #include "guest_mutex.hpp"
+#include "guest_worker.hpp"
 #include <thread>
 #include <iostream>
 #include <bit>
@@ -140,6 +141,14 @@ namespace {
         std::array<float, 2> pair{};
         t.transfer(data, pair, false);
         check(pair[0] < -0.948f && pair[0] > -0.950f && pair[1] > 0.315f && pair[1] < 0.316f);
+        t.slots[0].op   = guest::Operation::atan2_float;
+        t.slots[1].op   = guest::Operation::sin_float;
+        t.state.pc      = code;
+        t.state.v[0][0] = std::bit_cast<uint32_t>(3.0f);
+        t.state.v[1][0] = std::bit_cast<uint32_t>(4.0f);
+        check(t.run() == 2);
+        float result = std::bit_cast<float>(uint32_t(t.state.v[0][0]));
+        check(result > 0.59999f && result < 0.60001f);
     }
     void branchBudget(uint32_t branch) {
         // cmp x0,#0; <branch> taken; add x3,x3,#1; b done; taken: add x4,x4,#1; done: svc #1
@@ -345,6 +354,101 @@ namespace {
         }
         check(threw);
     }
+    void pairedCallbacks() {
+        Test  t{svc, 0xd65f03c0, stop};
+        auto* root = t.cpu.get();
+        auto* peer = nl_dyn_peer(root);
+        check(peer);
+        t.slots[0].reserved = 1;
+        struct Context {
+            Addr       tag;
+            FastResult action;
+        };
+        Context main{11, FastResult::handled}, bg{37, FastResult::handled};
+        auto    callback = [](void* raw, uint32_t, const Addr* args, Addr* out) noexcept {
+            auto& ctx = *static_cast<Context*>(raw);
+            *out      = args[0] + ctx.tag;
+            return ctx.action;
+        };
+        nl_dyn_set_fast_call(root, &main, callback);
+        nl_dyn_set_fast_call(peer, &bg, callback);
+        apk::GuestWorker worker(peer);
+        using Clock = std::chrono::steady_clock;
+        Clock::duration overlap{};
+        uint64_t        expectedCalls = 0;
+        for (unsigned i = 0; i < 512; ++i) {
+            bg.action = i % 3 == 0 ? FastResult::defer : i % 3 == 1 ? FastResult::reschedule : FastResult::handled;
+            State first{}, second{};
+            first.pc        = code;
+            first.x[0]      = i;
+            first.x[30]     = code + 8;
+            second          = first;
+            uint64_t budget = 10000, other = budget;
+            worker.start(second, other, true);
+            auto start = Clock::now();
+            auto a     = nl_dyn_run(root, &first, &budget, true);
+            auto b     = worker.finish(other, start, Clock::now(), overlap);
+            check(a == 2 && first.x[0] == i + main.tag);
+            check(b == (i % 3 == 0 ? 1 : i % 3 == 1 ? rescheduleEvent : 2));
+            check(second.x[0] == i + (i % 3 == 0 ? 0 : bg.tag));
+            check(second.pc == (i % 3 == 2 ? code + 8 : code + 4));
+            expectedCalls += i % 3 == 0 ? 1 : 2;
+            check(t.slots[0].calls == expectedCalls);
+        }
+    }
+    void pairedExecution() {
+        // ldaxr x2,[x1]; add x2,x2,#1; stlxr w3,x2,[x1]; cbnz w3,retry
+        // subs x0,x0,#1; b.ne retry; mrs x4,tpidr_el0; svc #1
+        Test  t{0xc85ffc22, 0x91000442, 0xc803fc22, 0x35ffffa3, 0xf1000400, 0x54ffff61, 0xd53bd044, stop};
+        auto* root = t.cpu.get();
+        auto* peer = nl_dyn_peer(root);
+        check(peer && peer == nl_dyn_peer(root) && !nl_dyn_peer(peer));
+        check(!nl_dyn_map(root, data, page, 3, 0));
+        nl_dyn_realtime(root);
+        apk::GuestWorker worker(peer);
+        using Clock = std::chrono::steady_clock;
+        Clock::duration overlap{};
+        State           secondary{};
+        for (unsigned i = 0; i < 32; i++) {
+            constexpr Addr count  = 500;
+            uint64_t       budget = 1000000, secondBudget = budget;
+            t.state.pc    = code;
+            t.state.tls   = 0x1000;
+            t.state.x[0]  = count;
+            t.state.x[1]  = data;
+            secondary     = t.state;
+            secondary.tls = 0x2000;
+            worker.start(secondary, secondBudget, true);
+            auto begin  = Clock::now();
+            int  result = nl_dyn_run(root, &t.state, &budget, true);
+            int  other  = worker.finish(secondBudget, begin, Clock::now(), overlap);
+            check(result == 2 && other == 2);
+            check(t.state.x[4] == 0x1000 && secondary.x[4] == 0x2000);
+            Addr total{};
+            t.transfer(data, total, false);
+            check(total == 2 * count * (i + 1));
+        }
+        // A mapping removed by the owning lane must not survive in either TLB.
+        check(!nl_dyn_map(root, data, page, 0, 1));
+        check(!nl_dyn_map(root, data, page, 3, 0));
+        Addr v = 11;
+        check(!nl_dyn_copy(peer, data, &v, sizeof v, false) && v == 0);
+        std::array<uint64_t, 4> totals{}, other{};
+        nl_dyn_counters(root, totals.data());
+        nl_dyn_counters(peer, other.data());
+        check(other[0] >= 32 * 500 * 6 && totals[0] >= other[0] + 32 * 500 * 6);
+        // Replace hot guest instructions after both lanes are idle.
+        uint32_t mov = 0xd2800544; // mov x4,#42
+        t.transfer(code + 24, mov, true);
+        for (auto* lane : {root, peer}) {
+            State state{};
+            state.pc        = code + 24;
+            uint64_t budget = 1000;
+            int      event  = nl_dyn_run(lane, &state, &budget, true);
+            if (event == 3) event = nl_dyn_run(lane, &state, &budget, false);
+            check(event == 2 && state.x[4] == 42);
+        }
+    }
     void frames() {
         using namespace std::chrono_literals;
         apk::GameplayMeter live(2);
@@ -370,6 +474,8 @@ namespace {
 } // namespace
 int main() {
     try {
+        pairedExecution();
+        pairedCallbacks();
         frames();
         gameClock();
         mutexes();

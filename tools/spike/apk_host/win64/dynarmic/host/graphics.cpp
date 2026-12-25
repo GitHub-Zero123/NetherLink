@@ -131,6 +131,7 @@ namespace apk {
         std::cout << std::format(
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
             "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
+            "pairs_per_frame={:.1f} worker_insns_per_frame={} overlap_ms={:.2f} "
             "swap_ms={:.3f} within_60hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
             "guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
             meter.target(),
@@ -146,6 +147,9 @@ namespace apk {
             measuredCounters[2],
             measuredCounters[3],
             std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target(),
+            double(pairedRuns) / meter.target(),
+            workerInsns / meter.target(),
+            std::chrono::duration<double, std::milli>(overlapTime).count() / meter.target(),
             std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
             summary.onBudgetPercent,
             tail.fps,
@@ -450,41 +454,16 @@ namespace apk {
         GL(fn)(__VA_ARGS__);                                                                                           \
         return 0;                                                                                                      \
     }
-        INVOKE(glClear, A)
-        INVOKE(glClearStencil, A)
-        if (n == "glViewport" || n == "glScissor") {
-            auto set  = n == "glViewport" ? GL(glViewport) : GL(glScissor);
-            int  left = int(A), bottom = int(B), w = int(C), ht = int(D);
-            if (layout.scaled() && w >= 0 && ht >= 0 && !driver->getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
-                if (n == "glViewport") layout.viewport(left, bottom, w, ht);
-                int right = layout.glX(int64_t(left) + w), top = layout.glY(int64_t(bottom) + ht);
-                left   = layout.glX(left);
-                bottom = layout.glY(bottom);
-                w      = right - left;
-                ht     = top - bottom;
-            }
-            set(left, bottom, w, ht);
-            return 0;
-        }
         INVOKE(glFlush)
         INVOKE(glFinish)
         INVOKE(glReleaseShaderCompiler)
-        INVOKE(glColorMask, GLboolean(A), GLboolean(B), GLboolean(C), GLboolean(D))
-        INVOKE(glDepthMask, GLboolean(A))
-        INVOKE(glDepthFunc, A)
-        INVOKE(glStencilMask, A)
         INVOKE(glStencilMaskSeparate, A, B)
-        INVOKE(glStencilFuncSeparate, A, B, C, D)
-        INVOKE(glStencilOpSeparate, A, B, C, D)
         INVOKE(glFrontFace, A)
-        INVOKE(glCullFace, A)
         INVOKE(glGenerateMipmap, A)
-        INVOKE(glBindFramebuffer, A, B)
         INVOKE(glBindRenderbuffer, A, B)
         INVOKE(glFramebufferRenderbuffer, A, B, C, D)
         INVOKE(glReadBuffer, A)
         INVOKE(glBlendFunc, A, B)
-        INVOKE(glBlendFuncSeparate, A, B, C, D)
         INVOKE(glBlendEquationSeparate, A, B)
         INVOKE(glPixelStorei, A, B)
         INVOKE(glCompileShader, A)
@@ -695,8 +674,12 @@ namespace apk {
     }
 
     bool Graphics::isStream(string_view name) {
-        return name == "glDrawElements" || name == "glDrawArrays" || name == "glVertexAttribPointer"
-            || name == "glBufferData" || name == "glBufferSubData" || name.starts_with("glUniformMatrix")
+        return name == "glStencilFuncSeparate" || name == "glStencilOpSeparate" || name == "glColorMask"
+            || name == "glDepthMask" || name == "glCullFace" || name == "glStencilMask" || name == "glDepthFunc"
+            || name == "glClear" || name == "glClearStencil" || name == "glBlendFuncSeparate"
+            || name == "glBindFramebuffer" || name == "glViewport" || name == "glScissor" || name == "glDrawElements"
+            || name == "glDrawArrays" || name == "glVertexAttribPointer" || name == "glBufferData"
+            || name == "glBufferSubData" || name.starts_with("glUniformMatrix")
             || (name.starts_with("glUniform") && (name.ends_with("fv") || name.ends_with("iv")));
     }
 
@@ -704,6 +687,64 @@ namespace apk {
         Addr b = x[1], c = x[2], d = x[3];
         auto A = GLuint(x[0]), B = GLuint(b), C = GLuint(c), D = GLuint(d);
 
+        if (n == "glViewport" || n == "glScissor") {
+            auto set  = n == "glViewport" ? GL(glViewport) : GL(glScissor);
+            int  left = int(A), bottom = int(B), w = int(C), ht = int(D);
+            if (layout.scaled() && w >= 0 && ht >= 0 && !driver->getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
+                if (n == "glViewport") layout.viewport(left, bottom, w, ht);
+                int right = layout.glX(int64_t(left) + w), top = layout.glY(int64_t(bottom) + ht);
+                left   = layout.glX(left);
+                bottom = layout.glY(bottom);
+                w      = right - left;
+                ht     = top - bottom;
+            }
+            set(left, bottom, w, ht);
+            return 0;
+        }
+        if (n == "glStencilFuncSeparate") {
+            GL(glStencilFuncSeparate)(A, B, C, D);
+            return 0;
+        }
+        if (n == "glStencilOpSeparate") {
+            GL(glStencilOpSeparate)(A, B, C, D);
+            return 0;
+        }
+        if (n == "glColorMask") {
+            GL(glColorMask)(GLboolean(A), GLboolean(B), GLboolean(C), GLboolean(D));
+            return 0;
+        }
+        if (n == "glDepthMask") {
+            GL(glDepthMask)(GLboolean(A));
+            return 0;
+        }
+        if (n == "glCullFace") {
+            GL(glCullFace)(A);
+            return 0;
+        }
+        if (n == "glStencilMask") {
+            GL(glStencilMask)(A);
+            return 0;
+        }
+        if (n == "glDepthFunc") {
+            GL(glDepthFunc)(A);
+            return 0;
+        }
+        if (n == "glClear") {
+            GL(glClear)(A);
+            return 0;
+        }
+        if (n == "glClearStencil") {
+            GL(glClearStencil)(A);
+            return 0;
+        }
+        if (n == "glBlendFuncSeparate") {
+            GL(glBlendFuncSeparate)(A, B, C, D);
+            return 0;
+        }
+        if (n == "glBindFramebuffer") {
+            GL(glBindFramebuffer)(A, B);
+            return 0;
+        }
         if (n == "glBufferData" && b <= maxBuffer) {
             GL(glBufferData)(A, b, c ? driver->bytes(h, c, b).data() : nullptr, D);
             return 0;

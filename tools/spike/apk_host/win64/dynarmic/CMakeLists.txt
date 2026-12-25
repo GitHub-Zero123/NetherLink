@@ -70,7 +70,7 @@ target_compile_features(apk_files PUBLIC cxx_std_20)
 target_compile_options(apk_files PRIVATE /W4 /EHsc)
 target_link_libraries(apk_files PRIVATE apk_inflate)
 
-add_executable(nl_apk_host host/main.cpp host/elf.cpp host/runtime.cpp host/jni.cpp
+add_executable(nl_apk_host host/main.cpp host/elf.cpp host/runtime.cpp host/guest_worker.cpp host/jni.cpp
     host/storage.cpp host/libc.cpp host/platform.cpp host/graphics.cpp host/window.cpp host/input.cpp host/textbox.cpp)
 target_compile_features(nl_apk_host PRIVATE cxx_std_20)
 target_compile_options(nl_apk_host PRIVATE /W4 /EHsc /utf-8)
@@ -92,12 +92,14 @@ target_compile_definitions(nl_apk_host_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEA
 target_compile_options(nl_apk_host_tests PRIVATE /W4 /EHsc)
 target_link_libraries(nl_apk_host_tests PRIVATE apk_files user32 advapi32 dwmapi imm32)
 add_test(NAME apk_files COMMAND nl_apk_host_tests)
-add_executable(nl_cpu_tests host/cpu_test.cpp)
+add_executable(nl_cpu_tests host/cpu_test.cpp host/guest_worker.cpp)
+target_compile_definitions(nl_cpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_features(nl_cpu_tests PRIVATE cxx_std_20)
 target_compile_options(nl_cpu_tests PRIVATE /W4 /EHsc)
 target_link_libraries(nl_cpu_tests PRIVATE nl_guest_dynarmic)
 add_test(NAME apk_cpu COMMAND nl_cpu_tests)
 set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp")
@@ -109,6 +111,7 @@ set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"

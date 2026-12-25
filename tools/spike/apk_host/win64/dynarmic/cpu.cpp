@@ -4,6 +4,8 @@
 #include <dynarmic/interface/A64/shared_code_cache.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <array>
+#include <atomic>
+#include <intrin.h>
 #include <bit>
 #include <cmath>
 #include <chrono>
@@ -82,7 +84,7 @@ namespace nldyn {
             } else if (!VirtualProtect(data + start, region.end - start, protection(mode), &previous))
                 throw std::runtime_error("cannot protect guest pages");
         }
-        // The single guest CPU is stopped during loader/debugger transfers.
+        // Loader/debugger transfers run only when all lanes are stopped.
         // Temporarily open only the requested pages, never the whole image.
         template <bool Store>
         void transfer(Addr addr, uint8_t* mapped, uint8_t* buffer, size_t n, unsigned mode) {
@@ -97,9 +99,18 @@ namespace nldyn {
         }
     };
 
+    struct AddressSpace {
+        Arena                      arena;
+        std::map<Addr, Region>     regions;
+        std::vector<void*>         pages = std::vector<void*>(arena.base() ? 0 : (1ull << (addressBits - 12)));
+        Dynarmic::ExclusiveMonitor monitor{2};
+    };
+
+    // Mappings are frozen while the lanes run. The direct-mapped host pointer
+    // cache is mutable even for loads, so it must remain private to each lane.
     class Memory {
-        Arena                  arena;
-        std::map<Addr, Region> regions;
+        Arena&                  arena;
+        std::map<Addr, Region>& regions;
         // The baseline compiler still calls MemoryRead/Write for many scalar loads.
         // Cache complete pages only; never treat readable pages as writable.
         struct CachedPage {
@@ -148,9 +159,31 @@ namespace nldyn {
         }
 
     public:
-        uintptr_t          fastBase() const { return arena.base(); }
-        std::vector<void*> pages = std::vector<void*>(arena.base() ? 0 : (1ull << (addressBits - 12)));
+        explicit Memory(AddressSpace& space) : arena(space.arena), regions(space.regions), pages(space.pages) {}
+        std::vector<void*>& pages;
+        uintptr_t           fastBase() const { return arena.base(); }
+        void                invalidate() { translations.fill({}); }
+        uint8_t*            atomicTarget(Addr p, size_t n) { return p % n ? nullptr : translate(p, n, R | W); }
 
+        // The persistent-cache verifier may be invoked by either JIT. Do not
+        // touch an execution lane's translation cache from its peer.
+        std::optional<uint32_t> imageWord(Addr p) {
+            auto it = containing(p);
+            if (it == regions.end() || (it->second.mode & (R | X)) != (R | X) || it->second.end - p < 4)
+                return std::nullopt;
+            uint32_t word;
+            std::memcpy(&word, it->second.bytes.get() + (p - it->first), sizeof(word));
+            return word;
+        }
+        static void checkParallelMode(unsigned mode) {
+            // Windows cannot expose write-only or execute-only guest data
+            // without temporarily changing the view's permissions.
+            if (mode && !(mode & R)) throw std::runtime_error("dual JIT requires readable committed pages");
+        }
+        void validateParallel() const {
+            if (arena.base())
+                for (const auto& mapping : regions) checkParallelMode(mapping.second.mode);
+        }
         void change(Addr start, Addr size, unsigned mode, int op) {
             const Addr end = start + size;
             if (!size || end <= start || start % page || size % page || mode > 7)
@@ -261,10 +294,11 @@ namespace nldyn {
     };
 
     struct Cpu final : A64::UserCallbacks {
-        Memory                     mem;
-        Dynarmic::ExclusiveMonitor monitor{1};
-        uint64_t                   tls{}, remaining{}, elapsed{};
-        guest::Bridge&             bridge;
+        std::shared_ptr<AddressSpace> space;
+        Memory                        mem;
+        bool                          secondary{}, running{};
+        uint64_t                      tls{}, remaining{}, elapsed{};
+        guest::Bridge&                bridge;
         using Clock = std::chrono::steady_clock;
         std::optional<Clock::time_point>      counterStart;
         uint64_t                              counterBase{};
@@ -278,19 +312,33 @@ namespace nldyn {
         std::shared_ptr<A64::SharedCodeCache> cache;
         std::unique_ptr<A64::Jit>             jit;
 
-        Cpu(guest::Bridge& imports, Addr stopPc, const wchar_t* cacheDir) : bridge(imports), stop(stopPc) {
-            A64::SharedCodeCacheConfig storage;
-            if (cacheDir) {
-                storage.persistent_directory = cacheDir;
+        std::unique_ptr<Cpu> peer;
+
+        Cpu(guest::Bridge& imports, Addr stopPc, const wchar_t* cacheDir, Cpu* parent = nullptr)
+        : space(parent ? parent->space : std::make_shared<AddressSpace>()),
+          mem(*space),
+          secondary(parent != nullptr),
+          bridge(imports),
+          stop(stopPc) {
+            if (parent) {
+                cache        = parent->cache;
+                counterStart = parent->counterStart;
+                counterBase  = parent->counterBase;
+            } else {
+                A64::SharedCodeCacheConfig storage;
+                if (cacheDir) {
+                    storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                storage.persistent_directory /= L"trace-v4";
+                    storage.persistent_directory /= L"trace-v4";
 #endif
-                // Hold the restored hot working set plus the newly warmed world
-                // without repeatedly retiring regions during level loading.
-                storage.capacity_bytes = 512ull << 20;
+                    // Hold the restored hot working set plus the newly warmed world
+                    // without repeatedly retiring regions during level loading.
+                    storage.capacity_bytes = 512ull << 20;
+                }
+                cache = std::make_shared<A64::SharedCodeCache>(storage);
             }
-            cache = std::make_shared<A64::SharedCodeCache>(storage);
             A64::UserConfig cfg{};
+            cfg.processor_id = secondary ? 1 : 0;
             if (auto base = mem.fastBase()) {
                 cfg.fastmem_pointer              = base;
                 cfg.fastmem_address_space_bits   = addressBits;
@@ -300,7 +348,7 @@ namespace nldyn {
             cfg.code_cache_size                                          = 192u << 20;
             cfg.callbacks                                                = this;
             cfg.cntfrq_el0                                               = frequency;
-            cfg.global_monitor                                           = &monitor;
+            cfg.global_monitor                                           = &space->monitor;
             cfg.shared_code_cache                                        = cache;
             cfg.tpidr_el0                                                = &tls;
             cfg.page_table                                               = mem.fastBase() ? nullptr : mem.pages.data();
@@ -336,13 +384,34 @@ namespace nldyn {
         void store(Addr p, T v) {
             if (!mem.write(p, &v, sizeof(v))) fail("write", p, sizeof(v));
         }
-        // A single JIT executes all guest threads cooperatively. A context
-        // switch clears its reservation before another guest thread can run.
+        // The shared monitor arbitrates exclusive reservations; a normal
+        // store by the other lane can still race the final comparison.
         template <class T>
         bool exclusive(Addr p, T value, T expected) {
-            if (load<T>(p) != expected || event < 0) return false;
-            store(p, value);
-            return event >= 0;
+            if (!secondary && !peer) {
+                if (load<T>(p) != expected || event < 0) return false;
+                store(p, value);
+                return event >= 0;
+            }
+            auto* dest = mem.atomicTarget(p, sizeof(T));
+            if (!dest) {
+                fail("exclusive write", p, sizeof(T));
+                return false;
+            }
+            if constexpr (sizeof(T) == 16) {
+                alignas(
+                    16
+                ) long long cmp[2]{std::bit_cast<long long>(expected[0]), std::bit_cast<long long>(expected[1])};
+                return _InterlockedCompareExchange128(
+                           reinterpret_cast<long long*>(dest),
+                           std::bit_cast<long long>(value[1]),
+                           std::bit_cast<long long>(value[0]),
+                           cmp
+                       )
+                    != 0;
+            } else {
+                return std::atomic_ref<T>(*reinterpret_cast<T*>(dest)).compare_exchange_strong(expected, value);
+            }
         }
 #define MEMORY_CALLBACKS(bits, T)                                                                                      \
     T    MemoryRead##bits(Addr p) override { return load<T>(p); }                                                      \
@@ -409,10 +478,42 @@ namespace nldyn {
                 if (event < 0) return;
                 store(x[1], std::cos(value));
                 if (event < 0) return;
-            } else if (op == Operation::remainder_float) {
+            } else if (
+                op == Operation::remainder_float || (op >= Operation::atan2_float && op <= Operation::pow_float)
+            ) {
                 const auto a = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 const auto b = std::bit_cast<float>(uint32_t(jit->GetVector(1)[0]));
-                jit->SetVector(0, {std::bit_cast<uint32_t>(std::fmod(a, b)), 0});
+                float      value;
+                switch (op) {
+                case Operation::atan2_float:
+                    value = std::atan2(a, b);
+                    break;
+                case Operation::sin_float:
+                    value = std::sin(a);
+                    break;
+                case Operation::cos_float:
+                    value = std::cos(a);
+                    break;
+                case Operation::asin_float:
+                    value = std::asin(a);
+                    break;
+                case Operation::acos_float:
+                    value = std::acos(a);
+                    break;
+                case Operation::tan_float:
+                    value = std::tan(a);
+                    break;
+                case Operation::atan_float:
+                    value = std::atan(a);
+                    break;
+                case Operation::pow_float:
+                    value = std::pow(a, b);
+                    break;
+                default:
+                    value = std::fmod(a, b);
+                    break;
+                }
+                jit->SetVector(0, {std::bit_cast<uint32_t>(value), 0});
             } else if (op == Operation::scale_float) {
                 auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 value      = std::ldexp(value, int32_t(x[0]));
@@ -424,7 +525,8 @@ namespace nldyn {
                 jit->HaltExecution();
                 return;
             }
-            ++slot.calls;
+            if (secondary || peer) std::atomic_ref<uint64_t>(slot.calls).fetch_add(1, std::memory_order_relaxed);
+            else ++slot.calls;
             jit->SetRegister(0, result);
         }
 
@@ -441,6 +543,11 @@ namespace nldyn {
             jit->SetPstate(s.pstate);
             jit->SetFpcr(s.fpcr);
             jit->SetFpsr(s.fpsr);
+            struct Execution {
+                bool& active;
+                ~Execution() { active = false; }
+            } guard{running};
+            running           = true;
             const auto reason = jit->Run();
             s.x               = jit->GetRegisters();
             s.sp              = jit->GetSP();
@@ -476,10 +583,30 @@ namespace nldyn {
             return nullptr;
         }
     }
+    Cpu* nl_dyn_peer(Cpu* cpu) {
+        if (cpu->secondary || cpu->running) return nullptr;
+        if (checked(
+                cpu,
+                [&] {
+                    if (!cpu->peer) {
+                        cpu->mem.validateParallel();
+                        cpu->peer = std::make_unique<Cpu>(cpu->bridge, cpu->stop, nullptr, cpu);
+                    }
+                    return 0;
+                }
+            )
+            < 0)
+            return nullptr;
+        return cpu->peer.get();
+    }
     void nl_dyn_realtime(Cpu* cpu) {
         if (cpu->counterStart) return;
         cpu->counterBase  = cpu->elapsed;
         cpu->counterStart = Cpu::Clock::now();
+        if (cpu->peer) {
+            cpu->peer->counterStart = cpu->counterStart;
+            cpu->peer->counterBase  = cpu->counterBase;
+        }
     }
     void nl_dyn_set_fast_call(Cpu* cpu, void* context, FastCall call) {
         cpu->fastContext = context;
@@ -493,7 +620,13 @@ namespace nldyn {
     }
     int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {
         return checked(cpu, [&] {
-            if (cpu->started && cpu->mem.executable(start, size)) cpu->jit->InvalidateCacheRange(start, size);
+            if (cpu->secondary || cpu->running) throw std::runtime_error("map outside scheduler");
+            if (cpu->peer && op != 1 && cpu->mem.fastBase()) Memory::checkParallelMode(mode);
+            if ((cpu->started || cpu->peer) && cpu->mem.executable(start, size)) {
+                cpu->jit->InvalidateCacheRange(start, size);
+                if (cpu->peer) cpu->peer->jit->InvalidateCacheRange(start, size);
+            }
+            if (cpu->peer && op) cpu->peer->mem.invalidate();
             cpu->mem.change(start, size, mode, op);
             return 0;
         });
@@ -502,7 +635,16 @@ namespace nldyn {
     int    nl_dyn_copy(Cpu* cpu, Addr p, void* data, size_t n, bool write) {
         return checked(cpu, [&] {
             // Debugger/loader writes may initialize read-only ELF segments.
-            if (write && cpu->started && cpu->mem.executable(p, n)) cpu->jit->InvalidateCacheRange(p, n);
+            if (cpu->running && (cpu->secondary || cpu->peer)) {
+                bool ok = write ? cpu->mem.write(p, data, n) : cpu->mem.read(p, data, n);
+                if (!ok) throw std::runtime_error("invalid parallel transfer");
+                return 0;
+            }
+            if (write && (cpu->started || cpu->peer) && cpu->mem.executable(p, n)) {
+                if (cpu->secondary) throw std::runtime_error("code write outside scheduler");
+                cpu->jit->InvalidateCacheRange(p, n);
+                if (cpu->peer) cpu->peer->jit->InvalidateCacheRange(p, n);
+            }
             bool ok = write ? cpu->mem.copy<true>(p, data, n, 0) : cpu->mem.copy<false>(p, data, n, 0);
             if (!ok) throw std::runtime_error("unmapped host transfer");
             return 0;
@@ -510,7 +652,7 @@ namespace nldyn {
     }
     int nl_dyn_register(Cpu* cpu, const char* identity, Addr addr, size_t size) {
         return checked(cpu, [&] {
-            cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->MemoryReadCode(p); }, false);
+            cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->mem.imageWord(p); }, false);
             return 0;
         });
     }
@@ -520,6 +662,11 @@ namespace nldyn {
         out[1] = s.compiled_blocks;
         out[2] = s.hot_samples;
         out[3] = s.shared_cache_hits;
+        if (cpu->peer) {
+            uint64_t other[4];
+            nl_dyn_counters(cpu->peer.get(), other);
+            for (size_t i = 0; i < 4; ++i) out[i] += other[i];
+        }
     }
     int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
         return checked(cpu, [&] {
@@ -531,6 +678,10 @@ namespace nldyn {
             out[3] = s.persisted_regions;
             out[4] = s.persistence_failures;
             out[5] = cpu->elapsed;
+            if (cpu->peer) {
+                out[0] += cpu->peer->jit->GetCacheStatistics().compiled_blocks;
+                out[5] += cpu->peer->elapsed;
+            }
             return 0;
         });
     }

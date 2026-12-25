@@ -25,6 +25,14 @@ namespace apk {
             {"__memset_chk", Operation::checked_fill},
             {"fmodf", Operation::remainder_float},
             {"sincosf", Operation::sincos_float},
+            {"atan2f", Operation::atan2_float},
+            {"sinf", Operation::sin_float},
+            {"cosf", Operation::cos_float},
+            {"asinf", Operation::asin_float},
+            {"acosf", Operation::acos_float},
+            {"tanf", Operation::tan_float},
+            {"atanf", Operation::atan_float},
+            {"powf", Operation::pow_float},
             {"ldexpf", Operation::scale_float}
         };
         enum class Native : uint32_t {
@@ -36,6 +44,10 @@ namespace apk {
             ndkTryLock,
             duplicateString,
             semWait,
+            semPost,
+            getEnv,
+            jniIdentity,
+            jniZero,
             steadyClock,
             systemClock,
             allocate,
@@ -56,6 +68,11 @@ namespace apk {
             {"pthread_mutex_unlock", Native::unlock},
             {"pthread_mutex_trylock", Native::tryLock},
             {"strdup", Native::duplicateString},
+            {"sem_post", Native::semPost},
+            {"vm:6", Native::getEnv},
+            {"jni:15", Native::jniZero},
+            {"jni:19", Native::jniZero},
+            {"jni:20", Native::jniIdentity},
             {"sem_wait", Native::semWait},
             {"sem_trywait", Native::semWait},
             {"ndk:try_lock", Native::ndkTryLock},
@@ -87,8 +104,9 @@ namespace apk {
             return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
         }
     } // namespace
-    Host::Host(Source& apk, const wchar_t* cache)
-    : slots((stop - traps) / 8),
+    Host::Host(Source& apk, const wchar_t* cache, bool parallel)
+    : dualRequested(parallel),
+      slots((stop - traps) / 8),
       bridge{traps, slots.size(), slots.data(), nullptr, nullptr},
       cpu(nldyn::nl_dyn_create(&bridge, stop, cache), nldyn::nl_dyn_destroy),
       source(apk),
@@ -127,14 +145,14 @@ namespace apk {
         }
     }
     void Host::check(int result) const {
-        if (result < 0) throw std::runtime_error(nl_dyn_error(cpu.get()));
+        if (result < 0) throw std::runtime_error(nl_dyn_error(activeCpu()));
     }
     void Host::map(Addr addr, size_t size, unsigned mode) { check(nl_dyn_map(cpu.get(), addr, size, mode, 0)); }
     void Host::read(Addr addr, void* out, size_t n) const {
-        if (n) check(nl_dyn_copy(cpu.get(), addr, out, n, false));
+        if (n) check(nl_dyn_copy(activeCpu(), addr, out, n, false));
     }
     void Host::write(Addr addr, const void* in, size_t n) {
-        if (n) check(nl_dyn_copy(cpu.get(), addr, const_cast<void*>(in), n, true));
+        if (n) check(nl_dyn_copy(activeCpu(), addr, const_cast<void*>(in), n, true));
     }
     string Host::text(Addr addr, size_t max) const {
         string result;
@@ -195,8 +213,55 @@ namespace apk {
     // In a JIT callback, state() is a stale snapshot. Only use the live
     // argument registers, and defer anything that may modify executable maps.
     nldyn::FastResult Host::fastImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        auto& host = *static_cast<Host*>(context);
+        return host.invokeFast(host.pairedThread ? 1 : host.current, code, args, out);
+    }
+    nldyn::FastResult Host::workerImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        // No EGL context is current on this thread. Dispatch such calls at
+        // the rendezvous, never from a secondary CPU callback.
+        if (code >= uint32_t(GLScalar::texture)) return nldyn::FastResult::defer;
+        auto& host = *static_cast<Host*>(context);
+        return host.invokeFast(host.pairedThread, code, args, out);
+    }
+    void Host::enableWorker() {
+        auto lane = nldyn::nl_dyn_peer(cpu.get());
+        if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
+        nldyn::nl_dyn_set_fast_call(lane, this, workerImport);
+        worker.emplace(lane);
+    }
+    nldyn::FastResult Host::invokeFast(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        // Thread IDs, TLS keys, errno slots and clock anchors cannot change
+        // during a paired slice. These reads need no callback serialization.
+        switch (Native(code)) {
+        case Native::self:
+            *out = tid + 1;
+            break;
+        case Native::specific:
+            *out = threads[tid].specific(args[0]);
+            break;
+        case Native::errLocation:
+            *out = threads[tid].error;
+            break;
+        case Native::steadyClock:
+            *out = gameTime.read();
+            break;
+        case Native::systemClock:
+            *out = (gameTime.read() + epoch) / 1000;
+            break;
+        default: {
+            if (!pairedThread) return invokeShared(code, args, out);
+            std::lock_guard lock(callbackMutex);
+            auto            saved  = std::exchange(current, tid);
+            auto            result = invokeShared(code, args, out);
+            current                = saved;
+            return result;
+        }
+        }
+        return nldyn::FastResult::handled;
+    }
+    nldyn::FastResult Host::invokeShared(uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         using Result    = nldyn::FastResult;
-        auto&      host = *static_cast<Host*>(context);
+        auto&      host = *this;
         const Addr a    = args[0];
         try {
             if (code >= uint32_t(GLScalar::texture)) {
@@ -208,13 +273,6 @@ namespace apk {
             }
             const auto op = Native(code);
             switch (op) {
-            case Native::self:
-                *out = host.current + 1;
-                break;
-            case Native::specific: {
-                *out = host.thread().specific(a);
-                break;
-            }
             case Native::lock:
             case Native::tryLock:
                 if (!host.lock(a)) {
@@ -225,12 +283,6 @@ namespace apk {
             case Native::ndkTryLock:
                 *out = host.lock(a); // libc++ returns bool, not pthread's errno.
                 break;
-            case Native::steadyClock:
-                *out = host.gameTime.read();
-                break;
-            case Native::systemClock:
-                *out = (host.gameTime.read() + host.epoch) / 1000;
-                break;
             case Native::duplicateString: {
                 // Heap expansion belongs to the scheduler, not the JIT callback.
                 // For long strings the regular ABI adapter handles the entire copy.
@@ -240,6 +292,18 @@ namespace apk {
                 host.write(*out, value.c_str(), value.size() + 1);
                 break;
             }
+            case Native::semPost:
+                if (!host.postSemaphore(a)) return Result::defer;
+                break;
+            case Native::getEnv:
+                if (a != host.vm || args[1] < 0x1000000 || args[1] > heapBase - sizeof(Addr)) return Result::defer;
+                host.put(args[1], host.env);
+                break;
+            case Native::jniIdentity:
+            case Native::jniZero:
+                if (a != host.env) return Result::defer;
+                if (op == Native::jniIdentity) *out = args[1];
+                break;
             case Native::semWait: {
                 auto it = host.semaphores.find(a);
                 if (it == host.semaphores.end() || it->second == 0) return Result::defer;
@@ -262,9 +326,6 @@ namespace apk {
                 *out = host.profiler;
                 break;
             case Native::disconnected:
-                break;
-            case Native::errLocation:
-                *out = host.thread().error;
                 break;
             case Native::broadcast:
             case Native::signal:
@@ -357,6 +418,18 @@ namespace apk {
             if (!*wake) yield = true;
         }
     }
+    bool Host::postSemaphore(Addr id) {
+        auto it = semaphores.find(id);
+        if (it == semaphores.end()) return false;
+        for (auto& t : threads)
+            if (t.wait == Thread::semaphore && t.key == id) {
+                t.wait = Thread::ready;
+                return true;
+            }
+        if (it->second == INT32_MAX) return false;
+        ++it->second;
+        return true;
+    }
     void Host::notifyCondition(Addr key, bool all) {
         for (auto& t : threads)
             if (t.wait == Thread::condition && t.key == key) {
@@ -416,20 +489,100 @@ namespace apk {
         }
     }
 
+    void Host::dispatchTrap() {
+        if (state().pc < traps + 4 || state().pc > stop) throw std::runtime_error("unexpected guest trap");
+        const auto& name = names.at((state().pc - traps - 4) / 8);
+        try {
+            state().x[0] = dispatch(name);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(
+                std::format(
+                    "{} (tick={}, tid={}, LR={:#x}, args={:#x},{:#x},{:#x}) : {}",
+                    name,
+                    ticks,
+                    current + 1,
+                    state().x[30],
+                    state().x[0],
+                    state().x[1],
+                    state().x[2],
+                    e.what()
+                )
+            );
+        }
+    }
+    // Thread zero owns UI calls; thread one owns EGL. Respect the scheduler's
+    // turn even when it picked a worker first. A ready mutex waiter must still
+    // reacquire its lock through schedule() before it can join a pair.
+    size_t Host::partner() const {
+        if (!worker || !current || uiCaller || !threads[1].canPair()) return 0;
+        if (current > 1) return current;
+        for (size_t i = 2; i < threads.size(); i++)
+            if (threads[i].canPair()) return i;
+        return 0;
+    }
+
+    int Host::runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched) {
+        auto&      foreground = state();
+        auto&      bg         = threads[other];
+        const auto initial    = workerBudget;
+        const bool measure    = graphics->measuring;
+        const auto before     = FrameMeter::Clock::now();
+        pairedThread          = other;
+        ++runs;
+        worker->start(bg.state, workerBudget, switched);
+        // Only fast callbacks may touch host state before both lanes stop.
+        const auto                  begin   = FrameMeter::Clock::now();
+        int                         event   = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        const auto                  mainEnd = FrameMeter::Clock::now();
+        FrameMeter::Clock::duration overlap{};
+        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap);
+        pairedThread                          = 0;
+        if (measure) {
+            graphics->cpuTime     += FrameMeter::Clock::now() - before;
+            graphics->overlapTime += overlap;
+            ++graphics->pairedRuns;
+            graphics->workerInsns += initial - workerBudget;
+        }
+        if (fastError) std::rethrow_exception(fastError);
+        check(event);
+        if (secondary < 0) throw std::runtime_error(nl_dyn_error(worker->cpu));
+        if (bg.state.pc == stop) bg.wait = Thread::finished;
+        else if (secondary == 1) {
+            current = other;
+            dispatchTrap();
+            if (bg.wait != Thread::ready) workerBudget = 0;
+            current = 1;
+        } else if (secondary == nldyn::rescheduleEvent) workerBudget = 0;
+        else if (secondary != 0 && secondary != 3) throw std::runtime_error("unexpected worker event");
+        return event;
+    }
+
     void Host::run() {
         paused = false;
         for (unsigned slice = 0; slice < 32768; ++slice) {
             if (graphics) graphics->checkWindow();
-            uint64_t budget = current > 1 && ticks >= 180 ? 8000000 : 500000;
+            const auto scheduled = current;
+            const auto other     = partner();
+            if (other) current = 1;
+            // A long simulation burst can stall the foreground at the next
+            // rendezvous. Limit only paired turns; a worker whose foreground
+            // is waiting still receives its full standalone time slice.
+            uint64_t workerBudget = 180000;
+            uint64_t budget       = current > 1 && ticks >= 180 ? 8000000 : 500000;
             gameTime.slice();
             yield         = false;
             bool switched = true;
             while (budget && !yield && thread().wait == Thread::ready) {
                 ++runs;
-                const bool measure = graphics && graphics->measuring;
-                auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
-                int        event   = nl_dyn_run(cpu.get(), &state(), &budget, switched);
-                if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
+                int event;
+                if (other && workerBudget && threads[other].canPair()) {
+                    event = runPair(other, budget, workerBudget, switched);
+                } else {
+                    const bool measure = graphics && graphics->measuring;
+                    auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
+                    event              = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                    if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
+                }
                 switched = false;
                 if (fastError) std::rethrow_exception(fastError);
                 check(event);
@@ -447,32 +600,15 @@ namespace apk {
                 }
                 if (event == 3) continue;
                 if (!event) break;
-                if (event != 1 || state().pc < traps + 4 || state().pc > stop)
-                    throw std::runtime_error("unexpected guest trap");
-                const auto& name = names.at((state().pc - traps - 4) / 8);
-                try {
-                    state().x[0] = dispatch(name);
-                } catch (const std::exception& e) {
-                    throw std::runtime_error(
-                        std::format(
-                            "{} (tick={}, tid={}, LR={:#x}, args={:#x},{:#x},{:#x}) : {}",
-                            name,
-                            ticks,
-                            current + 1,
-                            state().x[30],
-                            state().x[0],
-                            state().x[1],
-                            state().x[2],
-                            e.what()
-                        )
-                    );
-                }
+                if (event != 1) throw std::runtime_error("unknown guest event");
+                dispatchTrap();
             }
             if (paused) {
                 cursor  = current;
                 current = 0;
                 return;
             }
+            if (other) current = scheduled;
             schedule();
         }
         throw std::runtime_error("guest scheduling budget reached");
@@ -583,6 +719,12 @@ namespace apk {
         Addr  a = x[0], b = x[1], c = x[2], d = x[3];
         if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
             if (!graphics) throw std::runtime_error("missing graphics backend");
+            // An import from the second lane was deferred to the EGL owner.
+            if (auto it = graphicsImports.find(n); it != graphicsImports.end()) {
+                graphics->scalar(it->second, x.data());
+                return 0;
+            }
+            if (Graphics::isStream(n)) return graphics->stream(*this, n, x.data());
             return graphics->dispatch(*this, n);
         }
         if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
@@ -714,16 +856,7 @@ namespace apk {
             }
             if (!semaphores.contains(a)) return error(22);
             auto& count = semaphores.at(a);
-            if (n == "sem_post") {
-                for (auto& t : threads)
-                    if (t.wait == Thread::semaphore && t.key == a) {
-                        t.wait = Thread::ready;
-                        return 0;
-                    }
-                if (count == INT32_MAX) return error(75);
-                ++count;
-                return 0;
-            }
+            if (n == "sem_post") return postSemaphore(a) ? 0 : error(75);
             if (n == "sem_destroy") {
                 semaphores.erase(a);
                 return 0;

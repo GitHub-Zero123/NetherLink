@@ -138,6 +138,7 @@ namespace apk {
             setGameplay(true);
             gameTime.startRealtime();
             nl_dyn_realtime(cpu.get());
+            if (dualRequested) enableWorker();
             graphics->beginHud();
             stage = Stage::frame;
         } else throw std::runtime_error("unexpected callback stage");

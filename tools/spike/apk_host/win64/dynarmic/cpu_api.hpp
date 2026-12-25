@@ -25,9 +25,12 @@ namespace nldyn {
 #define NL_DYN __declspec(dllimport)
 #endif
     extern "C" {
-    NL_DYN Cpu*        nl_dyn_create(guest::Bridge*, uint64_t, const wchar_t*) noexcept;
-    NL_DYN void        nl_dyn_set_fast_call(Cpu*, void*, FastCall);
-    NL_DYN void        nl_dyn_realtime(Cpu*);
+    NL_DYN Cpu* nl_dyn_create(guest::Bridge*, uint64_t, const wchar_t*) noexcept;
+    NL_DYN void nl_dyn_set_fast_call(Cpu*, void*, FastCall);
+    NL_DYN void nl_dyn_realtime(Cpu*);
+    // Borrowed second lane; destroyed with its owner. Create and mutate maps/code
+    // only at a rendezvous. Use a distinct State and callback context per lane.
+    NL_DYN Cpu*        nl_dyn_peer(Cpu* owner);
     NL_DYN void        nl_dyn_destroy(Cpu*);
     NL_DYN const char* nl_dyn_error(Cpu*);
     NL_DYN void        nl_dyn_stop(Cpu*);

@@ -22,7 +22,15 @@ namespace guest {
         checked_fill,
         scale_float,
         remainder_float,
-        sincos_float
+        sincos_float,
+        atan2_float,
+        sin_float,
+        cos_float,
+        asin_float,
+        acos_float,
+        tan_float,
+        atan_float,
+        pow_float
     };
 
     struct Slot {

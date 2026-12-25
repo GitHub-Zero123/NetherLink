@@ -81,10 +81,11 @@ namespace {
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
-        std::cerr << "usage: nl_apk_host engine APK [--activity | --angle DIR [--window] [--swap-interval 0|1] "
-                     "[--ticks N | --until-rpc | --until-world "
-                     "| --until-hud [--bench-frames N]]] [--jit-cache DIR] [--frame FILE.bmp] | smoke APK [--frame "
-                     "FILE.bmp]\n";
+        std::cerr
+            << "usage: nl_apk_host engine APK [--activity | --angle DIR [--window] [--dual-jit] [--swap-interval 0|1] "
+               "[--ticks N | --until-rpc | --until-world "
+               "| --until-hud [--bench-frames N]]] [--jit-cache DIR] [--frame FILE.bmp] | smoke APK [--frame "
+               "FILE.bmp]\n";
         return 2;
     }
     bool live = false;
@@ -92,7 +93,7 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring_view profile  = argv[1];
         bool                    activity = false, hasTicks = false;
         std::filesystem::path   angle, frame;
-        bool                    windowed = false;
+        bool                    windowed = false, dual = false;
         int                     interval = -1;
         unsigned                ticks = 32, samples = 0;
         std::string             goal;
@@ -100,6 +101,7 @@ int wmain(int argc, wchar_t** argv) {
         for (int i = 3; i < argc; i++) {
             std::wstring_view arg = argv[i];
             if (arg == L"--window") windowed = true;
+            else if (arg == L"--dual-jit") dual = true;
             else if (arg == L"--swap-interval" && i + 1 < argc) {
                 std::wstring_view value = argv[++i];
                 if (interval != -1 || (value != L"0" && value != L"1"))
@@ -138,6 +140,7 @@ int wmain(int argc, wchar_t** argv) {
             live = !samples;
             goal = live ? "live" : "hud";
         }
+        if (dual && goal != "hud" && !live) throw std::runtime_error("--dual-jit needs --until-hud or live window");
         if (live && !frame.empty()) throw std::runtime_error("use --until-hud or --ticks N for a window screenshot");
         if (samples && goal != "hud") throw std::runtime_error("--bench-frames requires --until-hud");
         if (!goal.empty()) ticks = 4096;
@@ -148,7 +151,7 @@ int wmain(int argc, wchar_t** argv) {
         apk::Archive     archive(argv[2]);
         apk::SilentPacks silent(archive);
         apk::Source&     source = profile == L"engine" ? static_cast<apk::Source&>(silent) : archive;
-        apk::Host        host(source, cache);
+        apk::Host        host(source, cache, dual);
         auto graphics = angle.empty()
                           ? nullptr
                           : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval);

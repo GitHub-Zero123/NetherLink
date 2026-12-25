@@ -2,6 +2,8 @@
 #include "apk.hpp"
 #include "game_clock.hpp"
 #include "guest_mutex.hpp"
+#include "guest_worker.hpp"
+#include <mutex>
 #include "storage.hpp"
 #include "input.hpp"
 #include "textbox.hpp"
@@ -46,35 +48,48 @@ namespace apk {
             std::vector<Addr>    returns;
             std::array<Addr, 64> local{};
             std::map<Addr, Addr> extra;
-            Addr                 specific(Addr key) const {
-                if (key < local.size()) return local[key];
-                auto i = extra.find(key);
+            bool                 canPair() const { return wait == ready && !relock; }
+            Addr                 specific(Addr index) const {
+                if (index < local.size()) return local[index];
+                auto i = extra.find(index);
                 return i == extra.end() ? 0 : i->second;
             }
-            void setSpecific(Addr key, Addr value) {
-                if (key < local.size()) local[key] = value;
-                else if (value) extra[key] = value;
-                else extra.erase(key);
+            void setSpecific(Addr index, Addr value) {
+                if (index < local.size()) local[index] = value;
+                else if (value) extra[index] = value;
+                else extra.erase(index);
             }
         };
+        bool        dualRequested{};
+        std::mutex  callbackMutex;
+        size_t      pairedThread{};
+        void        enableWorker();
+        void        dispatchTrap();
+        size_t      partner() const;
+        int         runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched);
+        nldyn::Cpu* activeCpu() const { return pairedThread && current == pairedThread ? worker->cpu : cpu.get(); }
+        static nldyn::FastResult workerImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
+        nldyn::FastResult        invokeFast(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
+        nldyn::FastResult        invokeShared(uint32_t, const uint64_t*, uint64_t*) noexcept;
         uint64_t                 runs{};
         std::exception_ptr       fastError;
         static nldyn::FastResult fastImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         std::vector<guest::Slot> slots;
         guest::Bridge            bridge;
         std::unique_ptr<nldyn::Cpu, decltype(&nldyn::nl_dyn_destroy)> cpu;
-        Symbols                                                       trapsByName, classes;
-        std::deque<string>                                            names;
-        std::map<Addr, string>                                        objects, strings;
-        std::map<Addr, Method>                                        ids;
-        Addr                                                          top = heapBase, end = heapBase;
-        std::unordered_map<Addr, size_t>                              sizes;
-        std::unordered_map<size_t, std::vector<Addr>>                 freeLists;
-        std::deque<Thread>                                            threads;
-        GuestMutexes                                                  locks;
-        std::unordered_map<int, Bytes>                                files;
-        uint32_t                                                      nextFd = 10, nextKey = 1;
-        size_t                                                        current = 0;
+        std::optional<GuestWorker>                    worker; // joined before its borrowed CPU is destroyed
+        Symbols                                       trapsByName, classes;
+        std::deque<string>                            names;
+        std::map<Addr, string>                        objects, strings;
+        std::map<Addr, Method>                        ids;
+        Addr                                          top = heapBase, end = heapBase;
+        std::unordered_map<Addr, size_t>              sizes;
+        std::unordered_map<size_t, std::vector<Addr>> freeLists;
+        std::deque<Thread>                            threads;
+        GuestMutexes                                  locks;
+        std::unordered_map<int, Bytes>                files;
+        uint32_t                                      nextFd = 10, nextKey = 1;
+        size_t                                        current = 0;
         struct Registration {
             Addr loop, ident, events, callback, userdata;
         };
@@ -166,13 +181,14 @@ namespace apk {
         bool              lock(Addr id, bool queue = false);
         void              notifyCondition(Addr key, bool all);
         void              unlock(Addr id);
+        bool              postSemaphore(Addr id);
         void              schedule();
         Thread&           thread() { return threads.at(current); }
         nldyn::State&     state() { return thread().state; }
         void              run();
 
     public:
-        explicit Host(Source& source, const wchar_t* cache = nullptr);
+        explicit Host(Source& source, const wchar_t* cache = nullptr, bool parallel = false);
         Host(const Host&)                                                         = delete;
         Host&                                              operator=(const Host&) = delete;
         Source&                                            source;
