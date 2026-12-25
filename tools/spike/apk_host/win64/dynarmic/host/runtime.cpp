@@ -467,14 +467,19 @@ namespace apk {
         schedule();
         run();
     }
-    Addr Host::call(Addr address, std::initializer_list<Addr> args) {
-        if (!address || args.size() > 8) throw std::runtime_error("invalid guest call");
+    Addr Host::call(Addr address, std::initializer_list<Addr> args, std::initializer_list<float> floats) {
+        if (!address || args.size() > 32 || floats.size() > 8) throw std::runtime_error("invalid guest call");
         current       = 0;
         thread().wait = Thread::ready;
         state().sp    = 0x1800000 - 256;
         state().pc    = address;
         state().x[30] = stop;
-        std::copy(args.begin(), args.end(), state().x.begin());
+        // AAPCS64 assigns separate register banks for GP and FP arguments.
+        // Remaining GP arguments use eight-byte stack slots at the incoming SP.
+        std::copy_n(args.begin(), std::min<size_t>(8, args.size()), state().x.begin());
+        if (args.size() > 8) write(state().sp, args.begin() + 8, (args.size() - 8) * sizeof(Addr));
+        unsigned i = 0;
+        for (float f : floats) state().v[i++] = {std::bit_cast<uint32_t>(f), 0};
         run();
         return state().x[0];
     }
@@ -619,6 +624,33 @@ namespace apk {
         if (n == "__system_property_get") {
             put<uint8_t>(b, 0);
             return 0;
+        }
+        if (n == "dl_iterate_phdr" || n == "phdr_next") return iterateHeaders(n == "dl_iterate_phdr");
+        if (n == "syscall" && a == 270) {
+            // The bionic unwinder reads its own stack through one local/remote
+            // iovec pair. Resolve only the simulated PID and guest mappings.
+            if (b != 1) return error(3);
+            if (d != 1 || x[5] != 1 || x[6]) return error(22);
+            std::vector<std::array<Addr, 3>> regions(nl_dyn_regions(cpu.get(), nullptr, 0));
+            if (regions.empty()) return error(14);
+            nl_dyn_regions(cpu.get(), regions.front().data(), regions.size());
+            auto allowed = [&](Addr ptr, Addr len, unsigned mode) {
+                for (const auto& [lo, hi, access] : regions)
+                    if ((access & mode) && lo <= ptr && ptr <= hi && len - 1 <= hi - ptr) return true;
+                return false;
+            };
+            using IoVec = std::array<Addr, 2>;
+            if (!allowed(c, sizeof(IoVec), 1) || !allowed(x[4], sizeof(IoVec), 1)) return error(14);
+            auto [dest, capacityBytes] = get<IoVec>(c);
+            auto [src, length]         = get<IoVec>(x[4]);
+            auto amount                = std::min(length, capacityBytes);
+            if (!amount) return 0;
+            if (amount > 1 << 20) return error(22);
+            if (!allowed(src, amount, 1) || !allowed(dest, amount, 2)) return error(14);
+            Bytes buf(amount);
+            read(src, buf.data(), amount);
+            write(dest, buf.data(), amount);
+            return amount;
         }
         if (n == "syscall" && a == 178) return current + 1;
         if (n == "syscall" && a == 278) {
@@ -815,8 +847,8 @@ namespace apk {
         }
         if (n == "AAssetManager_fromJava" && b == assets) return assets;
         if (n == "ANativeWindow_getFormat" && a == window) return 1;
-        if (n == "ANativeWindow_getWidth" && a == window) return probing ? 1280 : smokeWidth;
-        if (n == "ANativeWindow_getHeight" && a == window) return probing ? 720 : smokeHeight;
+        if (n == "ANativeWindow_getWidth" && a == window) return probing ? graphics->layout.width : smokeWidth;
+        if (n == "ANativeWindow_getHeight" && a == window) return probing ? graphics->layout.height : smokeHeight;
         if (n == "ANativeWindow_lock" && a == window && !locked && !c) {
             if (!pixels) pixels = alloc(smokeWidth * smokeHeight * 4);
             std::array<uint32_t, 4> meta{smokeWidth, smokeHeight, smokeWidth, 1};

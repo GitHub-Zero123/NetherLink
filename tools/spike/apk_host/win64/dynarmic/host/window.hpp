@@ -1,23 +1,33 @@
 #pragma once
+#include "input.hpp"
 #include <windows.h>
 #include <atomic>
 #include <future>
 #include <thread>
 
 namespace apk {
-    // The guest can spend seconds in one load operation. Pump Win32 messages
-    // independently, but keep EGL and the guest on their original thread.
+    // Win32 stays responsive even when a guest load blocks for seconds.
     class Window {
     public:
         Window();
         ~Window();
-        HWND handle() const { return hwnd; }
-        bool closed() const { return closing.load(); }
-        void update(unsigned frames, unsigned fpsTenths);
+        HWND       handle() const { return hwnd; }
+        bool       closed() const { return closing.load(); }
+        InputQueue input;
+        void       gameplay(bool active);
+        void       update(unsigned frames, unsigned fpsTenths);
+        static int keyCode(unsigned key);
 
     private:
         static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
         void                    pump(std::promise<HWND> ready);
+        void                    toggleFullscreen(HWND);
+        void                    releaseMouse(HWND);
+        void                    clip(HWND);
+        void                    grab(HWND);
+        void                    onInput(HWND, UINT, WPARAM, LPARAM);
+        bool                    fullscreen{}, inGame{}, captured{}, eatClick{}, rawMouse{};
+        WINDOWPLACEMENT         placement{sizeof(WINDOWPLACEMENT)};
         std::atomic<bool>       closing{};
         HWND                    hwnd{};
         std::thread             ui;

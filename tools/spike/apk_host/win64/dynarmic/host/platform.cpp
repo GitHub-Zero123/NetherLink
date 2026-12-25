@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "graphics.hpp"
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
@@ -126,6 +127,8 @@ namespace apk {
         auto& [owner, n, sig] = m;
         const bool isStatic   = slot == 115 || slot == 130 || slot == 142;
         if (isStatic && receiver != clazz(owner)) throw std::runtime_error("wrong static receiver");
+        if (controls.active && (receiver == controls.keyObject || receiver == controls.motionObject))
+            return inputMethod(receiver, m, va);
         if (owner == "com/facebook/react/bridge/Callback" && slot == 62) {
             reply(receiver, m, va);
             return 0;
@@ -256,10 +259,6 @@ namespace apk {
                 {"getLegacyDeviceID", ""}
             };
             static const std::map<string, Addr> nums{
-                {"getDisplayHeight", 720},
-                {"getDisplayWidth", 1280},
-                {"getScreenWidth", 1280},
-                {"getScreenHeight", 720},
                 {"getAndroidVersion", 35},
                 {"getLogoStep", 3},
                 {"getPlatformDpi", 160},
@@ -275,6 +274,24 @@ namespace apk {
                 {"getLowMemoryThreshold", 256}
             };
             if (sig == "()Ljava/lang/String;" && paths.contains(n)) return makeString(paths.at(n));
+            if (sig == "()I" && (n == "getDisplayWidth" || n == "getScreenWidth"))
+                return graphics ? graphics->layout.width : 1280;
+            if (sig == "()I" && (n == "getDisplayHeight" || n == "getScreenHeight"))
+                return graphics ? graphics->layout.height : 720;
+            // No Android vibrator or media player on the desktop. These are
+            // optional notifications, not failures of the input operation.
+            if (slot == 62 && n == "vibrate" && sig == "(I)V") return 0;
+            if (slot == 62 && sig == "()V" && (n == "musicPause" || n == "musicResume" || n == "hideKeyboard"))
+                return 0;
+            if (slot == 38 && sig == "()Z" && n == "hasHardwareKeyboard") return graphics && graphics->nativeWindow();
+            if (slot == 56 && sig == "()F" && n == "getKeyboardHeight") {
+                state().v[0] = {};
+                return 0;
+            }
+            if (slot == 62 && sig == "()V" && (n == "lockCursor" || n == "unlockCursor")) {
+                setGameplay(n == "lockCursor");
+                return 0;
+            }
             if (sig == "()I" && nums.contains(n)) return nums.at(n);
             if (sig == "()J" && memory.contains(n)) return memory.at(n) << 20;
             if (n == "getTimeFromProcessStart") return (now - start) / 1000000;
@@ -325,8 +342,7 @@ namespace apk {
             if (slot == 62
                 && (n == "stopTextToSpeech" || n == "setTTSLanguage" || n == "updateLocalization" || n == "initCCVoice"
                     || n == "postAsync" || n == "hideLogo" || n == "deviceIdCorrelationStart" || n == "setDumpUserInfo"
-                    || n == "launchGameCallback" || n == "releaseMulticast" || n == "lockCursor" || n == "unlockCursor"
-                    || n == "checkFullScreen"))
+                    || n == "launchGameCallback" || n == "releaseMulticast" || n == "checkFullScreen"))
                 return 0;
             if (slot == 62 && n == "changeOrientation" && uint32_t(argument(va)) == 2) return 0;
             if (slot == 38 && n == "supportsSizeQuery")
@@ -374,7 +390,7 @@ namespace apk {
         call(event("onSurfaceCreatedNative", "(JLandroid/view/Surface;)V"), {env, activity, handle, window});
         call(
             event("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V"),
-            {env, activity, handle, window, 1, 1280, 720}
+            {env, activity, handle, window, 1, Addr(graphics->layout.width), Addr(graphics->layout.height)}
         );
         call(event("onWindowFocusChangedNative", "(JZ)V"), {env, activity, handle, 1});
     }

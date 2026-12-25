@@ -1,6 +1,7 @@
 #pragma once
 #include "apk.hpp"
 #include "storage.hpp"
+#include "input.hpp"
 #include "mappings.hpp"
 #include "../cpu_api.hpp"
 #include <chrono>
@@ -28,8 +29,13 @@ namespace apk {
         struct Sort {
             Addr base, count, size, fn, lr, index = 1, lo = 0, hi = 1;
         };
+        struct PhdrWalk {
+            Addr   callback, opaque, lr;
+            size_t next = 0;
+        };
         struct Thread {
-            nldyn::State state{};
+            std::optional<PhdrWalk> walk;
+            nldyn::State            state{};
             enum Wait { ready, parked, condition, mutex, sleeping, finished, ui, io, semaphore } wait = ready;
             Addr                 key{}, relock{}, error{}, deadline{}, tm{};
             std::optional<Sort>  sort;
@@ -111,29 +117,36 @@ namespace apk {
         std::string       report() const;
         std::vector<Addr> starts;
         friend class Graphics;
-        Graphics*     graphics = nullptr;
-        std::mt19937  random{1};
-        Addr          now = 0, epoch = 0;
-        Addr          classLoader{}, config{}, linkError{}, profiler{}, window{}, pixels{};
-        bool          locked = false;
-        void          check(int result) const;
-        Addr          dispatch(const string& name);
-        Addr          pthreadCall(const string& name);
-        Addr          java(const string& name);
-        Addr          object(string name);
-        Addr          clazz(const string& name);
-        Addr          makeString(const string& s);
-        Addr          table(const string& name, int count);
-        Addr          argument(Addr va);
-        Addr          allocate(size_t size, size_t align = 16, bool clear = false);
-        void          release(Addr ptr);
-        void          spawn(Addr pc, Addr arg);
-        bool          lock(Addr id);
-        void          unlock(Addr id);
-        void          schedule();
-        Thread&       thread() { return threads.at(current); }
-        nldyn::State& state() { return thread().state; }
-        void          run();
+        Graphics*         graphics = nullptr;
+        std::mt19937      random{1};
+        Addr              now = 0, epoch = 0;
+        Addr              classLoader{}, config{}, linkError{}, profiler{}, window{}, pixels{};
+        bool              locked = false;
+        void              check(int result) const;
+        std::vector<Addr> phdrs;
+        Addr              iterateHeaders(bool startWalk);
+        GameInput         controls;
+        void              processInput(Addr handle);
+        void              sendInput(Addr handle, Input event);
+        Addr              inputMethod(Addr, const Method&, Addr);
+        void              setGameplay(bool active);
+        Addr              dispatch(const string& name);
+        Addr              pthreadCall(const string& name);
+        Addr              java(const string& name);
+        Addr              object(string name);
+        Addr              clazz(const string& name);
+        Addr              makeString(const string& s);
+        Addr              table(const string& name, int count);
+        Addr              argument(Addr va);
+        Addr              allocate(size_t size, size_t align = 16, bool clear = false);
+        void              release(Addr ptr);
+        void              spawn(Addr pc, Addr arg);
+        bool              lock(Addr id);
+        void              unlock(Addr id);
+        void              schedule();
+        Thread&           thread() { return threads.at(current); }
+        nldyn::State&     state() { return thread().state; }
+        void              run();
 
     public:
         explicit Host(Source& source, const wchar_t* cache = nullptr);
@@ -164,7 +177,7 @@ namespace apk {
         Addr    alloc(size_t size, size_t align = 16);
         Addr    cstring(const string& s);
         Addr    trap(const string& name);
-        Addr    call(Addr address, std::initializer_list<Addr> args = {});
+        Addr    call(Addr address, std::initializer_list<Addr> args = {}, std::initializer_list<float> floats = {});
         void    registerImage(const string& name, Addr base, View bytes);
         Symbols load(const string& name);
         bool    isProbe() const { return probing; }

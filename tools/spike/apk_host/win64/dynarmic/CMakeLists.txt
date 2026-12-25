@@ -71,7 +71,7 @@ target_compile_options(apk_files PRIVATE /W4 /EHsc)
 target_link_libraries(apk_files PRIVATE apk_inflate)
 
 add_executable(nl_apk_host host/main.cpp host/elf.cpp host/runtime.cpp host/jni.cpp
-    host/storage.cpp host/libc.cpp host/platform.cpp host/graphics.cpp host/window.cpp)
+    host/storage.cpp host/libc.cpp host/platform.cpp host/graphics.cpp host/window.cpp host/input.cpp)
 target_compile_features(nl_apk_host PRIVATE cxx_std_20)
 target_compile_options(nl_apk_host PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(nl_apk_host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -107,14 +107,20 @@ set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/presentation.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/graphics.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")
 set_property(SOURCE ${host_sources} host/apk.cpp host/memory.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/storage.hpp")
+set_property(SOURCE host/main.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/silent_packs.hpp")
 set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/presentation.hpp")
 set_property(SOURCE ${host_sources} cpu.cpp host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../guest_ops.hpp")
 set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")

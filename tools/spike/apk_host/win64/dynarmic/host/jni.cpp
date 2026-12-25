@@ -85,6 +85,7 @@ namespace apk {
         case 38:
         case 50:
         case 53:
+        case 56: // CallFloatMethodV
         case 62:
         case 115:
         case 130:
@@ -141,8 +142,8 @@ namespace apk {
             const auto& f = ids.at(c);
             if (b != config || f.signature != "I") break;
             if (f.name == "densityDpi") return 160;
-            if (f.name == "screenWidthDp") return 1280;
-            if (f.name == "screenHeightDp") return 720;
+            if (f.name == "screenWidthDp") return graphics ? graphics->layout.width : 1280;
+            if (f.name == "screenHeightDp") return graphics ? graphics->layout.height : 720;
             if (f.name == "orientation") return 2;
             return 0;
         }
@@ -236,6 +237,7 @@ namespace apk {
                     return stage == Stage::done;
                 };
                 auto advance = [&] {
+                    processInput(handle);
                     auto last   = now;
                     auto frames = graphics->swaps;
                     resume();

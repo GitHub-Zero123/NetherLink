@@ -19,7 +19,10 @@ namespace apk {
     void Host::message(const string& data) {
         auto msg = Json::parse(data, nullptr, false);
         if (!msg.is_object()) return;
-        if (msg.contains("top_screen") && msg["top_screen"].is_string()) screen = msg["top_screen"];
+        if (msg.contains("top_screen") && msg["top_screen"].is_string()) {
+            screen = msg["top_screen"];
+            setGameplay(screen == "hud_screen" || screen == "in_game_play_screen");
+        }
         if (!ready && msg.contains("native_call_rn") && msg["native_call_rn"] == "event:engineIsReady()") {
             ready = true;
             std::cout << "engine ready tick=" << ticks << std::endl;
@@ -132,6 +135,7 @@ namespace apk {
                 later();
                 return;
             }
+            setGameplay(true);
             graphics->beginHud();
             stage = Stage::frame;
         } else throw std::runtime_error("unexpected callback stage");

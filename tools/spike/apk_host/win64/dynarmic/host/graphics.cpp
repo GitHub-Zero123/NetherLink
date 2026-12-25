@@ -88,7 +88,8 @@ namespace apk {
         driver->forcedInterval = interval;
         if (windowed) driver->window = std::make_unique<Window>();
     }
-    void Graphics::checkWindow() const {
+    Window* Graphics::nativeWindow() const { return driver->window.get(); }
+    void    Graphics::checkWindow() const {
         if (driver->window && driver->window->closed()) throw WindowClosed{};
     }
     void Graphics::beginHud() {
@@ -221,8 +222,9 @@ namespace apk {
                 throw std::runtime_error(std::format("EGL surface creation failed: {:#x}", EGL(eglGetError)()));
             EGLint width = 0, height = 0;
             if (!EGL(eglQuerySurface)(display, surface, EGL_WIDTH, &width)
-                || !EGL(eglQuerySurface)(display, surface, EGL_HEIGHT, &height) || width != 1280 || height != 720)
+                || !EGL(eglQuerySurface)(display, surface, EGL_HEIGHT, &height) || width <= 0 || height <= 0)
                 throw std::runtime_error(std::format("unexpected EGL surface size {}x{}", width, height));
+            layout.resize(width, height);
             std::cout << "surface=" << (driver->window ? "window" : "pbuffer") << " size=" << width << "x" << height
                       << std::endl;
             return handle(surface);
@@ -262,12 +264,46 @@ namespace apk {
                 if (err == GL_OUT_OF_MEMORY || i == 15) throw std::runtime_error("guest GL failure");
                 driver->errors.insert(err);
             }
+            if (layout.left || layout.bottom || layout.drawWidth != layout.width
+                || layout.drawHeight != layout.height) {
+                // The launcher clears the entire backbuffer before drawing.
+                // Clear only the unused strips, preserving all guest GL state.
+                GLint      box[4]{};
+                GLboolean  mask[4]{};
+                const auto draw    = getInt(GL_DRAW_FRAMEBUFFER_BINDING);
+                const auto scissor = GL(glIsEnabled)(GL_SCISSOR_TEST);
+                GL(glGetIntegerv)(GL_SCISSOR_BOX, box);
+                GL(glGetBooleanv)(GL_COLOR_WRITEMASK, mask);
+                if (draw) GL(glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+                GL(glEnable)(GL_SCISSOR_TEST);
+                GL(glColorMask)(1, 1, 1, 1);
+                auto bar = [&](int x0, int y0, int w, int ht) {
+                    if (w <= 0 || ht <= 0) return;
+                    constexpr GLfloat black[]{0, 0, 0, 1};
+                    GL(glScissor)(x0, y0, w, ht);
+                    GL(glClearBufferfv)(GL_COLOR, 0, black);
+                };
+                int right = layout.left + layout.drawWidth, top = layout.bottom + layout.drawHeight;
+                bar(0, 0, layout.left, layout.height);
+                bar(right, 0, layout.width - right, layout.height);
+                bar(0, 0, layout.width, layout.bottom);
+                bar(0, top, layout.width, layout.height - top);
+                GL(glScissor)(box[0], box[1], box[2], box[3]);
+                GL(glColorMask)(mask[0], mask[1], mask[2], mask[3]);
+                if (!scissor) GL(glDisable)(GL_SCISSOR_TEST);
+                if (draw) GL(glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, draw);
+            }
             if (capture && (!finishSwap || swaps + 1 == finishSwap)) {
                 auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING), readBuffer = getInt(GL_READ_FRAMEBUFFER_BINDING);
                 if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
                 if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
-                rgba.resize(1280 * 720 * 4);
-                GL(glReadPixels)(0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                if (!EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_WIDTH, &capturedWidth)
+                    || !EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_HEIGHT, &capturedHeight)
+                    || capturedWidth <= 0 || capturedHeight <= 0
+                    || uint64_t(capturedWidth) * capturedHeight > 64ull << 20)
+                    throw std::runtime_error("invalid capture dimensions");
+                rgba.resize(size_t(capturedWidth) * capturedHeight * 4);
+                GL(glReadPixels)(0, 0, capturedWidth, capturedHeight, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
                 if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, readBuffer);
                 if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, buffer);
                 if (GL(glGetError)()) throw std::runtime_error("host GL readback failed");
@@ -373,8 +409,20 @@ namespace apk {
     }
         INVOKE(glClear, A)
         INVOKE(glClearStencil, A)
-        INVOKE(glViewport, A, B, C, D)
-        INVOKE(glScissor, A, B, C, D)
+        if (n == "glViewport" || n == "glScissor") {
+            auto set  = n == "glViewport" ? GL(glViewport) : GL(glScissor);
+            int  left = int(A), bottom = int(B), w = int(C), ht = int(D);
+            if (layout.scaled() && w >= 0 && ht >= 0 && !getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
+                if (n == "glViewport") layout.viewport(left, bottom, w, ht);
+                int right = layout.glX(int64_t(left) + w), top = layout.glY(int64_t(bottom) + ht);
+                left   = layout.glX(left);
+                bottom = layout.glY(bottom);
+                w      = right - left;
+                ht     = top - bottom;
+            }
+            set(left, bottom, w, ht);
+            return 0;
+        }
         INVOKE(glFlush)
         INVOKE(glFinish)
         INVOKE(glReleaseShaderCompiler)
@@ -504,18 +552,14 @@ namespace apk {
             return 0;
         }
         if (n == "glBlitFramebuffer") {
-            GL(glBlitFramebuffer)(
-                A,
-                B,
-                C,
-                D,
-                GLint(x[4]),
-                GLint(x[5]),
-                GLint(x[6]),
-                GLint(x[7]),
-                h.get<GLuint>(s.sp),
-                h.get<GLuint>(s.sp + 8)
-            );
+            auto left = GLint(x[4]), bottom = GLint(x[5]), right = GLint(x[6]), top = GLint(x[7]);
+            if (layout.scaled() && !getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
+                left   = layout.glX(left);
+                right  = layout.glX(right);
+                bottom = layout.glY(bottom);
+                top    = layout.glY(top);
+            }
+            GL(glBlitFramebuffer)(A, B, C, D, left, bottom, right, top, h.get<GLuint>(s.sp), h.get<GLuint>(s.sp + 8));
             return 0;
         }
         // Pixel transfers use offsets into a bound PBO. Never pass a guest pointer to the driver.

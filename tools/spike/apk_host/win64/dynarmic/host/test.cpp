@@ -1,6 +1,8 @@
 #include "storage.hpp"
+#include "silent_packs.hpp"
 #include "mappings.hpp"
 #include "window.hpp"
+#include "presentation.hpp"
 #include <dwmapi.h>
 #include <array>
 #include <iostream>
@@ -10,6 +12,72 @@ namespace {
         if (!valid) throw std::runtime_error("native APK host regression");
     }
 
+    void soundCatalog() {
+        using namespace apk;
+        struct Pack final : Source {
+            bool contains(const string& key) const override {
+                return !key.starts_with("assets/assets/resource_packs/missing/");
+            }
+            size_t              size(const string&) const override { return 3; }
+            Bytes               read(const string&, size_t) override { return {1, 2, 3}; }
+            std::vector<string> list(string_view) const override { return {"pack"}; }
+        } source;
+        SilentPacks silent(source);
+        string      path = "assets/assets/resource_packs/vanilla/sounds/sound_definitions.json";
+        check(silent.contains(path) && silent.size(path) == 2 && silent.read(path, 2) == Bytes{'{', '}'});
+        check(source.size(path) == 3 && source.read(path, 3) == Bytes{1, 2, 3});
+        check(!silent.contains("assets/assets/resource_packs/missing/sounds/sound_definitions.json"));
+        check(silent.read("assets/misc/sounds/sound_definitions.json", 3) == Bytes{1, 2, 3});
+        check(silent.list("") == source.list(""));
+        bool rejected = false;
+        try {
+            silent.read(path, 1);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected);
+    }
+    void gameControls() {
+        using namespace apk;
+        check(
+            Window::keyCode('W') == 51 && Window::keyCode('A') == 29 && Window::keyCode('S') == 47
+            && Window::keyCode('D') == 32
+        );
+        check(Window::keyCode(VK_ESCAPE) == 111 && Window::keyCode(VK_SPACE) == 62 && Window::keyCode(VK_SHIFT) == 59);
+        InputQueue queue;
+        queue.push({Input::move, 0, 0, false, true, 3, -9});
+        queue.push({Input::move, 0, 0, false, true, 5, 4});
+        queue.push({Input::key, 51, 17, true});
+        queue.push({Input::move, 0, 0, false, false, 110, 320});
+        queue.push({Input::move, 0, 0, false, false, 300, 200});
+        queue.push({Input::resize, 1500, 950});
+        queue.push({Input::resize, 2880, 1659});
+        auto batch = queue.take();
+        check(batch.size() == 4 && batch[0].x == 8 && batch[0].y == -5);
+        check(batch[1].down && batch[2].x == 300 && batch[2].y == 200);
+        check(batch[3].code == 2880 && batch[3].scan == 1659 && queue.take().empty());
+        for (int i = 0; i < 257; i++) queue.push({Input::key, 51, 17, true});
+        auto overflow = queue.take();
+        check(overflow.size() == 2 && overflow.front().kind == Input::release);
+
+        Presentation screen;
+        screen.resize(2880, 1659);
+        check(screen.drawWidth == 2880 && screen.drawHeight == 1620 && screen.bottom == 19);
+        float x = 1440, y = 830;
+        check(screen.pointer(x, y) && x == 640 && y == 360);
+        x = 100;
+        y = 5;
+        check(!screen.pointer(x, y));
+        check(screen.glX(1280) == 2880 && screen.glY(720) == 1639);
+        screen.resize(0, 0);
+        check(screen.width == 2880 && screen.height == 1659);
+        screen.viewport(0, 0, 1280, 720);
+        check(screen.scaled());
+        screen.viewport(0, 0, 2880, 1659);
+        check(!screen.scaled());
+        screen.resize(1920, 720);
+        check(screen.left > 0 && screen.bottom == 0);
+    }
     // Requires an interactive desktop. Only run on explicit --window.
     void windowLifecycle() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -20,6 +88,34 @@ namespace {
             RECT client{};
             check(IsWindowVisible(handle) && GetClientRect(handle, &client));
             check(client.right == 1280 && client.bottom == 720);
+            auto style = GetWindowLongPtrW(handle, GWL_STYLE);
+            check((style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME));
+            window.input.take();
+            check(SendMessageTimeoutW(handle, WM_SYSCOMMAND, SC_MAXIMIZE, 0, SMTO_ABORTIFHUNG, 3000, nullptr) != 0);
+            check(IsZoomed(handle));
+            check(GetClientRect(handle, &client));
+            auto events = window.input.take();
+            check(std::any_of(events.begin(), events.end(), [&](auto e) {
+                return e.kind == apk::Input::resize && e.code == client.right && e.scan == client.bottom;
+            }));
+            check(SendMessageTimeoutW(handle, WM_SYSCOMMAND, SC_RESTORE, 0, SMTO_ABORTIFHUNG, 3000, nullptr) != 0);
+            check(GetClientRect(handle, &client) && client.right == 1280 && client.bottom == 720);
+            auto toggle = [&](LPARAM flags = 0) {
+                check(SendMessageTimeoutW(handle, WM_KEYDOWN, VK_F11, flags, SMTO_ABORTIFHUNG, 3000, nullptr) != 0);
+            };
+            auto        monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO display{sizeof(MONITORINFO)};
+            check(GetMonitorInfoW(monitor, &display));
+            toggle();
+            toggle(1ll << 30); // auto-repeat must not immediately leave fullscreen
+            check(!(GetWindowLongPtrW(handle, GWL_STYLE) & WS_CAPTION));
+            check(
+                GetClientRect(handle, &client) && client.right == display.rcMonitor.right - display.rcMonitor.left
+                && client.bottom == display.rcMonitor.bottom - display.rcMonitor.top
+            );
+            toggle();
+            check((GetWindowLongPtrW(handle, GWL_STYLE) & WS_CAPTION) != 0);
+            check(GetClientRect(handle, &client) && client.right == 1280 && client.bottom == 720);
             // Exercise live changes without writing to the user's registry.
             BOOL initial = FALSE;
             if (SUCCEEDED(DwmGetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &initial, sizeof(initial)))) {
@@ -119,6 +215,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 1);
+        gameControls();
+        soundCatalog();
         // Large PROT_NONE reservations cost no backing memory. Splitting one with
         // MAP_FIXED must not free the adjacent reservations or lose protected data.
         Mappings mappings;

@@ -1,11 +1,13 @@
 #pragma once
 #include "apk.hpp"
 #include "timing.hpp"
+#include "presentation.hpp"
 #include <memory>
 #include <array>
 
 namespace apk {
     class Host;
+    class Window;
     struct WindowClosed {};
     class Graphics {
         struct Driver;
@@ -32,6 +34,9 @@ namespace apk {
         void                                beginHud();
         void                                report() const;
         void                                checkWindow() const;
+        Window*                             nativeWindow() const;
+        Presentation                        layout;
+        int                                 capturedWidth{}, capturedHeight{};
         ~Graphics();
         unsigned swaps{}, draws{};
         Bytes    rgba;

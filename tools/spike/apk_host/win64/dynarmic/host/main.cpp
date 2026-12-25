@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "silent_packs.hpp"
 #include "graphics.hpp"
 #include <iostream>
 #include <windows.h>
@@ -134,12 +135,14 @@ int wmain(int argc, wchar_t** argv) {
         if (!ticks || ticks > 4096) throw std::runtime_error("bad tick limit");
         if (windowed) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if (cache) std::filesystem::create_directories(cache);
-        auto         start = std::chrono::steady_clock::now();
-        apk::Archive archive(argv[2]);
-        apk::Host    host(archive, cache);
-        auto         graphics = angle.empty()
-                                  ? nullptr
-                                  : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval);
+        auto             start = std::chrono::steady_clock::now();
+        apk::Archive     archive(argv[2]);
+        apk::SilentPacks silent(archive);
+        apk::Source&     source = profile == L"engine" ? static_cast<apk::Source&>(silent) : archive;
+        apk::Host        host(source, cache);
+        auto graphics = angle.empty()
+                          ? nullptr
+                          : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval);
         if (graphics) preferPerformanceCores();
         if (profile == L"engine") host.engine(activity, graphics.get(), ticks, goal);
         else {
@@ -150,7 +153,8 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("unexpected software frame");
         }
         if (!frame.empty()) {
-            if (graphics) saveBitmap(frame, std::move(graphics->rgba), 1280, 720, true);
+            if (graphics)
+                saveBitmap(frame, std::move(graphics->rgba), graphics->capturedWidth, graphics->capturedHeight, true);
             else saveBitmap(frame, std::move(host.frame), apk::smokeWidth, apk::smokeHeight, false);
         }
         if (samples) graphics->report();

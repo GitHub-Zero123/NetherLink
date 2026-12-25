@@ -174,6 +174,27 @@ namespace apk {
         };
     } // namespace
 
+    // Continue via a guest return trampoline, never recursively enter the CPU.
+    Addr Host::iterateHeaders(bool startWalk) {
+        auto& task = thread().walk;
+        auto& x    = state().x;
+        if (startWalk) {
+            if (task || !x[0]) throw std::runtime_error("invalid nested ELF header walk");
+            task = PhdrWalk{x[0], x[1], x[30]};
+        } else if (!task) throw std::runtime_error("invalid ELF walk continuation");
+        auto result = startWalk ? 0u : uint32_t(x[0]);
+        if (result || task->next == phdrs.size()) {
+            x[30] = task->lr;
+            task.reset();
+            return result;
+        }
+        x[30]      = trap("phdr_next");
+        x[1]       = 64;
+        x[2]       = task->opaque;
+        state().pc = task->callback;
+        return phdrs[task->next++];
+    }
+
     Symbols Host::load(const string& library) {
         const string                          prefix = "lib/arm64-v8a/";
         std::vector<std::unique_ptr<Library>> all;
@@ -216,6 +237,28 @@ namespace apk {
         }
         if (exports.contains("Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed"))
             httpFailure = exports.at("Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed");
+        // Build bionic LP64 dl_phdr_info records from guest ELF metadata only.
+        // dl_iterate_phdr must never expose Win32 modules or host addresses.
+        for (const auto& lib : all) {
+            auto header = field<Header>(lib->bytes, 0);
+            auto length = size_t(header.phnum) * sizeof(Segment);
+            Addr table  = 0;
+            for (auto& seg : lib->segments) {
+                if (seg.off <= header.phoff && length <= seg.filesz && header.phoff - seg.off <= seg.filesz - length) {
+                    table = lib->base + seg.va + (header.phoff - seg.off);
+                    break;
+                }
+            }
+            if (!table && length) {
+                auto bytes = slice(lib->bytes, header.phoff, length);
+                table      = alloc(length);
+                write(table, bytes.data(), length);
+            }
+            std::array<Addr, 8> info{lib->base, cstring(lib->name), table, header.phnum, libraryCount, 0, 0, 0};
+            auto                ref = alloc(sizeof info);
+            write(ref, info.data(), sizeof info);
+            phdrs.push_back(ref);
+        }
         for (auto* lib : order) lib->link(*this, exports);
         for (auto* lib : order) {
             for (auto fn : lib->ctors) {
