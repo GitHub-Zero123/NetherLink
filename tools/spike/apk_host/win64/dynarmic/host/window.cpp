@@ -1,13 +1,15 @@
 #include "window.hpp"
 #include <dwmapi.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <cwchar>
 #include <stdexcept>
 
 namespace apk {
     namespace {
         constexpr wchar_t className[] = L"NetherLink.ApkHost.Window";
-        constexpr UINT    updateTitle = WM_APP + 1, releaseWindow = WM_APP + 2, setGameplay = WM_APP + 3;
+        constexpr UINT    updateTitle = WM_APP + 1, releaseWindow = WM_APP + 2, setGameplay = WM_APP + 3,
+                          setEditing  = WM_APP + 4;
         constexpr DWORD   normalStyle = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
 
         // Follow the same application preference as nlk_gui. DWM owns the
@@ -119,6 +121,7 @@ namespace apk {
         }
     }
 
+    void Window::textInput(bool enabled) { PostMessageW(hwnd, setEditing, enabled, 0); }
     void Window::gameplay(bool active) { PostMessageW(hwnd, setGameplay, active, 0); }
 
     void Window::clip(HWND h) {
@@ -145,6 +148,7 @@ namespace apk {
         }
     }
     void Window::releaseMouse(HWND) {
+        resumeOnHud = false;
         if (captured) {
             captured = false;
             ClipCursor(nullptr);
@@ -192,8 +196,10 @@ namespace apk {
         if (GetForegroundWindow() != h || GetFocus() != h) return;
         if (msg == WM_KEYDOWN || msg == WM_KEYUP) {
             const bool down = msg == WM_KEYDOWN;
-            if (down && (l & (1ll << 30))) return; // No Win32 autorepeat in the guest.
-            if (w == VK_ESCAPE && down) releaseMouse(h);
+            if (down && (l & (1ll << 30))) {
+                if (!editing || (w != VK_BACK && w != VK_DELETE && w != VK_LEFT && w != VK_RIGHT)) return;
+            }
+            if (w == VK_ESCAPE && down && captured) releaseMouse(h);
             auto       scan     = int((l >> 16) & 0xff);
             const bool extended = (l & 0x01000000) != 0;
             if (w == VK_SHIFT && scan == 54) w = VK_RSHIFT;
@@ -294,14 +300,37 @@ namespace apk {
         auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         if (!self) return DefWindowProcW(h, msg, w, l);
         switch (msg) {
+        case setEditing:
+            if (self->editing != bool(w)) {
+                self->editing   = bool(w);
+                self->composing = false;
+                // Only associate the window's own input context while editing.
+                // Otherwise a Chinese IME could consume WASD before it reaches the game.
+                if (self->editing) ImmAssociateContextEx(h, nullptr, IACE_DEFAULT);
+                else ImmAssociateContext(h, nullptr);
+            }
+            return 0;
+        case WM_IME_STARTCOMPOSITION:
+            self->composing = self->editing;
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            self->composing = false;
+            break;
         case setGameplay:
             self->inGame = w != 0;
-            if (!self->inGame && self->captured) self->releaseMouse(h);
+            if (!self->inGame && self->captured) {
+                self->releaseMouse(h);
+                self->resumeOnHud = true;
+            } else if (self->inGame && self->resumeOnHud) {
+                self->resumeOnHud = false;
+                self->grab(h);
+            }
             return 0;
         case WM_SETFOCUS:
             self->input.push({Input::focus, 1});
             break;
         case WM_KILLFOCUS:
+            self->composing = false;
             self->releaseMouse(h);
             self->input.push({Input::focus, 0});
             break;
@@ -352,7 +381,14 @@ namespace apk {
         case WM_INPUT:
             self->onInput(h, msg, w, l);
             break; // DefWindowProc releases the raw input packet.
+        case WM_CHAR:
+            // TranslateMessage and the IME deliver committed UTF-16 here.
+            // Never collect characters in the background or during gameplay.
+            if (self->editing && GetForegroundWindow() == h && GetFocus() == h && w >= 32 && w <= 0xffff && w != 127)
+                self->input.push({Input::character, int(w)});
+            return 0;
         case WM_KEYDOWN:
+            if (self->composing) break; // Enter/Esc select or cancel the IME candidate first.
             // Host-only shortcut: never synthesize a game key for F11.
             if (w == VK_F11) {
                 if (!(l & (1ll << 30))) self->toggleFullscreen(h);
@@ -399,9 +435,10 @@ namespace apk {
                 L"NetherLink  |  %ld x %ld  |  %s  |  %u.%u FPS  |  frame %u",
                 area.right,
                 area.bottom,
-                self->captured ? L"Esc: release mouse"
-                : self->inGame ? L"Click to capture"
-                               : L"F11: fullscreen",
+                self->editing    ? L"Editing text"
+                : self->captured ? L"Esc: release mouse"
+                : self->inGame   ? L"Click to capture"
+                                 : L"F11: fullscreen",
                 unsigned(l) / 10,
                 unsigned(l) % 10,
                 unsigned(w)
@@ -459,6 +496,7 @@ namespace apk {
             );
             RAWINPUTDEVICE device{1, 2, 0, h};
             rawMouse = RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
+            ImmAssociateContext(h, nullptr);
             applyCaptionTheme(h);
             ShowWindow(h, SW_SHOWNOACTIVATE);
         }

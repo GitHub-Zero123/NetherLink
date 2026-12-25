@@ -15,6 +15,7 @@ namespace apk {
         bool       closed() const { return closing.load(); }
         InputQueue input;
         void       gameplay(bool active);
+        void       textInput(bool enabled);
         void       update(unsigned frames, unsigned fpsTenths);
         static int keyCode(unsigned key);
 
@@ -29,6 +30,8 @@ namespace apk {
         bool                    fullscreen{}, inGame{}, captured{}, eatClick{}, rawMouse{};
         WINDOWPLACEMENT         placement{sizeof(WINDOWPLACEMENT)};
         std::atomic<bool>       closing{};
+        bool                    editing{}, composing{};
+        bool                    resumeOnHud{};
         HWND                    hwnd{};
         std::thread             ui;
     };

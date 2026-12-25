@@ -3,6 +3,7 @@
 #include "mappings.hpp"
 #include "window.hpp"
 #include "presentation.hpp"
+#include "textbox.hpp"
 #include <dwmapi.h>
 #include <array>
 #include <iostream>
@@ -12,6 +13,41 @@ namespace {
         if (!valid) throw std::runtime_error("native APK host regression");
     }
 
+    void textBox() {
+        using namespace apk;
+        TextBox            box;
+        std::wstring       clipboard;
+        const std::wstring mixed = L"A\u77f3\U0001f642";
+        check(utf16(utf8(mixed)) == mixed);
+        box.show(mixed, 5, true, false, false);
+        check(box.visible && box.text() == mixed && box.caret() == 4);
+        box.setCaret(3);
+        check(box.caret() == 2);
+        check(box.edit(112, false, false, clipboard) && box.text() == L"A\u77f3");
+        check(!box.character(0xd83d) && box.character(0xde42));
+        check(box.text() == mixed && box.caret() == 4);
+        check(!box.character(0xd83d) && !box.character(0xde42));
+        check(box.edit(67, false, false, clipboard) && box.text() == L"A\u77f3");
+        box.edit(21, true, false, clipboard);
+        check(box.character(L'B') && box.text() == L"AB");
+        check(!box.character(L'\n'));
+        box.edit(29, false, true, clipboard);
+        check(box.edit(52, false, true, clipboard) && box.text().empty() && clipboard == L"AB");
+        check(box.edit(50, false, true, clipboard) && box.text() == clipboard);
+        box.setCaret(-1);
+        check(!box.caret());
+        box.setCaret(1000);
+        check(box.caret() == 2);
+        box.show(L"", 3, true, true, false);
+        check(!box.character(L'c') && box.replace(L"1a234") && box.text() == L"123");
+        box.show(L"", 0, false, false, true);
+        check(box.character(L'\n'));
+        check(!box.character(0xd83d));
+        box.hide();
+        check(!box.visible);
+        box.show(L"x", 30, true, false, false);
+        check(!box.character(0xde42) && box.text() == L"x");
+    }
     void soundCatalog() {
         using namespace apk;
         struct Pack final : Source {
@@ -216,6 +252,7 @@ int main(int argc, char** argv) {
         }
         check(argc == 1);
         gameControls();
+        textBox();
         soundCatalog();
         // Large PROT_NONE reservations cost no backing memory. Splitting one with
         // MAP_FIXED must not free the adjacent reservations or lose protected data.
@@ -244,6 +281,10 @@ int main(int argc, char** argv) {
         {
             Archive source("nl-archive-test.zip");
             check(source.size("assets/a") == 3 && source.read("assets/a", 3) == Bytes{'a', 'b', 'c'});
+            auto copy = source.read("assets/a", 3);
+            copy[0]   = 'X';
+            check(source.read("assets/a", 3) == Bytes{'a', 'b', 'c'});
+            check(source.list("assets/") == std::vector<string>{"a"} && source.list("not/a/pack").empty());
             rejects([&] { source.read("assets/a", 2); });
             rejects([&] { source.read("missing", 10); });
             auto fs = memoryStorage(source);

@@ -2,6 +2,7 @@
 #include "apk.hpp"
 #include "storage.hpp"
 #include "input.hpp"
+#include "textbox.hpp"
 #include "mappings.hpp"
 #include "../cpu_api.hpp"
 #include <chrono>
@@ -126,6 +127,13 @@ namespace apk {
         std::vector<Addr> phdrs;
         Addr              iterateHeaders(bool startWalk);
         GameInput         controls;
+        TextBox           editor;
+        std::wstring      clipboard;
+        Addr              textChanged{}, returnPressed{}, textMirror{};
+        void              editing(bool visible);
+        void              publishText();
+        Addr              mirroredText();
+        static unsigned   keyCharacter(int code, unsigned meta);
         void              processInput(Addr handle);
         void              sendInput(Addr handle, Input event);
         Addr              inputMethod(Addr, const Method&, Addr);

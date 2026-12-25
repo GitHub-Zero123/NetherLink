@@ -8,6 +8,7 @@
 #include <format>
 #include <iostream>
 #include <set>
+#include <type_traits>
 
 namespace apk {
     namespace {
@@ -72,6 +73,32 @@ namespace apk {
         std::map<Addr, GLsync>                           syncs;
         std::map<GLuint, std::pair<Addr, size_t>>        readbacks;
         std::set<GLenum>                                 errors;
+        // GLES consumes these arrays synchronously. Reuse capacity across the
+        // large batches of short-lived uniforms and vertex uploads in menus.
+        std::vector<GLint>   ints;
+        std::vector<GLfloat> floats;
+        Bytes                staging;
+        template <class T>
+        std::span<T> scratch(size_t count) {
+            auto& buf = [&]() -> std::vector<T>& {
+                if constexpr (std::is_same_v<T, GLint>) return ints;
+                else if constexpr (std::is_same_v<T, GLfloat>) return floats;
+                else return staging;
+            }();
+            if (buf.size() < count) buf.resize(count);
+            return {buf.data(), count};
+        }
+        GLint getInt(GLenum key) const {
+            GLint value = 0;
+            gl.proc<decltype(&glGetIntegerv)>("glGetIntegerv")(key, &value);
+            return value;
+        }
+        std::span<uint8_t> bytes(Host& h, Addr address, Addr count) {
+            if (count > maxBuffer) throw std::runtime_error("GLES transfer limit");
+            auto temp = scratch<uint8_t>(count);
+            h.read(address, temp.data(), temp.size());
+            return temp;
+        }
         explicit Driver(const std::filesystem::path& path) : gl(path / "libGLESv2.dll"), egl(path / "libEGL.dll") {}
         ~Driver() {
             if (display) {
@@ -176,17 +203,7 @@ namespace apk {
             if (!id) id = h.cstring(data);
             return id;
         };
-        auto getInt = [&](GLenum key) {
-            GLint i = 0;
-            GL(glGetIntegerv)(key, &i);
-            return i;
-        };
-        auto bytes = [&](Addr addr, Addr size) {
-            if (size > maxBuffer) throw std::runtime_error("GLES transfer limit");
-            Bytes temp(size);
-            h.read(addr, temp.data(), temp.size());
-            return temp;
-        };
+
         if (n == "eglGetDisplay") {
             driver->display = EGL(eglGetDisplay)(EGL_DEFAULT_DISPLAY);
             return handle(driver->display);
@@ -270,7 +287,7 @@ namespace apk {
                 // Clear only the unused strips, preserving all guest GL state.
                 GLint      box[4]{};
                 GLboolean  mask[4]{};
-                const auto draw    = getInt(GL_DRAW_FRAMEBUFFER_BINDING);
+                const auto draw    = driver->getInt(GL_DRAW_FRAMEBUFFER_BINDING);
                 const auto scissor = GL(glIsEnabled)(GL_SCISSOR_TEST);
                 GL(glGetIntegerv)(GL_SCISSOR_BOX, box);
                 GL(glGetBooleanv)(GL_COLOR_WRITEMASK, mask);
@@ -294,7 +311,8 @@ namespace apk {
                 if (draw) GL(glBindFramebuffer)(GL_DRAW_FRAMEBUFFER, draw);
             }
             if (capture && (!finishSwap || swaps + 1 == finishSwap)) {
-                auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING), readBuffer = getInt(GL_READ_FRAMEBUFFER_BINDING);
+                auto buffer     = driver->getInt(GL_PIXEL_PACK_BUFFER_BINDING),
+                     readBuffer = driver->getInt(GL_READ_FRAMEBUFFER_BINDING);
                 if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
                 if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
                 if (!EGL(eglQuerySurface)(handles.at(a), handles.at(b), EGL_WIDTH, &capturedWidth)
@@ -378,13 +396,13 @@ namespace apk {
                 count = 4;
                 break;
             case GL_COMPRESSED_TEXTURE_FORMATS:
-                count = getInt(GL_NUM_COMPRESSED_TEXTURE_FORMATS);
+                count = driver->getInt(GL_NUM_COMPRESSED_TEXTURE_FORMATS);
                 break;
             case GL_SHADER_BINARY_FORMATS:
-                count = getInt(GL_NUM_SHADER_BINARY_FORMATS);
+                count = driver->getInt(GL_NUM_SHADER_BINARY_FORMATS);
                 break;
             case GL_PROGRAM_BINARY_FORMATS:
-                count = getInt(GL_NUM_PROGRAM_BINARY_FORMATS);
+                count = driver->getInt(GL_NUM_PROGRAM_BINARY_FORMATS);
                 break;
             }
             if (count < 0 || count > 4096) throw std::runtime_error("invalid GL query length");
@@ -412,7 +430,7 @@ namespace apk {
         if (n == "glViewport" || n == "glScissor") {
             auto set  = n == "glViewport" ? GL(glViewport) : GL(glScissor);
             int  left = int(A), bottom = int(B), w = int(C), ht = int(D);
-            if (layout.scaled() && w >= 0 && ht >= 0 && !getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
+            if (layout.scaled() && w >= 0 && ht >= 0 && !driver->getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
                 if (n == "glViewport") layout.viewport(left, bottom, w, ht);
                 int right = layout.glX(int64_t(left) + w), top = layout.glY(int64_t(bottom) + ht);
                 left   = layout.glX(left);
@@ -500,22 +518,13 @@ namespace apk {
             auto fmt = GLuint(x[6]), kind = GLuint(x[7]);
             auto ptr = h.get<Addr>(s.sp);
             if (fmt != GL_RGBA || kind != GL_UNSIGNED_BYTE || w > 8192 || height > 8192
-                || uint64_t(w) * height > 16 << 20 || getInt(GL_PIXEL_UNPACK_BUFFER_BINDING)
-                || getInt(GL_UNPACK_ROW_LENGTH) || getInt(GL_UNPACK_SKIP_ROWS) || getInt(GL_UNPACK_SKIP_PIXELS)
-                || getInt(GL_UNPACK_ALIGNMENT) > 4)
+                || uint64_t(w) * height > 16 << 20 || driver->getInt(GL_PIXEL_UNPACK_BUFFER_BINDING)
+                || driver->getInt(GL_UNPACK_ROW_LENGTH) || driver->getInt(GL_UNPACK_SKIP_ROWS)
+                || driver->getInt(GL_UNPACK_SKIP_PIXELS) || driver->getInt(GL_UNPACK_ALIGNMENT) > 4)
                 throw std::runtime_error("unsupported texture data layout");
-            auto data = full && !ptr ? Bytes{} : bytes(ptr, w * height * 4);
+            auto data = full && !ptr ? std::span<uint8_t>{} : driver->bytes(h, ptr, w * height * 4);
             if (full) GL(glTexImage2D)(A, B, C, w, height, int(x[5]), fmt, kind, data.empty() ? nullptr : data.data());
             else GL(glTexSubImage2D)(A, B, C, D, w, height, fmt, kind, data.data());
-            return 0;
-        }
-        if (n == "glBufferData" && b <= maxBuffer) {
-            auto buf = c ? bytes(c, b) : Bytes{};
-            GL(glBufferData)(A, b, c ? buf.data() : nullptr, D);
-            return 0;
-        }
-        if (n == "glBufferSubData" && b <= maxBuffer && c <= maxBuffer) {
-            GL(glBufferSubData)(A, b, c, bytes(d, c).data());
             return 0;
         }
         if (n == "glCheckFramebufferStatus") return GL(glCheckFramebufferStatus)(A);
@@ -553,7 +562,7 @@ namespace apk {
         }
         if (n == "glBlitFramebuffer") {
             auto left = GLint(x[4]), bottom = GLint(x[5]), right = GLint(x[6]), top = GLint(x[7]);
-            if (layout.scaled() && !getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
+            if (layout.scaled() && !driver->getInt(GL_DRAW_FRAMEBUFFER_BINDING)) {
                 left   = layout.glX(left);
                 right  = layout.glX(right);
                 bottom = layout.glY(bottom);
@@ -563,14 +572,14 @@ namespace apk {
             return 0;
         }
         // Pixel transfers use offsets into a bound PBO. Never pass a guest pointer to the driver.
-        if (n == "glReadPixels" && getInt(GL_PIXEL_PACK_BUFFER_BINDING) && x[4] == GL_RGBA && x[5] == GL_UNSIGNED_BYTE
-            && !x[6] && c <= 8192 && d <= 8192 && c * d <= 16 << 20) {
+        if (n == "glReadPixels" && driver->getInt(GL_PIXEL_PACK_BUFFER_BINDING) && x[4] == GL_RGBA
+            && x[5] == GL_UNSIGNED_BYTE && !x[6] && c <= 8192 && d <= 8192 && c * d <= 16 << 20) {
             GL(glReadPixels)(A, B, C, D, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             return 0;
         }
         if (n == "glMapBufferRange" && A == GL_PIXEL_PACK_BUFFER && D == GL_MAP_READ_BIT && c && c <= maxBuffer
             && b <= maxBuffer - c) {
-            auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING);
+            auto buffer = driver->getInt(GL_PIXEL_PACK_BUFFER_BINDING);
             if (!buffer) throw std::runtime_error("no pixel buffer bound");
             auto ptr = GL(glMapBufferRange)(A, b, c, D);
             if (!ptr) return 0;
@@ -657,10 +666,31 @@ namespace apk {
             h.write(x[6], label.c_str(), len + 1);
             return 0;
         }
-        if (b <= 4096) {
+        throw std::runtime_error("unsupported graphics import " + n);
+    }
+
+    bool Graphics::isStream(string_view name) {
+        return name == "glDrawElements" || name == "glDrawArrays" || name == "glVertexAttribPointer"
+            || name == "glBufferData" || name == "glBufferSubData" || name.starts_with("glUniformMatrix")
+            || (name.starts_with("glUniform") && (name.ends_with("fv") || name.ends_with("iv")));
+    }
+
+    Addr Graphics::stream(Host& h, const string& n, const uint64_t* x) {
+        Addr b = x[1], c = x[2], d = x[3];
+        auto A = GLuint(x[0]), B = GLuint(b), C = GLuint(c), D = GLuint(d);
+
+        if (n == "glBufferData" && b <= maxBuffer) {
+            GL(glBufferData)(A, b, c ? driver->bytes(h, c, b).data() : nullptr, D);
+            return 0;
+        }
+        if (n == "glBufferSubData" && b <= maxBuffer && c <= maxBuffer) {
+            GL(glBufferSubData)(A, b, c, driver->bytes(h, d, c).data());
+            return 0;
+        }
+        if (b <= 4096 && n.starts_with("glUniform")) {
             if (n.starts_with("glUniformMatrix")) {
                 auto matrix = [&](unsigned elements, auto set) {
-                    std::vector<GLfloat> values(b * elements);
+                    auto values = driver->scratch<GLfloat>(b * elements);
                     h.read(d, values.data(), values.size() * sizeof(GLfloat));
                     set(A, B, GLboolean(c), values.data());
                 };
@@ -678,7 +708,7 @@ namespace apk {
             }
 #define UNIFORM(fn, type, len)                                                                                         \
     if (n == #fn) {                                                                                                    \
-        std::vector<type> values(b * len);                                                                             \
+        auto values = driver->scratch<type>(b * len);                                                                  \
         h.read(c, values.data(), values.size() * 4);                                                                   \
         GL(fn)(A, B, values.data());                                                                                   \
         return 0;                                                                                                      \
@@ -694,10 +724,10 @@ namespace apk {
 #undef UNIFORM
         }
         if (n == "glVertexAttribPointer") {
-            auto key     = std::pair(GLuint(getInt(GL_VERTEX_ARRAY_BINDING)), A);
+            auto key     = std::pair(GLuint(driver->getInt(GL_VERTEX_ARRAY_BINDING)), A);
             auto stride  = GLsizei(x[4]);
             auto address = x[5];
-            if (getInt(GL_ARRAY_BUFFER_BINDING)) {
+            if (driver->getInt(GL_ARRAY_BUFFER_BINDING)) {
                 if (address > maxBuffer) throw std::runtime_error("vertex offset out of bounds");
                 if (auto old = driver->client.find(key); old != driver->client.end()) {
                     GL(glDeleteBuffers)(1, &old->second.buffer);
@@ -744,29 +774,31 @@ namespace apk {
             return 0;
         }
         if (n == "glDrawElements" || n == "glDrawArrays") {
-            auto vao  = GLuint(getInt(GL_VERTEX_ARRAY_BINDING));
-            auto prev = getInt(GL_ARRAY_BUFFER_BINDING);
-            for (auto& [key, array] : driver->client)
-                if (key.first == vao) {
-                    GLint enabled{};
-                    GL(glGetVertexAttribiv)(key.second, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
-                    if (!enabled) continue;
-                    if (!array.size) {
-                        GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
-                        driver->errors.insert(GL_INVALID_OPERATION);
-                        return 0;
+            if (!driver->client.empty()) {
+                auto vao  = GLuint(driver->getInt(GL_VERTEX_ARRAY_BINDING));
+                auto prev = driver->getInt(GL_ARRAY_BUFFER_BINDING);
+                for (auto& [key, array] : driver->client)
+                    if (key.first == vao) {
+                        GLint enabled{};
+                        GL(glGetVertexAttribiv)(key.second, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+                        if (!enabled) continue;
+                        if (!array.size) {
+                            GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                            driver->errors.insert(GL_INVALID_OPERATION);
+                            return 0;
+                        }
+                        GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
+                        GL(glBufferData)(
+                            GL_ARRAY_BUFFER,
+                            array.size,
+                            driver->bytes(h, array.source, array.size).data(),
+                            GL_STREAM_DRAW
+                        );
                     }
-                    GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
-                    GL(glBufferData)(
-                        GL_ARRAY_BUFFER,
-                        array.size,
-                        bytes(array.source, array.size).data(),
-                        GL_STREAM_DRAW
-                    );
-                }
-            GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+            }
             if (n == "glDrawElements") {
-                if (!getInt(GL_ELEMENT_ARRAY_BUFFER_BINDING) || d > maxBuffer)
+                if (!driver->getInt(GL_ELEMENT_ARRAY_BUFFER_BINDING) || d > maxBuffer)
                     throw std::runtime_error("no element buffer");
                 GL(glDrawElements)(A, B, C, reinterpret_cast<void*>(d));
             } else GL(glDrawArrays)(A, B, C);

@@ -21,7 +21,11 @@ namespace apk {
             bool     windowed = false,
             int      interval = -1
         );
-        // Only scalar, pointer-free calls are valid while the CPU is still in Run().
+        // Only use live GP registers and bounded reads of guest buffers in Run().
+        // Operations that change guest memory or need FP registers stay on dispatch().
+        static constexpr uint32_t streamBase = 512;
+        static bool               isStream(string_view name);
+        Addr                      stream(Host&, const string& name, const uint64_t* args);
         enum class Scalar : uint32_t { texture = 256, buffer, parameter, uniform, active, program, enable, disable };
         void                                scalar(Scalar op, const uint64_t* args);
         FrameMeter                          meter;

@@ -263,8 +263,7 @@ namespace apk {
                 {"getLogoStep", 3},
                 {"getPlatformDpi", 160},
                 {"getDensityDpi", 160},
-                {"getOrientation", 0},
-                {"getCaretPosition", 0}
+                {"getOrientation", 0}
             };
             static const std::map<string, Addr> memory{
                 {"getTotalMemory", 4096},
@@ -278,11 +277,63 @@ namespace apk {
                 return graphics ? graphics->layout.width : 1280;
             if (sig == "()I" && (n == "getDisplayHeight" || n == "getScreenHeight"))
                 return graphics ? graphics->layout.height : 720;
+            if (slot == 62 && n == "setTextBoxBackend" && sig == "(Ljava/lang/String;)V") {
+                auto value = argument(va);
+                editor.set(value ? utf16(strings.at(value)) : std::wstring{});
+                textMirror = 0;
+                return 0;
+            }
+            if (slot == 35 && n == "getTextBoxBackend" && sig == "()Ljava/lang/String;") return mirroredText();
+            if (slot == 62 && n == "setCaretPosition" && sig == "(I)V") {
+                editor.setCaret(int32_t(argument(va)));
+                return 0;
+            }
+            if (slot == 50 && n == "getCaretPosition" && sig == "()I") return editor.caret();
+            if (slot == 62 && n == "showKeyboard" && sig == "(Ljava/lang/String;IZZZI)V") {
+                auto args = arguments(va, 6);
+                editor.show(
+                    args[0] ? utf16(strings.at(args[0])) : std::wstring{},
+                    int32_t(args[1]),
+                    uint8_t(args[2]) != 0,
+                    uint8_t(args[3]) != 0,
+                    uint8_t(args[4]) != 0
+                );
+                textMirror = 0;
+                editing(true);
+                return 0;
+            }
+            if (slot == 62 && n == "hideKeyboard" && sig == "()V") {
+                editing(false);
+                return 0;
+            }
+            if (slot == 50 && n == "getKeyFromKeyCode" && sig == "(III)I") {
+                auto args = arguments(va, 2);
+                return keyCharacter(int(args[0]), unsigned(args[1]));
+            }
+            // The game owns a private clipboard, not ambient access to Windows clipboard data.
+            if (slot == 62 && n == "setClipboard" && sig == "(Ljava/lang/String;)V") {
+                auto value = argument(va);
+                clipboard  = value ? utf16(strings.at(value)) : std::wstring{};
+                return 0;
+            }
+            if (slot == 62 && n == "copyToClipboard" && sig == "([B)V") {
+                auto value = argument(va);
+                clipboard.clear();
+                if (value) {
+                    const auto& bytes = arrays.at(value);
+                    if (!bytes.empty()) clipboard = utf16({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+                }
+                return 0;
+            }
+            if (slot == 35 && n == "readFromClipboard" && sig == "()Ljava/lang/String;")
+                return makeString(utf8(clipboard));
             // No Android vibrator or media player on the desktop. These are
             // optional notifications, not failures of the input operation.
             if (slot == 62 && n == "vibrate" && sig == "(I)V") return 0;
-            if (slot == 62 && sig == "()V" && (n == "musicPause" || n == "musicResume" || n == "hideKeyboard"))
-                return 0;
+            if (slot == 62 && n == "startTextToSpeech" && sig == "(Ljava/lang/String;)V") return 0;
+            if (slot == 38 && n == "isTextToSpeechInProgress" && sig == "()Z") return 0;
+            if (slot == 38 && n == "isSharePlatformInstalled" && sig == "(Ljava/lang/String;)Z") return 0;
+            if (slot == 62 && sig == "()V" && (n == "musicPause" || n == "musicResume")) return 0;
             if (slot == 38 && sig == "()Z" && n == "hasHardwareKeyboard") return graphics && graphics->nativeWindow();
             if (slot == 56 && sig == "()F" && n == "getKeyboardHeight") {
                 state().v[0] = {};

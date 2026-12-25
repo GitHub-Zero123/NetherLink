@@ -9,7 +9,7 @@
 namespace apk {
     // Win32 owns the producer. Only the emulation thread may call guest JNI.
     struct Input {
-        enum Kind { key, move, button, wheel, release, resize, focus } kind;
+        enum Kind { key, move, button, wheel, release, resize, focus, character } kind;
         int   code{}, scan{};
         bool  down{}, relative{};
         float x{}, y{}, scroll{};

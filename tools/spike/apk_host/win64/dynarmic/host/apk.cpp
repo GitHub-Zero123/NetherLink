@@ -29,8 +29,9 @@ namespace apk {
         if (field<uint32_t>(tail, at + 4) || count != field<uint16_t>(tail, at + 8) || count == 0xffff
             || size > (64 << 20) || pos == UINT32_MAX)
             throw std::runtime_error("unsupported split or ZIP64 APK");
-        auto   directory = range(pos, size);
-        size_t cursor    = 0;
+        auto directory = range(pos, size);
+        entries.reserve(count);
+        size_t cursor = 0;
         for (unsigned i = 0; i < count; ++i) {
             View head = slice(directory, cursor, 46);
             if (field<uint32_t>(head, 0) != 0x02014b50 || (field<uint16_t>(head, 8) & 1))
@@ -48,13 +49,19 @@ namespace apk {
             cursor += 46 + name.size() + field<uint16_t>(head, 30) + field<uint16_t>(head, 32);
             if (cursor > directory.size()) throw std::runtime_error("truncated ZIP directory");
         }
+        paths.reserve(entries.size());
+        for (const auto& [name, entry] : entries)
+            if (!name.ends_with('/')) paths.push_back(name);
+        std::sort(paths.begin(), paths.end());
     }
 
     Bytes Archive::read(const string& key, size_t limit) {
         auto found = entries.find(key);
         if (found == entries.end()) throw std::runtime_error("missing APK entry: " + key);
-        auto e = found->second;
+        const auto& e = found->second;
         if (e.size > limit || e.packed > imageLimit) throw std::runtime_error("oversized APK entry");
+        auto& cached = cache[e.offset % cache.size()];
+        if (cached.entry == &e) return cached.bytes;
         auto hdr = range(e.offset, 30);
         if (field<uint32_t>(hdr, 0) != 0x04034b50 || field<uint16_t>(hdr, 8) != e.method)
             throw std::runtime_error("invalid local ZIP header");
@@ -66,13 +73,19 @@ namespace apk {
             raw.swap(inflated);
         } else if (e.method || e.size != e.packed) throw std::runtime_error("unsupported ZIP compression");
         if (nl_crc(raw.data(), e.size) != e.crc) throw std::runtime_error("APK CRC mismatch: " + key);
+        // Verify before caching. Callers receive a copy, not a mutable shared stream.
+        if (e.size <= 64 * 1024 && key.starts_with("assets/")) {
+            cached.bytes = Bytes(raw);
+            cached.entry = &e;
+        }
         return raw;
     }
     std::vector<string> Archive::list(string_view prefix) const {
         std::vector<string> names;
-        for (const auto& [name, _] : entries)
-            if (name.starts_with(prefix) && !name.ends_with('/')) names.push_back(name.substr(prefix.size()));
-        std::sort(names.begin(), names.end());
+        for (auto it = std::lower_bound(paths.begin(), paths.end(), prefix);
+             it != paths.end() && it->starts_with(prefix);
+             ++it)
+            names.emplace_back(it->substr(prefix.size()));
         return names;
     }
 } // namespace apk

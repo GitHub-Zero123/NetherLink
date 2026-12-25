@@ -151,15 +151,18 @@ namespace apk {
             if (b != config || ids.at(c).name != "fontScale") break;
             state().v[0][0] = 0x3f800000;
             return 0;
+        case 163: {
+            if (c > 1u << 20) throw std::runtime_error("oversized UTF-16 string");
+            std::wstring value(size_t(c), L'\0');
+            if (c) read(b, value.data(), c * 2);
+            return makeString(utf8(value));
+        }
         case 164:
         case 165: {
-            auto& val = strings.at(b);
-            if (!std::all_of(val.begin(), val.end(), [](uint8_t ch) { return ch < 128; }))
-                throw std::runtime_error("unsupported non-ASCII UTF16 conversion");
-            if (slot == 164) return val.size();
+            auto wide = utf16(strings.at(b));
+            if (slot == 164) return wide.size();
             if (c) put<uint8_t>(c, 1);
-            std::u16string wide(val.begin(), val.end());
-            auto           ptr = alloc(2 * (wide.size() + 1));
+            auto ptr = alloc(2 * (wide.size() + 1));
             write(ptr, wide.c_str(), 2 * (wide.size() + 1));
             return ptr;
         }
@@ -167,6 +170,8 @@ namespace apk {
             return 0;
         case 167:
             return b ? makeString(text(b)) : 0;
+        case 168:
+            return strings.at(b).size();
         case 169:
             if (c) put<uint8_t>(c, 1);
             return cstring(strings.at(b));
@@ -205,6 +210,14 @@ namespace apk {
             auto fn     = exports.at("Java_com_mojang_minecraftpe_MainActivity_" + method);
             auto result = call(fn, {env, activity});
             std::cout << method << "=" << strings.at(result) << std::endl;
+        }
+        if (probing) {
+            if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeSetTextboxText");
+                it != exports.end())
+                textChanged = it->second;
+            if (auto it = exports.find("Java_com_mojang_minecraftpe_MainActivity_nativeReturnKeyPressed");
+                it != exports.end())
+                returnPressed = it->second;
         }
         if (initActivity || probing) {
             auto fn     = exports.at("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode");

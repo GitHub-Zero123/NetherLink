@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -32,10 +33,18 @@ namespace apk {
             uint32_t size, packed, offset, crc;
             uint16_t method;
         };
-        std::ifstream                     file;
-        uint64_t                          length;
+        std::ifstream file;
+        uint64_t      length;
+        // Keys and entries are immutable once the central directory is parsed.
         std::unordered_map<string, Entry> entries;
-        Bytes                             range(uint64_t pos, size_t size);
+        std::vector<string_view>          paths;
+        // Direct-mapped and bounded: at most 257 small assets, never entire DSOs.
+        struct Cached {
+            const Entry* entry{};
+            Bytes        bytes;
+        };
+        std::array<Cached, 257> cache{};
+        Bytes                   range(uint64_t pos, size_t size);
 
     public:
         explicit Archive(const std::filesystem::path&);

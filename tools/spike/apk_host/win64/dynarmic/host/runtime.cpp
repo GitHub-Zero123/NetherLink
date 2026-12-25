@@ -195,7 +195,9 @@ namespace apk {
         try {
             if (code >= uint32_t(GLScalar::texture)) {
                 if (!host.graphics) return Result::defer;
-                host.graphics->scalar(GLScalar(code), args);
+                if (code >= Graphics::streamBase)
+                    *out = host.graphics->stream(host, host.names.at(code - Graphics::streamBase), args);
+                else host.graphics->scalar(GLScalar(code), args);
                 return Result::handled;
             }
             const auto op = Native(code);
@@ -286,6 +288,7 @@ namespace apk {
             slots[names.size()].reserved = uint32_t(i->second);
         if (auto gl = graphicsImports.find(name); gl != graphicsImports.end())
             slots[names.size()].reserved = uint32_t(gl->second);
+        else if (Graphics::isStream(name)) slots[names.size()].reserved = Graphics::streamBase + uint32_t(names.size());
         names.push_back(name);
         trapsByName.emplace(name, addr);
         // Constant offline profiler results fit in a MOVZ + RET. Leave the

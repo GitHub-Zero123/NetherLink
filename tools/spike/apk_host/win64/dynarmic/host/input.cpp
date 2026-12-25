@@ -10,17 +10,33 @@ namespace apk {
         constexpr auto     keyEvent     = "android/view/KeyEvent";
         constexpr auto     motionEvent  = "android/view/MotionEvent";
         constexpr unsigned keyboard = 0x101, mouse = 0x2002, relativeMouse = 0x20004;
-        unsigned           character(int code, unsigned meta) {
-            if (code >= 29 && code <= 54) return (meta & 1 ? 'A' : 'a') + code - 29;
-            if (code >= 7 && code <= 16) return '0' + code - 7;
-            if (code == 62) return ' ';
-            if (code == 66) return '\n';
-            if (code == 76) return '/';
-            return 0;
-        }
     } // namespace
+    unsigned Host::keyCharacter(int code, unsigned meta) {
+        if (code >= 29 && code <= 54) return (meta & 1 ? 'A' : 'a') + code - 29;
+        if (code >= 7 && code <= 16) return '0' + code - 7;
+        if (code == 62) return ' ';
+        if (code == 66) return '\n';
+        if (code == 76) return '/';
+        return 0;
+    }
+
+    Addr Host::mirroredText() {
+        if (!textMirror) textMirror = makeString(utf8(editor.text()));
+        return textMirror;
+    }
+
+    void Host::editing(bool visible) {
+        if (visible) setGameplay(false);
+        else editor.hide();
+        if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->textInput(visible);
+    }
+    void Host::publishText() {
+        textMirror = 0;
+        if (textChanged) call(textChanged, {env, activity, mirroredText()});
+    }
 
     void Host::setGameplay(bool active) {
+        if (active && editor.visible) editing(false);
         if (controls.inGame == active) return;
         controls.inGame = active;
         if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->gameplay(active);
@@ -42,7 +58,7 @@ namespace apk {
             if (name == "getKeyCode") return e.code;
             if (name == "getScanCode") return e.scan;
             if (name == "getRepeatCount") return 0;
-            if (name == "getUnicodeChar") return character(e.code, controls.meta);
+            if (name == "getUnicodeChar") return keyCharacter(e.code, controls.meta);
         } else {
             if (name == "getPointerCount") return 1;
             if (name == "getToolType") return 3; // TOOL_TYPE_MOUSE
@@ -81,7 +97,12 @@ namespace apk {
 
     void Host::sendInput(Addr handle, Input event) {
         auto entry = [&](const char* name, const char* sig) { return natives.at({gameActivity, name, sig}); };
+        if (event.kind == Input::character) {
+            if (editor.visible && editor.character(wchar_t(event.code))) publishText();
+            return;
+        }
         if (event.kind == Input::release) {
+            editor.cancelComposition();
             while (!controls.keys.empty()) {
                 auto [code, press] = *controls.keys.begin();
                 sendInput(handle, {Input::key, code, press.scan, false});
@@ -111,6 +132,23 @@ namespace apk {
             );
             std::cout << "surface resized " << event.code << "x" << event.scan << std::endl;
             return;
+        }
+        if (event.kind == Input::key && event.down && editor.visible) {
+            // WM_CHAR supplies the committed character (including IME results).
+            // Do not also send its physical key through the Android text path.
+            int  k     = event.code;
+            bool shift = controls.meta & 1, ctrl = controls.meta & 0x1000;
+            if (k == 66 && returnPressed) {
+                if (shift && editor.multiline) {
+                    if (editor.character(L'\n')) publishText();
+                } else call(returnPressed, {env, activity});
+                return;
+            }
+            if (k == 67 || k == 112 || k == 21 || k == 22 || k == 122 || k == 123 || (k >= 29 && k <= 54)
+                || (k >= 7 && k <= 16) || k == 62 || k == 55 || k == 56 || (k >= 68 && k <= 76)) {
+                if (editor.edit(k, shift, ctrl, clipboard)) publishText();
+                return;
+            }
         }
         controls.when    = now / 1000000;
         controls.current = event;
