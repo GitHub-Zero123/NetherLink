@@ -27,6 +27,9 @@ namespace nldyn {
     extern "C" {
     NL_DYN Cpu* nl_dyn_create(guest::Bridge*, uint64_t, const wchar_t*) noexcept;
     NL_DYN void nl_dyn_set_fast_call(Cpu*, void*, FastCall);
+    // Per-slot diagnostics default to on for existing bridge clients.
+    // Set on the owner between runs; aggregate JIT statistics are independent.
+    NL_DYN void nl_dyn_count_imports(Cpu*, bool);
     NL_DYN void nl_dyn_realtime(Cpu*);
     // Borrowed second lane; destroyed with its owner. Create and mutate maps/code
     // only at a rendezvous. Use a distinct State and callback context per lane.

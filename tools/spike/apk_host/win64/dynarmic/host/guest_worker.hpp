@@ -11,7 +11,7 @@ namespace apk {
         enum class Phase { idle, run, quit };
         std::atomic<Phase> phase{Phase::idle};
         nldyn::State*      state{};
-        uint64_t           remaining{};
+        uint64_t           remaining{}, withheld{};
         bool               switched{};
         bool               allowEarlyReturn = true;
         int                event{};

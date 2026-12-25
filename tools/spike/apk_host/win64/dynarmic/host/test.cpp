@@ -1,4 +1,5 @@
 #include "storage.hpp"
+#include "program_cache.hpp"
 #include "silent_packs.hpp"
 #include "mappings.hpp"
 #include "window.hpp"
@@ -13,6 +14,34 @@ namespace {
         if (!valid) throw std::runtime_error("native APK host regression");
     }
 
+    void programCache() {
+        using namespace apk;
+        const std::filesystem::path path = "nl-program-test.bin";
+        const string                key("a\0b", 3);
+        ProgramCache                cache;
+        Bytes                       data{1, 2, 0, 4}, out(4, 0);
+        cache.put(key, data);
+        check(!cache.get("a", out.data(), out.size()));
+        check(cache.get(key, nullptr, 0) == 4);
+        check(cache.get(key, out.data(), 3) == 4 && out[0] == 0);
+        check(cache.get(key, out.data(), 4) == 4 && data == out);
+        check(cache.save(path));
+        cache.put(key, Bytes{4, 3, 2, 1});
+        check(cache.save(path));
+        ProgramCache warm;
+        check(warm.load(path) && !warm.writes);
+        check(warm.get(key, out.data(), 4) == 4 && out.front() == 4 && out.back() == 1);
+        // An incomplete or modified record must never reach the driver.
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(-1, std::ios::end).put(9);
+        f.close();
+        ProgramCache broken;
+        check(!broken.load(path) && !broken.get(key, out.data(), 4));
+        std::ofstream(path, std::ios::binary) << "bad";
+        check(!broken.load(path));
+        for (size_t i = 0; i < ProgramCache::maxEntries + 1; ++i) broken.put(std::to_string(i), data);
+        check(!broken.get("0", nullptr, 0) && broken.get("1", nullptr, 0) == 4);
+    }
     void textBox() {
         using namespace apk;
         TextBox            box;
@@ -251,6 +280,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 1);
+        programCache();
         gameControls();
         textBox();
         soundCatalog();

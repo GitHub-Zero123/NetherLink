@@ -60,13 +60,14 @@ namespace apk {
                 else extra.erase(index);
             }
         };
-        bool        dualRequested{};
-        std::mutex  callbackMutex;
-        size_t      pairedThread{};
-        void        enableWorker();
-        void        dispatchTrap();
-        size_t      partner() const;
-        int         runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched);
+        bool                         dualRequested{};
+        std::mutex                   callbackMutex, heapMutex;
+        std::unique_lock<std::mutex> lockWhilePaired(std::mutex& mutex);
+        size_t                       pairedThread{};
+        void                         enableWorker();
+        void                         dispatchTrap();
+        size_t                       partner() const;
+        int                          runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched);
         nldyn::Cpu* activeCpu() const { return pairedThread && worker->executingHere() ? worker->cpu : cpu.get(); }
         static nldyn::FastResult workerImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         nldyn::FastResult        invokeFast(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
@@ -182,6 +183,7 @@ namespace apk {
         void              spawn(Addr pc, Addr arg);
         bool              lock(Addr id, bool queue = false);
         void              notifyCondition(Addr key, bool all);
+        void              wake(Thread& t);
         void              unlock(Addr id, size_t owner);
         bool              postSemaphore(Addr id);
         void              schedule();

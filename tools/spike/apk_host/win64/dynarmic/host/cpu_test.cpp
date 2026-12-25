@@ -387,6 +387,7 @@ namespace {
         Clock::duration overlap{};
         uint64_t        expectedCalls = 0;
         for (unsigned i = 0; i < 512; ++i) {
+            if (i == 128 || i == 384) nl_dyn_count_imports(root, i == 384);
             bg.action = i % 3 == 0 ? FastResult::defer : i % 3 == 1 ? FastResult::reschedule : FastResult::handled;
             State first{}, second{};
             first.pc        = code;
@@ -402,7 +403,7 @@ namespace {
             check(b == (i % 3 == 0 ? 1 : i % 3 == 1 ? rescheduleEvent : 2));
             check(second.x[0] == i + (i % 3 == 0 ? 0 : bg.tag));
             check(second.pc == (i % 3 == 2 ? code + 8 : code + 4));
-            expectedCalls += i % 3 == 0 ? 1 : 2;
+            if (i < 128 || i >= 384) expectedCalls += i % 3 == 0 ? 1 : 2;
             check(t.slots[0].calls == expectedCalls);
         }
     }
@@ -453,9 +454,19 @@ namespace {
         state.x[0]      = iterations;
         state.pc        = code;
         uint64_t budget = 4 * iterations;
-        int      event  = 0;
+        // Force a request to win the race with Run. The retry may consume
+        // a short quantum only; the rest stays available at the next turn.
+        nl_dyn_slice_yield(cpu, true);
+        worker.start(state, budget, true);
+        auto stamp = Clock::now();
+        check(worker.finish(budget, stamp, stamp, overlap, true) == 0);
+        check(budget == 4 * iterations && state.x[0] == iterations);
+        worker.start(state, budget, false);
+        check(worker.finish(budget, stamp, stamp, overlap, true) == 0);
+        check(budget == 4 * iterations - 32000 && state.x[0] == iterations - 16000);
+        int event = 0;
         for (unsigned round = 0; round < 128 && !event; ++round) {
-            worker.start(state, budget, !round);
+            worker.start(state, budget, false);
             auto now = Clock::now();
             event    = worker.finish(budget, now, now, overlap, true);
         }

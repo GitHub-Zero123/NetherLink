@@ -119,6 +119,9 @@ namespace apk {
       source(apk),
       caching(cache != nullptr) {
         if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        // The native host never reads per-import counts. Keeping the slot
+        // table read-only avoids bouncing its cache lines between JIT lanes.
+        nl_dyn_count_imports(cpu.get(), false);
         nl_dyn_set_fast_call(cpu.get(), this, fastImport);
         using namespace std::chrono;
         start    = gameTime.read();
@@ -275,6 +278,19 @@ namespace apk {
         }
         return nldyn::FastResult::handled;
     }
+    std::unique_lock<std::mutex> Host::lockWhilePaired(std::mutex& mutex) {
+        // Only the foreground submits work. After observing idle (acquire),
+        // no new callback can start until it submits the next slice.
+        if (!pairedThread || !worker->busy()) return {};
+        std::unique_lock lock(mutex, std::defer_lock);
+        for (int i = 0; i < 16; ++i) {
+            if (lock.try_lock()) return lock;
+            YieldProcessor();
+        }
+        lock.lock();
+        return lock;
+    }
+
     nldyn::FastResult Host::invokeShared(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         using Result    = nldyn::FastResult;
         auto&      host = *this;
@@ -285,16 +301,37 @@ namespace apk {
                 // EGL is foreground-only. Vertex setup needs the allocation
                 // index; other draws use only this lane's registers and TLB.
                 if (code >= Graphics::streamBase) {
-                    const auto&      name = host.names.at(code - Graphics::streamBase);
-                    std::unique_lock lock(callbackMutex, std::defer_lock);
-                    if (pairedThread && name == "glVertexAttribPointer") lock.lock();
+                    const auto&                  name = host.names.at(code - Graphics::streamBase);
+                    std::unique_lock<std::mutex> lock;
+                    if (name == "glVertexAttribPointer") lock = lockWhilePaired(heapMutex);
                     *out = host.graphics->stream(host, name, args);
                 } else host.graphics->scalar(GLScalar(code), args);
                 return Result::handled;
             }
-            std::unique_lock lock(callbackMutex, std::defer_lock);
-            if (pairedThread) lock.lock();
             const auto op = Native(code);
+            // Mappings stay frozen during Run. No fast callback needs both
+            // the allocator index and scheduler state; new operations default
+            // to serialized dispatch unless explicitly classified here.
+            std::unique_lock<std::mutex> lock;
+            switch (op) {
+            case Native::allocate:
+            case Native::duplicateString:
+            case Native::release:
+                lock = lockWhilePaired(heapMutex);
+                break;
+            case Native::findChar:
+            case Native::getEnv:
+            case Native::jniZero:
+            case Native::jniIdentity:
+            case Native::timeOfDay:
+            case Native::clock:
+            case Native::profiler:
+            case Native::disconnected:
+                break;
+            default:
+                lock = lockWhilePaired(callbackMutex);
+                break;
+            }
             switch (op) {
             case Native::lock:
             case Native::tryLock:
@@ -329,6 +366,7 @@ namespace apk {
             }
             case Native::semPost:
                 if (!host.postSemaphore(a)) return Result::defer;
+                if (host.yield) return Result::reschedule;
                 break;
             case Native::getEnv:
                 if (a != host.vm || args[1] < 0x1000000 || args[1] > heapBase - sizeof(Addr)) return Result::defer;
@@ -448,18 +486,21 @@ namespace apk {
     }
 
     bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
+    void Host::wake(Thread& t) {
+        t.wait = Thread::ready;
+        // Re-enter schedule() promptly when a blocked game thread wakes, or
+        // a solo foreground slice can now be paired with a ready worker.
+        if (&t == &threads[0] || (worker && !pairedThread && (current == 1 || &t == &threads[1]))) yield = true;
+    }
     void Host::unlock(Addr id, size_t owner) {
-        if (auto wake = locks.release(id, unsigned(owner))) {
-            threads[*wake].wait = Thread::ready;
-            if (!*wake) yield = true;
-        }
+        if (auto waiter = locks.release(id, unsigned(owner))) wake(threads[*waiter]);
     }
     bool Host::postSemaphore(Addr id) {
         auto it = semaphores.find(id);
         if (it == semaphores.end()) return false;
         for (auto& t : threads)
             if (t.wait == Thread::semaphore && t.key == id) {
-                t.wait = Thread::ready;
+                wake(t);
                 return true;
             }
         if (it->second == INT32_MAX) return false;
@@ -469,9 +510,8 @@ namespace apk {
     void Host::notifyCondition(Addr key, bool all) {
         for (auto& t : threads)
             if (t.wait == Thread::condition && t.key == key) {
-                t.wait     = Thread::ready;
                 t.deadline = 0;
-                if (&t == &threads[0]) yield = true;
+                wake(t);
                 if (!all) break;
             }
     }
@@ -617,7 +657,10 @@ namespace apk {
             // Use idle foreground time up to a full slice, but request a
             // yield at the next safe block edge whenever the foreground stops.
             uint64_t workerBudget = 500000;
-            uint64_t budget       = current > 1 && ticks >= 180 ? 8000000 : 500000;
+            uint64_t budget       = 500000;
+            // If a worker is running alone, revisit foreground deadlines
+            // promptly in play. Preserve long bulk-load slices at startup.
+            if (current > 1 && ticks >= 180) budget = worker ? 120000 : 8000000;
             gameTime.slice();
             yield         = false;
             bool switched = true;

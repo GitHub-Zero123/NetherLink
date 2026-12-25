@@ -296,7 +296,7 @@ namespace nldyn {
     struct Cpu final : A64::UserCallbacks {
         std::shared_ptr<AddressSpace> space;
         Memory                        mem;
-        bool                          secondary{}, running{};
+        bool                          secondary{}, running{}, countImports{true};
         uint64_t                      tls{}, remaining{}, elapsed{};
         guest::Bridge&                bridge;
         using Clock = std::chrono::steady_clock;
@@ -321,6 +321,7 @@ namespace nldyn {
           bridge(imports),
           stop(stopPc) {
             if (parent) {
+                countImports = parent->countImports;
                 cache        = parent->cache;
                 counterStart = parent->counterStart;
                 counterBase  = parent->counterBase;
@@ -532,8 +533,10 @@ namespace nldyn {
                 jit->HaltExecution();
                 return;
             }
-            if (secondary || peer) std::atomic_ref<uint64_t>(slot.calls).fetch_add(1, std::memory_order_relaxed);
-            else ++slot.calls;
+            if (countImports) {
+                if (secondary || peer) std::atomic_ref<uint64_t>(slot.calls).fetch_add(1, std::memory_order_relaxed);
+                else ++slot.calls;
+            }
             jit->SetRegister(0, result);
         }
 
@@ -614,6 +617,10 @@ namespace nldyn {
             cpu->peer->counterStart = cpu->counterStart;
             cpu->peer->counterBase  = cpu->counterBase;
         }
+    }
+    void nl_dyn_count_imports(Cpu* cpu, bool enabled) {
+        cpu->countImports = enabled;
+        if (cpu->peer) cpu->peer->countImports = enabled;
     }
     void nl_dyn_set_fast_call(Cpu* cpu, void* context, FastCall call) {
         cpu->fastContext = context;

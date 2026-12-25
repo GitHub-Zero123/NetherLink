@@ -65,7 +65,7 @@ get_filename_component(REPO "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUT
 add_library(apk_inflate STATIC host/apk_inflate.c)
 target_include_directories(apk_inflate PRIVATE "${REPO}/third_party/freetype/src/gzip")
 target_compile_features(apk_inflate PRIVATE c_std_11)
-add_library(apk_files STATIC host/apk.cpp host/memory.cpp)
+add_library(apk_files STATIC host/apk.cpp host/memory.cpp host/program_cache.cpp)
 target_compile_features(apk_files PUBLIC cxx_std_20)
 target_compile_options(apk_files PRIVATE /W4 /EHsc)
 target_link_libraries(apk_files PRIVATE apk_inflate)
@@ -123,6 +123,8 @@ set_property(SOURCE ${host_sources} host/apk.cpp host/memory.cpp host/test.cpp A
     "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/storage.hpp")
 set_property(SOURCE ${host_sources} host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/textbox.hpp")
+set_property(SOURCE host/program_cache.cpp host/graphics.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/program_cache.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp")
 set_property(SOURCE host/main.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/silent_packs.hpp")
 set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"

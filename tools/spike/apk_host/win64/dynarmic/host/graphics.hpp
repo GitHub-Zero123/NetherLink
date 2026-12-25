@@ -19,10 +19,11 @@ namespace apk {
     public:
         explicit Graphics(
             const std::filesystem::path&,
-            bool     capture  = false,
-            unsigned samples  = 0,
-            bool     windowed = false,
-            int      interval = -1
+            bool           capture  = false,
+            unsigned       samples  = 0,
+            bool           windowed = false,
+            int            interval = -1,
+            const wchar_t* cache    = nullptr
         );
         // Only use live GP registers and bounded reads of guest buffers in Run().
         // Operations that change guest memory or need FP registers stay on dispatch().

@@ -17,9 +17,13 @@ namespace apk {
     }
 
     void GuestWorker::start(nldyn::State& regs, uint64_t budget, bool reset) {
-        state     = &regs;
-        remaining = budget;
-        switched  = reset;
+        state = &regs;
+        // A wakeup which lost the race gets one non-preemptible retry,
+        // not the entire remaining slice. Carry unissued cycles forward.
+        constexpr uint64_t retryLimit = 32000;
+        remaining                     = allowEarlyReturn ? budget : std::min(budget, retryLimit);
+        withheld                      = budget - remaining;
+        switched                      = reset;
         phase.store(Phase::run, std::memory_order_release);
         phase.notify_one();
     }
@@ -40,9 +44,10 @@ namespace apk {
         // A late request can land after Run exchanged its halt bits. Do not
         // let it leak into the next job or clear any other halt reason.
         if (requested) nldyn::nl_dyn_slice_yield(cpu, false);
-        // If the wakeup raced submission, guarantee a full turn next time.
-        allowEarlyReturn  = !requested || remaining < budget;
-        budget            = remaining;
+        const auto unused = remaining + withheld;
+        // Even a yield posted before Run starts must count as a missed turn.
+        allowEarlyReturn  = !rendezvous || event != 0 || unused < budget;
+        budget            = unused;
         overlap          += std::max(Clock::duration::zero(), std::min(ended, mainEnd) - std::max(began, mainStart));
         return event;
     }

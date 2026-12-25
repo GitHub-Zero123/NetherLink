@@ -1,8 +1,11 @@
 #include "graphics.hpp"
+#include "program_cache.hpp"
 #include "runtime.hpp"
 #include "window.hpp"
 #include <windows.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <mutex>
 #include <GLES3/gl3.h>
 #include <bit>
 #include <format>
@@ -55,6 +58,55 @@ namespace apk {
     } // namespace
 
     struct Graphics::Driver {
+        // EGL_ANDROID_blob_cache has no user-data argument. Only one display
+        // may own the callback slot. EGL can call it on compiler threads.
+        inline static std::mutex    blobMutex;
+        inline static ProgramCache* activeCache{};
+        ProgramCache                blobs;
+        std::filesystem::path       blobFile;
+        bool                        registered{};
+        static EGLsizeiANDROID getBlob(const void* key, EGLsizeiANDROID k, void* value, EGLsizeiANDROID n) noexcept {
+            if (!key || k <= 0 || size_t(k) > ProgramCache::maxKey || n < 0) return 0;
+            try {
+                std::lock_guard lock(blobMutex);
+                if (activeCache)
+                    return EGLsizeiANDROID(
+                        activeCache->get({static_cast<const char*>(key), size_t(k)}, value, size_t(n))
+                    );
+            } catch (...) {}
+            return 0;
+        }
+        static void setBlob(const void* key, EGLsizeiANDROID k, const void* value, EGLsizeiANDROID n) noexcept {
+            if (!key || !value || k <= 0 || size_t(k) > ProgramCache::maxKey || n <= 0
+                || size_t(n) > ProgramCache::maxValue)
+                return;
+            try {
+                std::lock_guard lock(blobMutex);
+                if (activeCache)
+                    activeCache->put(
+                        {static_cast<const char*>(key), size_t(k)},
+                        {static_cast<const uint8_t*>(value), size_t(n)}
+                    );
+            } catch (...) {}
+        }
+        void registerCache() {
+            if (registered || blobFile.empty()) return;
+            auto extensions = egl.proc<decltype(&eglQueryString)>("eglQueryString")(display, EGL_EXTENSIONS);
+            if (!extensions || (" " + string(extensions) + " ").find(" EGL_ANDROID_blob_cache ") == string::npos)
+                return;
+            auto install = reinterpret_cast<PFNEGLSETBLOBCACHEFUNCSANDROIDPROC>(
+                egl.proc<decltype(&eglGetProcAddress)>("eglGetProcAddress")("eglSetBlobCacheFuncsANDROID")
+            );
+            if (!install) return;
+            blobs.load(blobFile);
+            {
+                std::lock_guard lock(blobMutex);
+                if (activeCache) return;
+                activeCache = &blobs;
+                registered  = true;
+            }
+            install(display, setBlob, getBlob);
+        }
         Module                        gl, egl;
         std::unique_ptr<Window>       window;
         int                           forcedInterval = -1, requestedInterval = 1;
@@ -106,14 +158,31 @@ namespace apk {
                 egl.proc<decltype(&eglMakeCurrent)>("eglMakeCurrent")(display, nullptr, nullptr, nullptr);
                 egl.proc<decltype(&eglTerminate)>("eglTerminate")(display);
             }
+            if (registered) {
+                {
+                    std::lock_guard lock(blobMutex);
+                    activeCache = nullptr;
+                }
+                const bool saved = blobs.save(blobFile);
+                std::cout << "angle_hits=" << blobs.hits << " misses=" << blobs.misses << " writes=" << blobs.writes
+                          << " cache_ok=" << saved << std::endl;
+            }
         }
     };
 
-    Graphics::Graphics(const std::filesystem::path& path, bool save, unsigned samples, bool windowed, int interval)
+    Graphics::Graphics(
+        const std::filesystem::path& path,
+        bool                         save,
+        unsigned                     samples,
+        bool                         windowed,
+        int                          interval,
+        const wchar_t*               cache
+    )
     : driver(std::make_unique<Driver>(path)),
       meter(samples),
       capture(save) {
         driver->forcedInterval = interval;
+        if (cache) driver->blobFile = std::filesystem::path(cache) / "angle-v1.bin";
         if (windowed) driver->window = std::make_unique<Window>();
     }
     Window* Graphics::nativeWindow() const { return driver->window.get(); }
@@ -237,6 +306,7 @@ namespace apk {
         if (n == "eglInitialize") {
             int  major = 0, minor = 0;
             auto ok = EGL(eglInitialize)(handles.at(a), &major, &minor);
+            if (ok && handles.at(a) == driver->display) driver->registerCache();
             if (b) h.put(b, major);
             if (c) h.put(c, minor);
             return ok;

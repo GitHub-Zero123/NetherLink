@@ -154,7 +154,7 @@ int wmain(int argc, wchar_t** argv) {
         apk::Host        host(source, cache, dual);
         auto graphics = angle.empty()
                           ? nullptr
-                          : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval);
+                          : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval, cache);
         if (graphics) preferPerformanceCores();
         if (profile == L"engine") host.engine(activity, graphics.get(), ticks, goal);
         else {
