@@ -108,7 +108,7 @@ claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/
 | `read` | 状态、日志、截图、控件、存档列表 | 开 |
 | `control` | 启动、停止、重载、点击和输入 | 开 |
 | `exec` | 在游戏里执行任意 Python、运行测试 | 关 |
-| `sync` | 把 Mod 推送到手机。推送整个 Mod 会**替换**该存档启用的包 | 关 |
+| `sync` | 把 Mod 推送到手机。推送整个 Mod 会**替换**该存档启用的包 | 开 |
 | `worlds` | 新建、删除存档，清空存档数据 | 关 |
 
 拿到令牌的人就有这里开放的全部权限，怀疑泄露时立即换令牌。Agent 看不到配对码，配对只能在后台完成。

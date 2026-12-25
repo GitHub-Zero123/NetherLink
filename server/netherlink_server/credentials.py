@@ -79,7 +79,7 @@ class Store:
         with self._locked():
             if self.path.exists():
                 return False
-            self._write(Credentials(new_token(), ("read", "control"), "admin", new_password()))
+            self._write(Credentials(new_token(), ("read", "control", "sync"), "admin", new_password()))
             return True
 
     def change(self, **values: object) -> Credentials:

@@ -9,7 +9,7 @@ def test_first_start_makes_up_credentials(tmp_path):
     store = Store(tmp_path)
     assert store.create() and not store.create()
     first = store.get()
-    assert len(first.mcp_token) == 64 and first.mcp_allow == ("read", "control")
+    assert len(first.mcp_token) == 64 and first.mcp_allow == ("read", "control", "sync")
     assert store.change(console_user="me").mcp_token == first.mcp_token
     for bad in ({"mcp_token": "short"}, {"mcp_token": "x" * 40 + "\n"}, {"mcp_allow": ("all",)}, {"console_user": ""}):
         with pytest.raises(ValueError):

@@ -43,7 +43,7 @@ docker push ghcr.io/你的用户名/netherlink:latest
 | `TS_AUTHKEY` | Tailscale 的 auth key，见下 |
 | `CONSOLE_USER` | 后台用户名，不填为 `admin` |
 | `CONSOLE_PASSWORD` | 后台密码，至少 12 位 |
-| `MCP_ALLOW` | `read,control`；要让 Agent 同步 Mod 就写 `read,control,sync` |
+| `MCP_ALLOW` | 可以不填，默认 `read,control,sync`；不想让 Agent 推送 Mod 就写 `read,control` |
 | `DATA_DIR` | 持久磁盘的挂载目录；自动识别 `/home/container` 和 `/data`，其他位置才需要填 |
 
 也可以用 `MCP_TOKEN` 指定至少 32 位的令牌，不填则随机生成。写在环境变量里的值每次启动都会覆盖 `nlkctl` 的修改。
