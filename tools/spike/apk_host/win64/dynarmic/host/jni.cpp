@@ -226,6 +226,7 @@ namespace apk {
                 if (!goal.empty()) {
                     rpcEntry = exports.at("Java_com_mojang_minecraftpe_MainActivity_nativeJsCall");
                     stage    = Stage::probe;
+                    if (goal == "hud") graphics->finishSwap = UINT32_MAX;
                 }
                 lifecycle(exports, handle);
                 auto reached = [&]() {

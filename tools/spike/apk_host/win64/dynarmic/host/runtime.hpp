@@ -4,6 +4,7 @@
 #include "mappings.hpp"
 #include "../cpu_api.hpp"
 #include <chrono>
+#include <exception>
 #include <deque>
 #include <map>
 #include <optional>
@@ -36,8 +37,11 @@ namespace apk {
             std::vector<Addr>    returns;
             std::map<Addr, Addr> tls;
         };
-        std::vector<guest::Slot>                                      slots;
-        guest::Bridge                                                 bridge;
+        uint64_t                 runs{};
+        std::exception_ptr       fastError;
+        static nldyn::FastResult fastImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
+        std::vector<guest::Slot> slots;
+        guest::Bridge            bridge;
         std::unique_ptr<nldyn::Cpu, decltype(&nldyn::nl_dyn_destroy)> cpu;
         Symbols                                                       trapsByName, classes;
         std::deque<string>                                            names;
@@ -47,7 +51,7 @@ namespace apk {
         std::unordered_map<Addr, size_t>                              sizes;
         std::unordered_map<size_t, std::vector<Addr>>                 freeLists;
         std::deque<Thread>                                            threads;
-        std::map<Addr, std::pair<size_t, unsigned>>                   locks;
+        std::unordered_map<Addr, std::pair<size_t, unsigned>>         locks;
         std::unordered_map<int, Bytes>                                files;
         uint32_t                                                      nextFd = 10, nextKey = 1;
         size_t                                                        current = 0;
@@ -99,7 +103,6 @@ namespace apk {
         enum class Stage { idle, probe, startWorld, level, hide, hud, frame, done };
         Stage             stage = Stage::idle;
         bool              ready = false;
-        unsigned          hudSwap{};
         string            screen, levelId;
         Addr              tick();
         void              message(const string& data);

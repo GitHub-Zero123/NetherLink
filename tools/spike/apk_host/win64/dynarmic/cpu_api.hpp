@@ -5,6 +5,10 @@
 
 namespace nldyn {
     struct Cpu;
+    // Optional, per-CPU callback. The old bridge layout and exported functions stay compatible.
+    enum class FastResult : uint32_t { defer, handled, reschedule, failed };
+    using FastCall                = FastResult (*)(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
+    constexpr int rescheduleEvent = 4;
 
     // Flat C ABI shared by the two hosts. Never serialize JIT pointers.
     struct State {
@@ -22,6 +26,7 @@ namespace nldyn {
 #endif
     extern "C" {
     NL_DYN Cpu*        nl_dyn_create(guest::Bridge*, uint64_t, const wchar_t*) noexcept;
+    NL_DYN void        nl_dyn_set_fast_call(Cpu*, void*, FastCall);
     NL_DYN void        nl_dyn_destroy(Cpu*);
     NL_DYN const char* nl_dyn_error(Cpu*);
     NL_DYN void        nl_dyn_stop(Cpu*);
@@ -30,7 +35,9 @@ namespace nldyn {
     NL_DYN size_t      nl_dyn_regions(Cpu*, uint64_t*, size_t);
     NL_DYN int         nl_dyn_copy(Cpu*, uint64_t, void*, size_t, bool);
     NL_DYN int         nl_dyn_register(Cpu*, const char*, uint64_t, size_t);
-    NL_DYN int         nl_dyn_stats(Cpu*, uint64_t*);
+    // No persistent-cache flush: safe to sample at frame boundaries.
+    NL_DYN void nl_dyn_counters(Cpu*, uint64_t* out);
+    NL_DYN int  nl_dyn_stats(Cpu*, uint64_t*);
     }
 #undef NL_DYN
 } // namespace nldyn

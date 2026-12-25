@@ -41,6 +41,11 @@ if(NOT host_arch STREQUAL "x86_64")
     message(FATAL_ERROR "Unexpected Dynarmic backend: ${host_arch}")
 endif()
 
+option(NL_BASELINE_PAGES "Inline checked RW page accesses in the x64 baseline emitter" ON)
+if(NL_BASELINE_PAGES)
+    include(baseline.cmake)
+endif()
+
 add_library(nl_guest_dynarmic SHARED cpu.cpp)
 target_compile_features(nl_guest_dynarmic PRIVATE cxx_std_20)
 target_link_libraries(nl_guest_dynarmic PRIVATE dynarmic)
@@ -78,6 +83,13 @@ add_executable(nl_apk_host_tests host/test.cpp)
 target_compile_options(nl_apk_host_tests PRIVATE /W4 /EHsc)
 target_link_libraries(nl_apk_host_tests PRIVATE apk_files)
 add_test(NAME apk_files COMMAND nl_apk_host_tests)
+add_executable(nl_cpu_tests host/cpu_test.cpp)
+target_compile_features(nl_cpu_tests PRIVATE cxx_std_20)
+target_compile_options(nl_cpu_tests PRIVATE /W4 /EHsc)
+target_link_libraries(nl_cpu_tests PRIVATE nl_guest_dynarmic)
+add_test(NAME apk_cpu COMMAND nl_cpu_tests)
+set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp")
 
 # On localized MSVC installs Ninja can miss /showIncludes lines if the developer
 # shell and CMake use different code pages. Never mix different Host layouts.
@@ -86,6 +98,7 @@ set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/graphics.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")
 set_property(SOURCE ${host_sources} host/apk.cpp host/memory.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp"

@@ -42,9 +42,9 @@ try {
     cmake -S $PSScriptRoot -B "$work\host" -G Ninja "-DDYNARMIC_DIR=$source" `
         "-DBoost_INCLUDE_DIR=$work/lib/native/include" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON | Out-Host
     if ($LASTEXITCODE) { throw 'CMake configure failed' }
-    cmake --build "$work\host" --target nl_apk_host nl_apk_host_tests --parallel 8 | Out-Host
+    cmake --build "$work\host" --target nl_apk_host nl_apk_host_tests nl_cpu_tests --parallel 8 | Out-Host
     if ($LASTEXITCODE) { throw 'Win64 Dynarmic build failed' }
-    ctest --test-dir "$work\host" --output-on-failure -R '^apk_files$' | Out-Host
+    ctest --test-dir "$work\host" --output-on-failure -R '^apk_(files|cpu)$' | Out-Host
     if ($LASTEXITCODE) { throw 'Native APK host tests failed' }
     Write-Output "$work\host\nl_guest_dynarmic.dll"
 } finally {

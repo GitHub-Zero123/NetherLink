@@ -4,6 +4,46 @@
 #include <windows.h>
 
 namespace {
+    // The guest threads share one CPU. On hybrid machines let Windows pick
+    // between the highest-performance cores, without pinning ANGLE or the JIT
+    // compiler workers. Leave explicit affinity / CPU set policies alone.
+    void preferPerformanceCores() {
+        ULONG count{};
+        if (!GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) || count) return;
+        if (!GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) || count) return;
+        ULONG bytes{};
+        GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+        if (!bytes) return;
+        std::vector<BYTE> buffer(bytes);
+        if (!GetSystemCpuSetInformation(
+                reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
+                bytes,
+                &bytes,
+                GetCurrentProcess(),
+                0
+            ))
+            return;
+        unsigned           best = 0, lowest = UINT_MAX;
+        std::vector<ULONG> ids;
+        for (ULONG pos = 0; pos < bytes;) {
+            auto info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data() + pos);
+            if (!info->Size) return;
+            pos += info->Size;
+            if (info->Type != CpuSetInformation) continue;
+            auto& spec = info->CpuSet;
+            if (spec.Allocated && !spec.AllocatedToTargetProcess) continue;
+            auto tier = unsigned(spec.EfficiencyClass);
+            lowest    = std::min(lowest, tier);
+            if (tier > best) {
+                ids.clear();
+                best = tier;
+            }
+            if (tier == best) ids.push_back(spec.Id);
+        }
+        if (best > lowest && !ids.empty()
+            && SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), ULONG(ids.size())))
+            std::cout << "preferred_cpus=" << ids.size() << std::endl;
+    }
     void saveBitmap(const std::filesystem::path& path, apk::Bytes pixels, int w, int h, bool bottomUp) {
         if (pixels.size() != size_t(w) * h * 4) throw std::runtime_error("no frame captured");
         for (size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
@@ -32,14 +72,15 @@ namespace {
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
         std::cerr << "usage: nl_apk_host engine APK [--activity | --angle DIR [--ticks N | --until-rpc | --until-world "
-                     "| --until-hud]] [--jit-cache DIR] [--frame FILE.bmp] | smoke APK [--frame FILE.bmp]\n";
+                     "| --until-hud [--bench-frames N]]] [--jit-cache DIR] [--frame FILE.bmp] | smoke APK [--frame "
+                     "FILE.bmp]\n";
         return 2;
     }
     try {
         const std::wstring_view profile  = argv[1];
         bool                    activity = false, hasTicks = false;
         std::filesystem::path   angle, frame;
-        unsigned                ticks = 32;
+        unsigned                ticks = 32, samples = 0;
         std::string             goal;
         const wchar_t*          cache = nullptr;
         for (int i = 3; i < argc; i++) {
@@ -51,7 +92,13 @@ int wmain(int argc, wchar_t** argv) {
                 goal = arg == L"--until-rpc" ? "rpc" : arg == L"--until-world" ? "world" : "hud";
             } else if (arg == L"--angle" && i + 1 < argc) angle = argv[++i];
             else if (arg == L"--frame" && i + 1 < argc) frame = argv[++i];
-            else if (arg == L"--ticks" && i + 1 < argc) {
+            else if (arg == L"--bench-frames" && i + 1 < argc) {
+                std::wstring_view value = argv[++i];
+                if (samples || value.empty() || value.find_first_not_of(L"0123456789") != value.npos)
+                    throw std::runtime_error("invalid --bench-frames");
+                samples = std::stoul(argv[i]);
+                if (!samples || samples > 2400) throw std::runtime_error("frame budget must be 1..2400");
+            } else if (arg == L"--ticks" && i + 1 < argc) {
                 std::wstring_view number = argv[++i];
                 if (hasTicks || number.empty() || number.find_first_not_of(L"0123456789") != number.npos)
                     throw std::runtime_error("invalid --ticks");
@@ -66,13 +113,15 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("rendering requires --angle DIR");
         if ((activity && !angle.empty()) || (hasTicks && !goal.empty()))
             throw std::runtime_error("conflicting run targets");
+        if (samples && goal != "hud") throw std::runtime_error("--bench-frames requires --until-hud");
         if (!goal.empty()) ticks = 4096;
         if (!ticks || ticks > 4096) throw std::runtime_error("bad tick limit");
         if (cache) std::filesystem::create_directories(cache);
         auto         start = std::chrono::steady_clock::now();
         apk::Archive archive(argv[2]);
         apk::Host    host(archive, cache);
-        auto         graphics = angle.empty() ? nullptr : std::make_unique<apk::Graphics>(angle);
+        auto graphics = angle.empty() ? nullptr : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples);
+        if (graphics) preferPerformanceCores();
         if (profile == L"engine") host.engine(activity, graphics.get(), ticks, goal);
         else {
             host.render();
@@ -85,6 +134,7 @@ int wmain(int argc, wchar_t** argv) {
             if (graphics) saveBitmap(frame, std::move(graphics->rgba), 1280, 720, true);
             else saveBitmap(frame, std::move(host.frame), apk::smokeWidth, apk::smokeHeight, false);
         }
+        if (samples) graphics->report();
         auto stats = host.stats();
         std::cout << "compiled=" << stats[0] << " optimized=" << stats[1] << " restored=" << stats[2]
                   << " cache_errors=" << stats[4]

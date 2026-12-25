@@ -5,12 +5,15 @@
 #include <GLES3/gl3.h>
 #include <bit>
 #include <format>
+#include <iostream>
 #include <set>
 
 namespace apk {
     namespace {
         struct Module {
             HMODULE handle;
+            // All callers supply literal export names. Keep pointers local to this DLL lifetime.
+            mutable std::unordered_map<const char*, FARPROC> exports;
             Module(const std::filesystem::path& path) {
                 handle = LoadLibraryExW(
                     std::filesystem::absolute(path).c_str(),
@@ -22,7 +25,8 @@ namespace apk {
             ~Module() { FreeLibrary(handle); }
             template <class T>
             T proc(const char* name) const {
-                auto fn = GetProcAddress(handle, name);
+                auto& fn = exports[name];
+                if (!fn) fn = GetProcAddress(handle, name);
                 if (!fn) throw std::runtime_error(string("missing ANGLE symbol ") + name);
                 return std::bit_cast<T>(fn);
             }
@@ -71,13 +75,70 @@ namespace apk {
         }
     };
 
-    Graphics::Graphics(const std::filesystem::path& path) : driver(std::make_unique<Driver>(path)) {}
+    Graphics::Graphics(const std::filesystem::path& path, bool save, unsigned samples)
+    : driver(std::make_unique<Driver>(path)),
+      meter(samples),
+      capture(save) {}
+    void Graphics::beginHud() {
+        warmSwap = swaps + 90;
+        // A requested screenshot must not charge a synchronous readback to the measured window.
+        finishSwap = warmSwap + meter.target() + (capture && meter.target() ? 1 : 0);
+    }
+    void Graphics::report() const {
+        auto summary = meter.summary();
+        std::cout << std::format(
+            "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
+            "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f}\n",
+            meter.target(),
+            summary.fps,
+            summary.p50,
+            summary.p95,
+            summary.p99,
+            summary.worst,
+            measuredDraws,
+            measuredRuns / meter.target(),
+            measuredCounters[0] / meter.target(),
+            measuredCounters[1],
+            measuredCounters[2],
+            measuredCounters[3],
+            std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target()
+        );
+    }
     Graphics::~Graphics() = default;
 
 // Only statically typed, allowlisted calls reach the driver. A dlsym result
 // is a guest SVC trampoline, not an arbitrary Windows function pointer.
 #define GL(fn)  driver->gl.proc<decltype(&fn)>(#fn)
 #define EGL(fn) driver->egl.proc<decltype(&fn)>(#fn)
+    void Graphics::scalar(Scalar op, const uint64_t* args) {
+        auto a = GLuint(args[0]), b = GLuint(args[1]);
+        switch (op) {
+        case Scalar::texture:
+            GL(glBindTexture)(a, b);
+            break;
+        case Scalar::buffer:
+            GL(glBindBuffer)(a, b);
+            break;
+        case Scalar::parameter:
+            GL(glTexParameteri)(a, b, GLint(args[2]));
+            break;
+        case Scalar::uniform:
+            GL(glUniform1i)(GLint(a), GLint(b));
+            break;
+        case Scalar::active:
+            GL(glActiveTexture)(a);
+            break;
+        case Scalar::program:
+            GL(glUseProgram)(a);
+            break;
+        case Scalar::enable:
+            GL(glEnable)(a);
+            break;
+        case Scalar::disable:
+            GL(glDisable)(a);
+            break;
+        }
+    }
     Addr Graphics::dispatch(Host& h, const string& n) {
         auto& s = h.state();
         auto& x = s.x;
@@ -164,16 +225,42 @@ namespace apk {
                 if (err == GL_OUT_OF_MEMORY || i == 15) throw std::runtime_error("guest GL failure");
                 driver->errors.insert(err);
             }
-            auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING), readBuffer = getInt(GL_READ_FRAMEBUFFER_BINDING);
-            if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
-            if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
-            rgba.resize(1280 * 720 * 4);
-            GL(glReadPixels)(0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-            if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, readBuffer);
-            if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, buffer);
-            if (GL(glGetError)()) throw std::runtime_error("host GL readback failed");
+            if (capture && (!finishSwap || swaps + 1 == finishSwap)) {
+                auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING), readBuffer = getInt(GL_READ_FRAMEBUFFER_BINDING);
+                if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+                if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+                rgba.resize(1280 * 720 * 4);
+                GL(glReadPixels)(0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, readBuffer);
+                if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, buffer);
+                if (GL(glGetError)()) throw std::runtime_error("host GL readback failed");
+            }
             auto ok = EGL(eglSwapBuffers)(handles.at(a), handles.at(b));
-            if (ok) ++swaps;
+            if (ok) {
+                ++swaps;
+                if (meter.target() && warmSwap && swaps >= warmSwap && swaps <= warmSwap + meter.target()) {
+                    // Drain the GPU at both boundaries, not on every game frame.
+                    if (swaps == warmSwap || swaps == warmSwap + meter.target()) GL(glFinish)();
+                    auto stamp = FrameMeter::Clock::now();
+                    if (swaps == warmSwap) {
+                        nl_dyn_counters(h.cpu.get(), firstCounters.data());
+                        firstRuns = h.runs;
+                        firstDraw = draws;
+                        measuring = true;
+                        meter.start(stamp);
+                    } else {
+                        meter.sample(stamp);
+                        if (swaps == warmSwap + meter.target()) {
+                            measuring = false;
+                            nl_dyn_counters(h.cpu.get(), measuredCounters.data());
+                            for (size_t i = 0; i < measuredCounters.size(); ++i)
+                                measuredCounters[i] -= firstCounters[i];
+                        }
+                        measuredRuns  = h.runs - firstRuns;
+                        measuredDraws = draws - firstDraw;
+                    }
+                }
+            }
             return ok;
         }
         if (n == "eglGetProcAddress" || (n == "dlsym" && !a)) {
@@ -236,8 +323,6 @@ namespace apk {
         INVOKE(glClearStencil, A)
         INVOKE(glViewport, A, B, C, D)
         INVOKE(glScissor, A, B, C, D)
-        INVOKE(glEnable, A)
-        INVOKE(glDisable, A)
         INVOKE(glFlush)
         INVOKE(glFinish)
         INVOKE(glReleaseShaderCompiler)
@@ -250,27 +335,21 @@ namespace apk {
         INVOKE(glStencilOpSeparate, A, B, C, D)
         INVOKE(glFrontFace, A)
         INVOKE(glCullFace, A)
-        INVOKE(glBindTexture, A, B)
         INVOKE(glGenerateMipmap, A)
-        INVOKE(glActiveTexture, A)
         INVOKE(glBindFramebuffer, A, B)
         INVOKE(glBindRenderbuffer, A, B)
         INVOKE(glFramebufferRenderbuffer, A, B, C, D)
         INVOKE(glReadBuffer, A)
-        INVOKE(glBindBuffer, A, B)
         INVOKE(glBlendFunc, A, B)
         INVOKE(glBlendFuncSeparate, A, B, C, D)
         INVOKE(glBlendEquationSeparate, A, B)
         INVOKE(glPixelStorei, A, B)
-        INVOKE(glUseProgram, A)
         INVOKE(glCompileShader, A)
         INVOKE(glAttachShader, A, B)
         INVOKE(glDetachShader, A, B)
         INVOKE(glLinkProgram, A)
         INVOKE(glDeleteShader, A)
         INVOKE(glDeleteProgram, A)
-        INVOKE(glUniform1i, A, B)
-        INVOKE(glTexParameteri, A, B, C)
         INVOKE(glBindVertexArray, A)
         INVOKE(glEnableVertexAttribArray, A)
         INVOKE(glDisableVertexAttribArray, A)
@@ -483,12 +562,22 @@ namespace apk {
             return 0;
         }
         if (b <= 4096) {
-            if (n == "glUniformMatrix4fv" || n == "glUniformMatrix3fv") {
-                bool               four = n == "glUniformMatrix4fv";
-                std::vector<float> values(b * (four ? 16 : 9));
-                h.read(d, values.data(), values.size() * 4);
-                auto set = four ? GL(glUniformMatrix4fv) : GL(glUniformMatrix3fv);
-                set(A, B, GLboolean(c), values.data());
+            if (n.starts_with("glUniformMatrix")) {
+                auto matrix = [&](unsigned elements, auto set) {
+                    std::vector<GLfloat> values(b * elements);
+                    h.read(d, values.data(), values.size() * sizeof(GLfloat));
+                    set(A, B, GLboolean(c), values.data());
+                };
+                if (n == "glUniformMatrix2fv") matrix(4, GL(glUniformMatrix2fv));
+                else if (n == "glUniformMatrix3fv") matrix(9, GL(glUniformMatrix3fv));
+                else if (n == "glUniformMatrix4fv") matrix(16, GL(glUniformMatrix4fv));
+                else if (n == "glUniformMatrix2x3fv") matrix(6, GL(glUniformMatrix2x3fv));
+                else if (n == "glUniformMatrix3x2fv") matrix(6, GL(glUniformMatrix3x2fv));
+                else if (n == "glUniformMatrix2x4fv") matrix(8, GL(glUniformMatrix2x4fv));
+                else if (n == "glUniformMatrix4x2fv") matrix(8, GL(glUniformMatrix4x2fv));
+                else if (n == "glUniformMatrix3x4fv") matrix(12, GL(glUniformMatrix3x4fv));
+                else if (n == "glUniformMatrix4x3fv") matrix(12, GL(glUniformMatrix4x3fv));
+                else throw std::runtime_error("unsupported matrix uniform " + n);
                 return 0;
             }
 #define UNIFORM(fn, type, len)                                                                                         \

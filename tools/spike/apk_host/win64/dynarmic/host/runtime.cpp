@@ -24,6 +24,44 @@ namespace apk {
             {"__memset_chk", Operation::checked_fill},
             {"ldexpf", Operation::scale_float}
         };
+        enum class Native : uint32_t {
+            self = 1,
+            specific,
+            lock,
+            unlock,
+            tryLock,
+            allocate,
+            release,
+            profiler,
+            disconnected,
+            errLocation,
+            clock,
+        };
+        const std::unordered_map<string, Native> nativeImports{
+            {"gettid", Native::self},
+            {"pthread_self", Native::self},
+            {"pthread_getspecific", Native::specific},
+            {"pthread_mutex_lock", Native::lock},
+            {"pthread_mutex_unlock", Native::unlock},
+            {"pthread_mutex_trylock", Native::tryLock},
+            {"malloc", Native::allocate},
+            {"free", Native::release},
+            {"__errno", Native::errLocation},
+            {"_ZN5tracy11GetProfilerEv", Native::profiler},
+            {"___tracy_connected", Native::disconnected},
+            {"clock_gettime", Native::clock}
+        };
+        using GLScalar = Graphics::Scalar;
+        const std::unordered_map<string, GLScalar> graphicsImports{
+            {"glBindTexture", GLScalar::texture},
+            {"glBindBuffer", GLScalar::buffer},
+            {"glTexParameteri", GLScalar::parameter},
+            {"glUniform1i", GLScalar::uniform},
+            {"glActiveTexture", GLScalar::active},
+            {"glUseProgram", GLScalar::program},
+            {"glEnable", GLScalar::enable},
+            {"glDisable", GLScalar::disable}
+        };
         uint64_t capacity(size_t size) {
             auto step = size <= 4096 ? 16ull : 1ull << (std::bit_width(size) - 5);
             return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
@@ -36,6 +74,7 @@ namespace apk {
       source(apk),
       caching(cache != nullptr) {
         if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        nl_dyn_set_fast_call(cpu.get(), this, fastImport);
         using namespace std::chrono;
         now      = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
         epoch    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() - now;
@@ -134,11 +173,82 @@ namespace apk {
         write(ref, s.c_str(), s.size() + 1);
         return ref;
     }
+    // In a JIT callback, state() is a stale snapshot. Only use the live
+    // argument registers, and defer anything that may modify executable maps.
+    nldyn::FastResult Host::fastImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+        using Result    = nldyn::FastResult;
+        auto&      host = *static_cast<Host*>(context);
+        const Addr a    = args[0];
+        try {
+            if (code >= uint32_t(GLScalar::texture)) {
+                if (!host.graphics) return Result::defer;
+                host.graphics->scalar(GLScalar(code), args);
+                return Result::handled;
+            }
+            const auto op = Native(code);
+            switch (op) {
+            case Native::self:
+                *out = host.current + 1;
+                break;
+            case Native::specific: {
+                auto& tls = host.thread().tls;
+                auto  i   = tls.find(a);
+                *out      = i == tls.end() ? 0 : i->second;
+                break;
+            }
+            case Native::lock:
+            case Native::tryLock:
+                if (!host.lock(a)) {
+                    if (op == Native::lock) return Result::defer;
+                    *out = 16;
+                }
+                break;
+            case Native::unlock:
+                host.unlock(a);
+                if (host.yield) return Result::reschedule;
+                break;
+            case Native::allocate:
+                // Heap growth maps new pages and must happen outside Run().
+                if (a > imageLimit || capacity(a) + 16 > host.end - host.top) return Result::defer;
+                *out = host.allocate(a);
+                break;
+            case Native::release:
+                host.release(a);
+                break;
+            case Native::profiler:
+                *out = host.profiler;
+                break;
+            case Native::disconnected:
+                break;
+            case Native::errLocation:
+                *out = host.thread().error;
+                break;
+            case Native::clock: {
+                const auto ptr = args[1];
+                if (ptr >= heapBase || ptr < 0x1000000 || ptr > heapBase - 16) return Result::defer;
+                auto                stamp = a ? host.now : host.now + host.epoch;
+                std::array<Addr, 2> time{stamp / 1000000000, stamp % 1000000000};
+                host.write(ptr, time.data(), sizeof time);
+                break;
+            }
+            default:
+                return Result::defer;
+            }
+            return Result::handled;
+        } catch (...) {
+            host.fastError = std::current_exception();
+            return Result::failed;
+        }
+    }
     Addr Host::trap(const string& name) {
         if (auto i = trapsByName.find(name); i != trapsByName.end()) return i->second;
         if (names.size() == slots.size()) throw std::runtime_error("too many imports");
         auto addr = traps + 8 * names.size();
         if (auto op = fast.find(name); op != fast.end()) slots[names.size()].op = op->second;
+        if (auto i = nativeImports.find(name); i != nativeImports.end())
+            slots[names.size()].reserved = uint32_t(i->second);
+        if (auto gl = graphicsImports.find(name); gl != graphicsImports.end())
+            slots[names.size()].reserved = uint32_t(gl->second);
         names.push_back(name);
         trapsByName.emplace(name, addr);
         put<uint64_t>(addr, 0xd65f03c0d4000001ull);
@@ -256,9 +366,15 @@ namespace apk {
             yield            = false;
             bool switched    = true;
             while (budget && !yield && thread().wait == Thread::ready) {
-                int event = nl_dyn_run(cpu.get(), &state(), &budget, switched);
-                switched  = false;
+                ++runs;
+                const bool measure = graphics && graphics->measuring;
+                auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
+                int        event   = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
+                switched = false;
+                if (fastError) std::rethrow_exception(fastError);
                 check(event);
+                if (event == nldyn::rescheduleEvent) break;
                 if (state().pc == stop) {
                     if (!current) {
                         thread().wait = Thread::parked;
@@ -407,6 +523,10 @@ namespace apk {
     Addr Host::dispatch(const string& n) {
         auto& x = state().x;
         Addr  a = x[0], b = x[1], c = x[2], d = x[3];
+        if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
+            if (!graphics) throw std::runtime_error("missing graphics backend");
+            return graphics->dispatch(*this, n);
+        }
         if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
         if (n.starts_with("pthread_") || n == "gettid") return pthreadCall(n);
         if (n == "memalign") return allocate(b, a);
@@ -668,10 +788,6 @@ namespace apk {
             return 0;
         }
         if (n.starts_with("A") || n.starts_with("_ZN5tracy") || n == "___tracy_connected") return android(n);
-        if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
-            if (!graphics) throw std::runtime_error("missing graphics backend");
-            return graphics->dispatch(*this, n);
-        }
         return libc(n);
     }
 } // namespace apk

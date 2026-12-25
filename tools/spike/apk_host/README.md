@@ -21,10 +21,11 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
 & $exe engine $apk --angle $angle --ticks 32 --frame "$work/first.bmp"
 & $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-rpc
 & $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-hud --frame "$work/world.bmp"
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-hud --bench-frames 600
 ```
 
 - 核心运行目录只放 `nl_apk_host.exe` 和 `nl_guest_dynarmic.dll`。离屏渲染再提供
-  `libEGL.dll` 和 `libGLESv2.dll`。实测约 6.03 MiB / 18.39 MiB，四文件 ZIP 约 6.80 MiB；
+  `libEGL.dll` 和 `libGLESv2.dll`。实测约 6.07 MiB / 18.43 MiB，四文件 ZIP 约 6.82 MiB；
   不含游戏 APK、可选 JIT 缓存、调试文件和许可证材料。这里测的是本机依赖，不是可公开分发的安装包。
 - `smoke APK` 验证无 DEX 软件绘制；`engine APK --activity` 验证引擎版本、JNI 注册和工作线程。
   图形模式的 `--ticks N`、`--until-rpc`、`--until-world`、`--until-hud` 互斥。后者依次要求真实回调、
@@ -36,7 +37,33 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
   [Storage](win64/dynarmic/host/storage.hpp)，由业务实现目录、文件替换、可用空间、懒加载与 `File::flush`。
   默认写入内存，退出丢弃，不访问真实存档。只用可信 APK 和私有的本机缓存目录。
 
-### C++ 实测（开发版 3.10.100.301421）
+### 帧率测量与优化
+
+`--bench-frames N`（1–2400）仅用于 `--until-hud`。收到有效关卡和 HUD 回调后先预热 90 次真实换帧，
+再用宿主单调钟统计连续 N 次成功的 EGL 换帧。仅在计时区间两端等待 GPU，避免只计提交时间。
+`fps` 是总帧数除以总时间，`p50_ms` / `p95_ms` / `p99_ms` / `worst_ms` 是帧间隔。
+`jit_ms` 是每帧进入 CPU 运行函数的累计时间（含在 JIT 内完成的短调用）；`exits_per_frame`
+统计 CPU 返回宿主的次数，包含调度与导入。计时区间不含启动、存档加载和结束后的截图。
+未要求截图时不再额外读回像素。保留游戏自身的像素读回和所有绘制；无插帧、无窗口呈现。
+
+- 互斥锁无争用路径、线程查询、常规堆分配和若干标量 GLES 调用不再整套保存/恢复寄存器。
+  锁争用、唤醒 UI 和堆扩容仍由协作调度器或原分配器处理。未改变 guest tick 时间片。
+- `NL_BASELINE_PAGES` 默认开启：CMake 在构建目录生成适配固定版本的 x64 编译器源，原始依赖不改动。
+  直接访存仅用于整页可读写且操作不跨页的标量数据，其他情况保留受检回调。
+  传 `-DNL_BASELINE_PAGES=OFF` 可关闭本地 Dynarmic 源适配作对照。
+- 新编译配置与旧磁盘缓存不兼容，首次运行需要重新生成。开启磁盘缓存时优化代码内存池上限
+  从 256 增至 512 MiB，私有代码缓存从 128 增至 192 MiB。这是运行内存预算，不是分发体积。
+  在混合架构 CPU 上，主执行线程优先选择高性能核心，不更改系统电源计划。
+
+### 600 帧实测（开发版 3.10.100.301421，1280×720）
+
+本机 `win64_test` 静止视角，最后一次单实例热缓存测得 17.56 FPS，帧间隔中位数 49.37 ms、
+P95 82.20 ms、P99 109.39 ms，最长 1,929.23 ms。计时区间有 59,146 次绘制、14,520 个新编译块；
+每帧平均执行约 502 万条客端指令，退出 CPU 2,026 次，CPU 运行函数合计 48.62 ms/帧。
+仍未达到 60 FPS（整帧预算 16.67 ms）。另两次 600 帧测得 14.77 和 19.17 FPS，其启动期或
+测量期有并行实验，不能用来单独归因缓存收益。旧版短测覆盖的场景不同，不能直接比较提升幅度。
+
+### 旧 C++ 基线（开发版 3.10.100.301421）
 
 32 tick 时 17 次换帧、152 次绘制，1280×720 RGB 像素哈希与对照版一致。带缓存的长测中，
 第 599 tick 收到就绪事件，661 收到 RPC 回调，909 确认关卡，987 确认 `win64_test` 的
@@ -46,7 +73,7 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
 另外用临时 C++ 计时版在 HUD 后先等待 90 次换帧，再按“读回 / 不读回 / 不读回 / 读回”
 各测 30 帧。静止视角、离屏、单次短测：正常全帧读回合计约 24.4 FPS，禁用宿主额外读回约
 26.5 FPS。读回约 3.5–3.6 ms/帧；包含寄存器交接的 Dynarmic 运行调用合计约 28–35 ms/帧。
-正常版本仍每帧读回。这不是窗口呈现、移动或联机帧率，也不能据此声称稳定 30 FPS。
+当时的版本仍每帧读回。这不是窗口呈现、移动或联机帧率，也不能据此声称稳定 30 FPS。
 
 ## 旧版对照实验（以下命令不属于 C++ 运行时）
 

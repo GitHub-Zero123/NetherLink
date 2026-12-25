@@ -39,7 +39,7 @@ namespace apk {
     Addr Host::tick() {
         ++ticks;
         if (ticks % 100 == 0) std::cout << report() << std::endl;
-        if (stage == Stage::frame && graphics->swaps >= hudSwap + 90) stage = Stage::done;
+        if (stage == Stage::frame && graphics->swaps >= graphics->finishSwap) stage = Stage::done;
         if (!ready || rpcCallback || now < nextRequest || stage == Stage::idle || stage == Stage::done
             || stage == Stage::frame)
             return 0;
@@ -132,8 +132,8 @@ namespace apk {
                 later();
                 return;
             }
-            hudSwap = graphics->swaps;
-            stage   = Stage::frame;
+            graphics->beginHud();
+            stage = Stage::frame;
         } else throw std::runtime_error("unexpected callback stage");
         std::cout << report() << std::endl;
         rpcCallback = 0;

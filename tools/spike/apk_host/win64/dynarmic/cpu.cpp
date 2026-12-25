@@ -27,6 +27,27 @@ namespace nldyn {
 
     class Memory {
         std::map<Addr, Region> regions;
+        // The baseline compiler still calls MemoryRead/Write for many scalar loads.
+        // Cache complete pages only; never treat readable pages as writable.
+        struct CachedPage {
+            Addr     base;
+            uint8_t* data;
+            unsigned mode;
+        };
+        std::array<CachedPage, 2048> translations{};
+
+        uint8_t* translate(Addr addr, size_t size, unsigned access) {
+            auto offset = addr & (page - 1);
+            if (size > page - offset) return nullptr;
+            auto  base  = addr - offset;
+            auto& entry = translations[(base >> 12) % translations.size()];
+            if (entry.base != base || !entry.data) {
+                auto it = containing(addr);
+                if (it == regions.end()) return nullptr;
+                entry = {base, it->second.bytes.get() + (base - it->first), it->second.mode};
+            }
+            return (entry.mode & access) == access ? entry.data + offset : nullptr;
+        }
 
         auto containing(Addr p) {
             auto i = regions.upper_bound(p);
@@ -47,7 +68,9 @@ namespace nldyn {
             // Only RW pages use direct loads and stores. All others, including
             // high anonymous mappings, fall back to checked memory callbacks.
             for (Addr p = start; p < r.end && p < (1ull << addressBits); p += page)
-                pages[p / page] = r.mode == (R | W) ? r.bytes.get() + (p - start) : nullptr;
+                pages[p / page] = r.mode == (R | W)
+                                    ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(r.bytes.get()) - start)
+                                    : nullptr;
         }
 
     public:
@@ -70,6 +93,9 @@ namespace nldyn {
                 if (i == regions.end()) throw std::runtime_error("unmapped guest range");
                 p = i->second.end;
             }
+            // Unmap/protect can invalidate pointers and permissions. New mappings
+            // never overlap live pages and need no invalidation.
+            translations.fill({});
             split(start);
             split(end);
             auto it = regions.lower_bound(start);
@@ -95,6 +121,13 @@ namespace nldyn {
         template <bool Store>
         bool copy(Addr addr, void* buffer, size_t n, unsigned access) {
             if (addr + n < addr) return false;
+            if (n && n <= page) {
+                if (auto p = translate(addr, n, access)) {
+                    if constexpr (Store) std::memcpy(p, buffer, n);
+                    else std::memcpy(buffer, p, n);
+                    return true;
+                }
+            }
             auto ptr = static_cast<uint8_t*>(buffer);
             while (n) {
                 auto it = containing(addr);
@@ -125,6 +158,8 @@ namespace nldyn {
         Dynarmic::ExclusiveMonitor            monitor{1};
         uint64_t                              tls{}, remaining{}, elapsed{};
         guest::Bridge&                        bridge;
+        FastCall                              fastCall{};
+        void*                                 fastContext{};
         Addr                                  stop{};
         int                                   event{};
         bool                                  started{};
@@ -134,9 +169,15 @@ namespace nldyn {
 
         Cpu(guest::Bridge& imports, Addr stopPc, const wchar_t* cacheDir) : bridge(imports), stop(stopPc) {
             A64::SharedCodeCacheConfig storage;
-            if (cacheDir) storage.persistent_directory = cacheDir;
+            if (cacheDir) {
+                storage.persistent_directory = cacheDir;
+                // Hold the restored hot working set plus the newly warmed world
+                // without repeatedly retiring regions during level loading.
+                storage.capacity_bytes = 512ull << 20;
+            }
             cache = std::make_shared<A64::SharedCodeCache>(storage);
             A64::UserConfig cfg{};
+            cfg.code_cache_size                                          = 192u << 20;
             cfg.callbacks                                                = this;
             cfg.global_monitor                                           = &monitor;
             cfg.shared_code_cache                                        = cache;
@@ -146,14 +187,18 @@ namespace nldyn {
             cfg.silently_mirror_page_table                               = false;
             cfg.detect_misaligned_access_via_page_table                  = 16 | 32 | 64 | 128;
             cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
-            cfg.check_halt_on_memory_access                              = true;
-            jit                                                          = std::make_unique<A64::Jit>(cfg);
+            // The table holds page deltas. Memory callbacks never modify the
+            // guest register set, even on faults; retain precise halt checks.
+            cfg.absolute_offset_page_table      = true;
+            cfg.memory_callbacks_preserve_state = true;
+            cfg.check_halt_on_memory_access     = true;
+            jit                                 = std::make_unique<A64::Jit>(cfg);
         }
 
         void fail(const char* what, Addr addr, size_t detail) {
             if (event != -1) std::snprintf(error, sizeof(error), "%s at %#llx (%zu)", what, addr, detail);
             event = -1;
-            jit->HaltExecution();
+            jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
         }
         std::optional<uint32_t> MemoryReadCode(Addr p) override {
             uint32_t insn;
@@ -199,6 +244,7 @@ namespace nldyn {
         uint64_t GetCNTPCT() override { return elapsed; }
 
         void CallSVC(uint32_t imm) override {
+            if (event < 0) return;
             using guest::Operation;
             const auto pc = jit->GetPC() - 4;
             if (pc == stop && imm == 1) {
@@ -215,7 +261,22 @@ namespace nldyn {
             const auto op   = slot.op;
             const auto x    = jit->GetRegisterData();
             uint64_t   result{};
-            if (op >= Operation::allocate && op <= Operation::unlock && bridge.unary) {
+            if (slot.reserved && fastCall) {
+                auto action = fastCall(fastContext, slot.reserved, x.data(), &result);
+                if (action == FastResult::failed) {
+                    fail("native import", pc, slot.reserved);
+                    return;
+                }
+                if (action == FastResult::defer) {
+                    event = 1;
+                    jit->HaltExecution();
+                    return;
+                }
+                if (action == FastResult::reschedule) {
+                    event = rescheduleEvent;
+                    jit->HaltExecution();
+                }
+            } else if (op >= Operation::allocate && op <= Operation::unlock && bridge.unary) {
                 result = bridge.unary(static_cast<uint32_t>(op), x[0]);
             } else if (op == Operation::scale_float) {
                 auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
@@ -280,6 +341,10 @@ namespace nldyn {
             return nullptr;
         }
     }
+    void nl_dyn_set_fast_call(Cpu* cpu, void* context, FastCall call) {
+        cpu->fastContext = context;
+        cpu->fastCall    = call;
+    }
     void        nl_dyn_destroy(Cpu* cpu) { delete cpu; }
     const char* nl_dyn_error(Cpu* cpu) { return cpu->error; }
     void        nl_dyn_stop(Cpu* cpu) { cpu->jit->HaltExecution(); }
@@ -308,6 +373,13 @@ namespace nldyn {
             cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->MemoryReadCode(p); }, false);
             return 0;
         });
+    }
+    void nl_dyn_counters(Cpu* cpu, uint64_t* out) {
+        auto s = cpu->jit->GetCacheStatistics();
+        out[0] = cpu->elapsed;
+        out[1] = s.compiled_blocks;
+        out[2] = s.hot_samples;
+        out[3] = s.shared_cache_hits;
     }
     int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
         return checked(cpu, [&] {

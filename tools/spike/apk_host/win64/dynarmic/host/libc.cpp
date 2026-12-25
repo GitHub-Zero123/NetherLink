@@ -289,6 +289,11 @@ namespace apk {
             else if (op == "exp") y = std::exp(p);
             else if (op == "exp2") y = std::exp2(p);
             else if (op == "sqrt") y = std::sqrt(p);
+            else if (op == "cbrt") y = std::cbrt(p);
+            else if (op == "trunc") y = std::trunc(p);
+            else if (op == "round") y = std::round(p);
+            else if (op == "copysign") y = std::copysign(p, q);
+            else if (op == "remainder") y = std::remainder(p, q);
             else if (op == "floor") y = std::floor(p);
             else if (op == "ceil") y = std::ceil(p);
             else return false;
