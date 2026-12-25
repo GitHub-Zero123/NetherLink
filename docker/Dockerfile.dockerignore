@@ -1,0 +1,12 @@
+*
+!CMakeLists.txt
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!cmake
+!docs/agents.md
+!external
+!server
+!src
+!third_party
+**/.git
+**/__pycache__

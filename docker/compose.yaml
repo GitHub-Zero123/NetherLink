@@ -1,0 +1,67 @@
+# Guide: docs/server.md. No container has root or a Linux capability. The only port on the host is the
+# console's, on the loopback address, for the first sign-in to Tailscale.
+name: netherlink
+
+x-hardened: &hardened
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  init: true
+  restart: unless-stopped
+
+services:
+  # Holds the network the other two share, so that either can restart without cutting off the other.
+  network:
+    <<: *hardened
+    image: netherlink-tailscale
+    build: { context: .., dockerfile: docker/Dockerfile, target: tailscale }
+    entrypoint: ["sleep", "infinity"]
+    hostname: ${TS_HOSTNAME:-netherlink}
+    ports: ["127.0.0.1:${CONSOLE_PORT:-8081}:8081"]
+
+  tailscale:
+    <<: *hardened
+    image: netherlink-tailscale
+    network_mode: service:network
+    depends_on:
+      network: { condition: service_started, restart: true }
+    environment: { HOME: /tmp }
+    volumes:
+      - tailscale:/state
+      - socket:/socket
+    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700"]
+
+  netherlink:
+    <<: *hardened
+    image: netherlink-server
+    build: { context: .., dockerfile: docker/Dockerfile, target: server }
+    network_mode: service:network
+    depends_on:
+      network: { condition: service_started, restart: true }
+      tailscale: { condition: service_started }
+    environment:
+      CONSOLE_BIND: 0.0.0.0 # inside the shared network; see ports above
+      TAILSCALE_SOCKET: /socket/tailscaled.sock
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_HOSTNAME:-netherlink}
+      TS_LOGIN_SERVER: ${TS_LOGIN_SERVER:-}
+      PUBLIC_ADDR: ${PUBLIC_ADDR:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      CONSOLE_USER: ${CONSOLE_USER:-}
+      CONSOLE_PASSWORD: ${CONSOLE_PASSWORD:-}
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_ALLOW: ${MCP_ALLOW:-}
+      MAX_FILE_MB: ${MAX_FILE_MB:-64}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - data:/data
+      - socket:/socket
+    # In memory. Pushed mods pass through here in small batches; nothing stays.
+    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700,size=${TMP_SIZE:-256m}"]
+    stop_grace_period: 20s
+
+volumes:
+  tailscale:
+  data:
+  socket:

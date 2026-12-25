@@ -10,6 +10,17 @@
 | ZXing core | 3.5.3 | Maven `com.google.zxing:core`，编译进 APK 的 `assets/scanner/classes.dex`（扫码配对） | Apache-2.0（`third_party/licenses/Apache-2.0.txt`） | 解码配对二维码 |
 | asio、nlohmann/json 等 | 见 MCDevLink | `external/MCDevLink/third_party` | 见 `external/MCDevLink/THIRD_PARTY_NOTICES.md` | 网络与 JSON，与 MCDevLink 共用同一份 |
 
+只包含在 Docker 镜像里（`docker/Dockerfile`，见 `docs/server.md`）：
+
+| 组件 | 许可证 | 用途 |
+| --- | --- | --- |
+| Noto Sans CJK SC（只保留常用字） | SIL OFL 1.1 | 网页后台的界面字体 |
+| DejaVu Sans Mono（只保留部分字符） | Bitstream Vera / DejaVu 许可证 | 网页后台的等宽字体 |
+| mcdk-assistant（含分词词典与资料索引） | BSD-3-Clause（镜像内 `/opt/mcdk/LICENSE`）；所收录的资料归各自作者 | `minecraft_docs`、`minecraft_sapi` 文档查询 |
+| Emscripten 运行库 | MIT / NCSA | 网页后台的 WebAssembly 运行环境 |
+| Tailscale | BSD-3-Clause | 网络与 HTTPS 入口、`nlkctl tailscale` |
+| MCP Python SDK、Starlette、Uvicorn 等 | 见 `server/requirements.txt` 中各包 | MCP 与网页后台服务 |
+
 Portions of this software are copyright © 2025 The FreeType Project (www.freetype.org). All rights reserved.
 
 zstd 取自官方发布包 `zstd-1.5.7.tar.gz`（https://github.com/facebook/zstd/releases/tag/v1.5.7），

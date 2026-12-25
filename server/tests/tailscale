@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Stands in for the tailscale command. State is in $TS_FAKE next to the socket path."""
+import json
+import sys
+from pathlib import Path
+
+socket, command, *args = sys.argv[1:]
+file = Path(socket.partition("=")[2])
+state = json.loads(file.read_text()) if file.exists() else {"BackendState": "NeedsLogin"}
+if command == "status":
+    print(json.dumps({**state, "Self": {"DNSName": "nlk.tail1.ts.net.", "TailscaleIPs": ["100.64.0.7"]}}))
+elif command == "up":
+    file.write_text(json.dumps({"BackendState": "NeedsLogin", "AuthURL": "https://login.tailscale.com/a/abc"}))
+    sys.exit("To authenticate, visit: https://login.tailscale.com/a/abc")
+elif command == "logout":
+    file.write_text(json.dumps({"BackendState": "NeedsLogin"}))
+elif command == "funnel":
+    sys.exit("Funnel is not enabled on your tailnet.\nTo enable, visit:\n\n https://login.tailscale.com/f/funnel?node=n1\n")
+elif command == "serve":
+    print("{}")

@@ -31,10 +31,18 @@ namespace nl::gui {
         bool                 busy() const { return busy_; }
         std::optional<Reply> result();
         std::optional<Json>  snapshot();
+#ifdef __EMSCRIPTEN__
+        // The page delivers what its server answered; see src/host/web.
+        void deliver(Reply reply);
+        void deliver(Json snapshot);
+        static Bridge* active(); // the workbench's only bridge, once it exists
+#endif
 
     private:
+#ifndef __EMSCRIPTEN__
         void                        watch(std::stop_token stop);
         void                        execute(std::stop_token stop);
+#endif
         std::function<void()>       wake_;
         std::filesystem::path       home_;
         bool                        busy_ = false;
@@ -44,6 +52,8 @@ namespace nl::gui {
         std::optional<Json>         snapshot_;
         Args                        request_;
         std::string                 target_;
+#ifndef __EMSCRIPTEN__
         std::jthread                watch_, worker_;
+#endif
     };
 } // namespace nl::gui

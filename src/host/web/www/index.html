@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=overlays-content">
+<meta name="color-scheme" content="light dark">
+<title>NetherLink</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<canvas id="workbench" aria-label="NetherLink 工作台"></canvas>
+<textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="输入"></textarea>
+<div id="loading" role="status">正在加载…</div>
+<div id="banner" role="alert" hidden></div>
+<dialog id="account">
+  <h2>连接与账户</h2>
+  <div id="network">
+    <p><span id="networkDot"></span><span id="networkState">正在读取 Tailscale 状态…</span></p>
+    <p id="networkHelp" hidden></p>
+    <a id="networkLink" class="button primary" target="_blank" rel="noopener" hidden></a>
+    <dl id="networkFacts" hidden></dl>
+    <p id="networkError" class="error" hidden></p>
+  </div>
+  <menu>
+    <button type="button" id="networkChange" hidden></button>
+    <button type="button" id="signOut">退出登录</button>
+    <button type="button" id="accountClose" class="primary">关闭</button>
+  </menu>
+</dialog>
+</body>
+</html>

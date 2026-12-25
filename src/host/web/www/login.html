@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>登录 · NetherLink</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="login.js"></script>
+</head>
+<body class="login">
+<form id="login" method="post">
+  <h1>NetherLink</h1>
+  <label>用户名<input name="username" autocomplete="username" autocapitalize="off" required autofocus></label>
+  <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+  <p id="error" class="error" role="alert" hidden></p>
+  <button class="primary">登录</button>
+</form>
+</body>
+</html>

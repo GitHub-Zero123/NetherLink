@@ -31,3 +31,6 @@ safaia-capture-*.jsonl
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 容器部署的本机配置
+/docker/.env

@@ -33,7 +33,7 @@ namespace nl::gui {
             if (e.reload != "auto" && e.reload != "none" && e.reload != "python" && e.reload != "addons"
                 && e.reload != "world")
                 throw std::runtime_error("无效的重载方式");
-            std::set<std::wstring> seen;
+            std::set<std::filesystem::path::string_type> seen;
             for (const auto& d : e.dirs) {
                 if (!d.enabled) continue;
                 const auto p = pathFromUtf8(d.path);
