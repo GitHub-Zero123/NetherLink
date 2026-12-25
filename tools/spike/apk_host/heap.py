@@ -8,7 +8,7 @@ from unicorn import UC_PROT_READ, UC_PROT_WRITE
 
 BASE = 0x40000000  # Above all guest thread stacks, below the DSOs at 4 GiB.
 INITIAL = 128 << 20
-LIMIT = 1536 << 20  # address-space limit; pages are added on demand
+LIMIT = 2560 << 20  # On demand; leave 512 MiB before the first DSO at 4 GiB.
 CHUNK = 16 << 20
 
 
@@ -40,7 +40,12 @@ class GuestHeap:
 
     @staticmethod
     def capacity(size):
-        return (max(1, size) + 15) & -16
+        if size <= 4096:
+            return (max(1, size) + 15) & -16
+        # Texture decode buffers differ by a few bytes. Use 16 classes per
+        # doubling instead of retaining a separate free list every 16 bytes.
+        step = 1 << (size.bit_length() - 5)
+        return (size + step - 1) & -step
 
     def malloc(self, size, *, clear=False, align=16):
         if size < 0 or align <= 0 or align & (align - 1):

@@ -7,6 +7,7 @@ import uuid
 
 from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_X0
 
+from .adapters import MissingAdapter
 from .assets import asset_path, install
 from .offline import CALLBACK
 from .package_info import package_hash
@@ -546,7 +547,7 @@ class Jni:
                 return CPU_INTS[name]
             if slot == 35 and receiver == self.hardware and (name, sig) == ("getAndroidVersion", STRING):
                 return self.string("15")
-        raise RuntimeError(f"unimplemented Java call {owner}.{name}{sig} (JNI slot {slot})")
+        raise MissingAdapter(f"unimplemented Java call {owner}.{name}{sig} (JNI slot {slot})")
 
     def dispatch(self, name, a, b, c, d):
         h = self.host
@@ -583,7 +584,7 @@ class Jni:
                 ref = h.alloc(8)
                 self.objects[ref] = owner
                 return ref
-            raise RuntimeError(f"unsupported Java constructor: {method}")
+            raise MissingAdapter(f"unsupported Java constructor: {method}")
         if slot == 31:
             return self.clazz("java/lang/Class" if b in self.classes.values() else self.objects[b])
         if slot in (33, 113):  # Get[Static]MethodID
@@ -669,4 +670,4 @@ class Jni:
         if slot == 219:
             write(b, struct.pack("<Q", self.vm))
             return 0
-        raise RuntimeError(f"unimplemented JNI slot {slot}")
+        raise MissingAdapter(f"unimplemented JNI slot {slot}")

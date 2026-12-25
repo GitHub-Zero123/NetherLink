@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 
 from .offline import (
     CALLBACK,
+    HIDE_LAUNCHER,
+    HUD_STATUS,
     IN_WORLD,
     PROBE,
     SCRIPT,
@@ -217,6 +219,64 @@ class OfflineTests(unittest.TestCase):
         self.assertTrue(h.launch.in_world)
         self.assertEqual(sum(m[3]["func_name"] == "execfile" for m in h.sent), 1)
 
+    def hud_trial(self):
+        from types import SimpleNamespace
+
+        h = RecordingHost()
+        h.angle = SimpleNamespace(info={"swaps": 7})
+        h.jni.ready_at = 0
+        h.launch.world = True
+        h.launch.enable_hud()
+        h.tick()
+        h.reply([42, "2.7.13"])
+        h.tick()
+        h.reply(None)
+        h.tick()
+        self.assertEqual(h.sent[-1][3]["args"], [IN_WORLD])
+        h.reply(True)
+        self.assertTrue(h.launch.in_world)
+        self.assertFalse(h.launch.done)
+        h.tick()
+        self.assertEqual(h.sent[-1][3]["args"], [HIDE_LAUNCHER])
+        h.reply(True)
+        h.tick()
+        self.assertEqual(h.sent[-1][3]["args"], [HUD_STATUS])
+        return h
+
+    def test_hud_requires_gameplay_and_a_new_frame(self):
+        h = self.hud_trial()
+        for screen in (None, -1, "-1", "", "world_loading_progress_screen", "not_hud_screen"):
+            h.reply(["123", screen])
+            h.tick()
+            self.assertFalse(h.launch.done)
+            self.assertIsNone(h.launch.pending)
+            h.scheduler.now += SECOND
+            h.tick()
+            self.assertEqual(h.sent[-1][3]["args"], [HUD_STATUS])
+        h.reply(["123", "hud.hud_screen"])
+        count = len(h.sent)
+        h.tick()
+        self.assertFalse(h.launch.done)
+        h.angle.info.update(swaps=8, draws=1, uniform=True)
+        h.tick()
+        self.assertFalse(h.launch.done)
+        h.angle.info.update(swaps=9, draws=2, uniform=False)
+        h.tick()
+        self.assertEqual(len(h.sent), count)
+        self.assertTrue(h.launch.done)
+        self.assertEqual(
+            h.launch.report()["hud"],
+            {"level_id": "123", "screen": "hud.hud_screen", "frame": 9, "launcher_hidden": True},
+        )
+        self.assertEqual(sum(m[3]["func_name"] == "execfile" for m in h.sent), 1)
+
+    def test_hud_rejects_stale_screen_after_exit(self):
+        h = self.hud_trial()
+        with self.assertRaisesRegex(RuntimeError, "left world"):
+            h.reply([None, "hud_screen"])
+        self.assertFalse(h.launch.done)
+        self.assertFalse(h.launch.in_world)
+
     def test_world_launcher_never_executes_a_stale_script(self):
         from io import BytesIO
 
@@ -300,9 +360,27 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(snapshot, config)
         self.assertEqual((snapshot["seed"], snapshot["difficulty"]), ("438", "hard"))
 
+    @unittest.skipUnless(os.getenv("NL_HUD_PROBE"), "opt into the long gameplay UI test")
+    def test_real_hud(self):
+        report = run(
+            os.environ["NL_ENGINE_APK"],
+            "engine",
+            angle=os.environ["NL_ANGLE"],
+            native_libc=os.environ["NL_NATIVE_LIBC"],
+            fast=True,
+            until_hud=True,
+        )
+        self.assertEqual(report.get("paused"), "hud ready", report.get("blocked"))
+        self.assertTrue(report["offline"]["in_world"])
+        self.assertEqual(report["offline"]["hud"]["frame"], report["graphics"]["swaps"])
+        self.assertFalse(report["graphics"]["uniform"])
+        self.assertEqual(sum(r["step"] == "start_world" for r in report["offline"]["requests"]), 1)
+
     def test_goal_validation(self):
         for flags in (
             {"until_python": True},
+            {"until_hud": True},
+            {"until_hud": True, "until_world": True, "angle": "x"},
             {"until_interpreter": True, "until_world": True, "angle": "x"},
             {"until_python": True, "until_ready": True, "angle": "x"},
             {"until_world": True, "ticks": 10, "angle": "x"},

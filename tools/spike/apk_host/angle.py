@@ -6,6 +6,8 @@ from pathlib import Path
 
 from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_SP, UC_ARM64_REG_X0
 
+from .adapters import MissingAdapter
+
 NONE = 0x3038
 WIDTH, HEIGHT = 1280, 720
 P = ct.c_void_p
@@ -467,4 +469,4 @@ class Angle:
                 self.gl.glDrawArrays(I(a), I(b), I(c))
             self.info["draws"] = self.info.get("draws", 0) + 1
             return 0
-        raise RuntimeError(f"unimplemented graphics import {name}")
+        raise MissingAdapter(f"unimplemented graphics import {name}")

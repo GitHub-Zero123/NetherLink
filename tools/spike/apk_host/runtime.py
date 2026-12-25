@@ -30,6 +30,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X0,
 )
 
+from .adapters import MissingAdapter
 from .assets import ApkAssets, AssetProvider, asset_path
 from .file_api import IMPORTS as FILE_IMPORTS
 from .file_api import FileAPI, urandom_stat
@@ -96,6 +97,8 @@ class VarArgs:
 
 
 class Host:
+    on_missing = None
+
     def __init__(
         self,
         overrides=(),
@@ -207,7 +210,15 @@ class Host:
             raise RuntimeError(f"unexpected guest interrupt {number}")
         self.calls[name] += 1
         args = [cpu.reg_read(UC_ARM64_REG_X0 + i) for i in range(4)]
-        result = self.dispatch(name, *args)
+        # Keep the faulting thread and its native stack intact. Only retry
+        # explicitly unhandled calls, never a crash or an accepted callback.
+        while True:
+            try:
+                result = self.dispatch(name, *args)
+                break
+            except MissingAdapter as error:
+                if self.on_missing is None or not self.on_missing(self, error):
+                    raise
         cpu.reg_write(UC_ARM64_REG_X0, result & MASK)
 
     def tail_call(self, address, *args):
@@ -398,10 +409,42 @@ class Host:
             limit = c if name == "strncasecmp" else None
             x, y = self.cstr(a, limit).lower(), self.cstr(b, limit).lower()
             return (x > y) - (x < y)
-        if name in ("powf", "logf", "log2f", "expf", "floorf", "ceilf", "sqrtf", "atan2f", "fmodf"):
+        if name in (
+            "powf",
+            "logf",
+            "log2f",
+            "expf",
+            "floorf",
+            "ceilf",
+            "sqrtf",
+            "atan2f",
+            "fmodf",
+            "atanf",
+            "tanf",
+            "acosf",
+            "asinf",
+            "log10f",
+            "exp2f",
+            "hypotf",
+            "ldexpf",
+            "frexpf",
+            "modff",
+        ):
             regs = self.uc.reg_read(UC_ARM64_REG_S0), self.uc.reg_read(UC_ARM64_REG_S1)
             xy = struct.unpack("<ff", struct.pack("<II", *regs))
-            value = getattr(math, name[:-1])(*xy[: 2 if name in ("powf", "atan2f", "fmodf") else 1])
+            if name == "ldexpf":
+                exponent = struct.unpack("<i", struct.pack("<I", a & 0xFFFFFFFF))[0]
+                value = math.ldexp(xy[0], exponent)
+            elif name == "frexpf":
+                value, exponent = math.frexp(xy[0])
+                write(a, struct.pack("<i", exponent))
+            elif name == "modff":
+                value, whole = math.modf(xy[0])
+                write(a, struct.pack("<f", whole))
+            else:
+                value = getattr(math, name[:-1])(
+                    *xy[: 2 if name in ("powf", "atan2f", "fmodf", "hypotf") else 1]
+                )
             self.uc.reg_write(UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", value))[0])
             return 0
         if name == "wmemchr":
@@ -858,7 +901,7 @@ class Host:
             self.uc.reg_write(UC_ARM64_REG_PC, compare)
             self.uc.reg_write(UC_ARM64_REG_X0 + 1, right)
             return left
-        raise RuntimeError(f"unimplemented import {name}")
+        raise MissingAdapter(f"unimplemented import {name}")
 
     def android(self, name, a, b, c, d):
         write = self.uc.mem_write
@@ -967,7 +1010,7 @@ class Host:
             write(b, part)
             self.files[a] = (data, pos + len(part))
             return len(part)
-        raise RuntimeError(f"unimplemented import {name}")
+        raise MissingAdapter(f"unimplemented import {name}")
 
     def pthread(self, name, a, b, c, d):
         write = self.uc.mem_write
@@ -1049,7 +1092,7 @@ class Host:
             return 0
         if name in ("pthread_setname_np", "pthread_attr_setstacksize", "pthread_attr_destroy"):
             return 0
-        raise RuntimeError(f"unimplemented import {name}")
+        raise MissingAdapter(f"unimplemented import {name}")
 
     @property
     def assets(self):
@@ -1152,4 +1195,4 @@ class Host:
                 value = math.sin(x) if name == "sinf" else math.cos(x)
                 self.uc.reg_write(UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", value))[0])
             return 0
-        raise RuntimeError(f"unimplemented import {name}")
+        raise MissingAdapter(f"unimplemented import {name}")

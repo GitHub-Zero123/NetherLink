@@ -12,7 +12,21 @@ from .vfs import Source
 ENTRY = "Java_com_mojang_minecraftpe_MainActivity_nativeJsCall"
 CALLBACK = "com/facebook/react/bridge/Callback"
 PROBE = "[6 * 7, __import__('sys').version.split()[0]]"
-IN_WORLD = "__import__('clientlevel').get_level_id() not in (None, -1, '-1')"
+LEVEL_ID = "__import__('clientlevel').get_level_id()"
+IN_WORLD = LEVEL_ID + " not in (None, -1, '-1', '')"
+# Match nl_runtime._sync_launcher_scene: hide only the known launcher scene,
+# after entry. A fresh guest RPC must still verify that loading has finished.
+HIDE_LAUNCHER = (
+    "(lambda scene: scene is not None and scene.getName() == 'launcher_scene' "
+    "and scene.setVisible(False) is None)"
+    "(getattr(__import__('sys').modules.get('launcher.launcher'), 'base_scene', None))"
+)
+HUD_STATUS = (
+    "(lambda level: [level, __import__('mod.client.extraClientApi', "
+    "fromlist=['GetTopUI']).GetTopUI()] if level not in (None, -1, '-1', '') "
+    "else [None, None])(" + LEVEL_ID + ")"
+)
+HUD_SCREENS = ("hud_screen", "in_game_play_screen")
 SESSION = "/data/files/nl/win64"
 SCRIPT = SESSION + "/start_world.py"
 WORLDS = "/data/files/nl/worlds"
@@ -104,6 +118,12 @@ class OfflineLaunch:
         self.proof = None
         self.in_world = False
         self.import_errors = {}
+        self.hud = None
+
+    def enable_hud(self):
+        if not self.world or self.stage != "probe" or self.pending:
+            raise ValueError("HUD mode must be enabled before a world launch")
+        self.hud = {"level_id": None, "screen": None, "launcher_hidden": None, "frame": None}
 
     def python_error(self, tick, message):
         # Keep a bounded diagnostic, not the dump (may include paths and user data).
@@ -123,13 +143,30 @@ class OfflineLaunch:
     def tick(self, jni):
         if jni.ready_at is None or self.done or self.pending is not None:
             return 0
+        if self.stage == "wait_frame":
+            info = jni.host.angle.info
+            if (
+                info["swaps"] > self.before_frame
+                and info.get("draws", 0) > self.before_draws
+                and info.get("uniform") is False
+            ):
+                self.hud["frame"] = info["swaps"]
+                self.stage = "done"
+                jni.pause_probe()
+            return 0
         now = jni.host.scheduler.now
         if now < self.next_try:
             return 0
         if self.stage == "start_world":
             message = world_request(jni.host.fs, self.world_id)
         else:
-            message = request("eval", PROBE if self.stage == "probe" else IN_WORLD)
+            expression = {
+                "probe": PROBE,
+                "confirm_in_world": IN_WORLD,
+                "hide_launcher": HIDE_LAUNCHER,
+                "confirm_hud": HUD_STATUS,
+            }[self.stage]
+            message = request("eval", expression)
         self.attempts += 1
         self.pending = jni.host.alloc(8)
         jni.objects[self.pending] = CALLBACK
@@ -177,14 +214,38 @@ class OfflineLaunch:
             if value is not None:
                 raise RuntimeError("unexpected execfile result")
             self.stage = "confirm_in_world"
-        elif value is True:
+        elif self.stage == "confirm_in_world":
+            if value is False:
+                self.retry(jni)
+                return
+            if value is not True:
+                raise RuntimeError("unexpected world confirmation result")
             self.in_world = True
-            self.stage = "done"
-        elif value is False:
-            self.retry(jni)
-            return
+            self.stage = "hide_launcher" if self.hud is not None else "done"
+        elif self.stage == "hide_launcher":
+            if not isinstance(value, bool):
+                raise RuntimeError("unexpected launcher visibility result")
+            self.hud["launcher_hidden"] = value
+            self.stage = "confirm_hud"
+        elif self.stage == "confirm_hud":
+            if not isinstance(value, list) or len(value) != 2:
+                raise RuntimeError("unexpected level and UI result")
+            level, screen = value
+            if level in (None, -1, "-1", ""):
+                self.in_world = False
+                raise RuntimeError("left world before the HUD appeared")
+            if type(level) not in (int, str):
+                raise RuntimeError("unexpected level identifier")
+            self.hud["level_id"] = level
+            if not isinstance(screen, str) or screen.rsplit(".", 1)[-1] not in HUD_SCREENS:
+                self.retry(jni)
+                return
+            self.hud["screen"] = screen
+            self.before_frame = jni.host.angle.info["swaps"]
+            self.before_draws = jni.host.angle.info.get("draws", 0)
+            self.stage = "wait_frame"
         else:
-            raise RuntimeError("unexpected world confirmation result")
+            raise RuntimeError("unexpected launch stage")
         self.pending = None
         self.attempts = 0
         self.next_try = 0
@@ -196,7 +257,7 @@ class OfflineLaunch:
         # even if the receiver claims it rejected the first attempt.
         if self.stage == "start_world":
             raise RuntimeError("world launch rejected; refusing to replay execfile")
-        if self.attempts >= (300 if self.stage == "confirm_in_world" else 60):
+        if self.attempts >= (300 if self.stage in ("confirm_in_world", "confirm_hud") else 60):
             raise RuntimeError(f"{self.stage}: retry limit exceeded")
         self.pending = None
         self.next_try = jni.host.scheduler.now + SECOND
@@ -226,6 +287,8 @@ class OfflineLaunch:
             "requests": self.history,
             "import_errors": self.import_errors,
         }
+        if self.hud is not None:
+            report["hud"] = self.hud.copy()
         if self.world and fs is not None:
             report["save_files"] = self.world_files(fs)
         return report

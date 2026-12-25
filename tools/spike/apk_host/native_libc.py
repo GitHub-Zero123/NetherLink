@@ -23,6 +23,7 @@ OPS = {
     "__memcpy_chk": 13,
     "__memmove_chk": 13,
     "__memset_chk": 14,
+    "ldexpf": 15,
 }
 Callback = ct.CFUNCTYPE(None, ct.c_uint32)
 UnaryCallback = ct.CFUNCTYPE(ct.c_uint64, ct.c_uint32, ct.c_uint64)

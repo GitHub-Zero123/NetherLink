@@ -15,8 +15,10 @@ if not __package__:
 from unicorn import UcError
 from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC
 
+from .adapters import prompt_retry
 from .angle import HEIGHT, WIDTH, Angle
 from .assets import AssetProvider
+from .heap import BASE as HEAP_BASE
 from .interpreter import inspect_interpreter
 from .jni import HTTP_FAILED
 from .loader import load
@@ -65,10 +67,12 @@ def run(
     assets: AssetProvider | None = None,
     native_libc=None,
     fast=False,
+    on_missing=None,
     until_ready=False,
     until_interpreter=False,
     until_python=False,
     until_world=False,
+    until_hud=False,
     world_config=None,
     progress=None,
 ):
@@ -79,18 +83,19 @@ def run(
             ("interpreter", until_interpreter),
             ("python", until_python),
             ("world", until_world),
+            ("hud", until_hud),
         )
         if enabled
     ]
     if goals and (len(goals) > 1 or not angle or ticks is not None):
         raise ValueError(
-            "choose one of --until-ready, --until-interpreter, --until-python or --until-world "
+            "choose one of --until-ready, --until-interpreter, --until-python, --until-world or --until-hud "
             "with --angle, without --ticks"
         )
     if ticks is not None and (not angle or not 1 <= ticks <= MAX_TICKS):
         raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
-    if world_config is not None and not until_world:
-        raise ValueError("--world-config requires --until-world")
+    if world_config is not None and not (until_world or until_hud):
+        raise ValueError("--world-config requires --until-world or --until-hud")
     if fast and not native_libc:
         raise ValueError("--fast requires --native-libc")
     if frame and not angle:
@@ -113,6 +118,7 @@ def run(
                 assets=assets,
                 native_libc=native_libc,
                 fast=fast,
+                on_missing=on_missing,
                 goal=goals[0] if goals else None,
                 world_config=world_config,
                 progress=progress,
@@ -140,11 +146,13 @@ def bootstrap(
     native_libc=None,
     until_ready=False,
     fast=False,
+    on_missing=None,
     goal=None,
     world_config=None,
     progress=None,
 ):
     host = Host(TRACY if probe else (), fs=fs, assets=assets, native_libc=native_libc)
+    host.on_missing = on_missing
     if until_ready:
         goal = "ready"
     host.until_ready = goal is not None
@@ -184,8 +192,10 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
     lib = libraries[-1]
     host.rpc_entry = lib.exports.get(ENTRY)
     jni.http_failed = next((s.exports[HTTP_FAILED] for s in libraries if HTTP_FAILED in s.exports), None)
-    if goal in ("python", "world"):
-        jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal == "world", world_id=world_id)
+    if goal in ("python", "world", "hud"):
+        jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal != "python", world_id=world_id)
+        if goal == "hud":
+            jni.launch.enable_hud()
     result = {
         "libraries": [s.name for s in libraries],
         "relocations": sum(s.relocations for s in libraries),
@@ -236,7 +246,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
             )
             if copy_assets:
                 host.call("nativeCopyInnerAsset", copy_assets, jni.env, jni.activity)
-            if goal in ("interpreter", "python", "world"):
+            if goal in ("interpreter", "python", "world", "hud"):
                 OfflineLaunch.check_assets(host.fs)
             for event, signature, params in [
                 ("onStartNative", "(J)V", ()),
@@ -261,7 +271,11 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
                 if jni.launch is not None and jni.launch.done:
                     if host.scheduler.progress:
                         host.scheduler.progress(host)
-                    result["paused"] = "in world" if goal == "world" else "python ready"
+                    result["paused"] = {
+                        "world": "in world",
+                        "hud": "hud ready",
+                        "python": "python ready",
+                    }[goal]
                     break
                 if jni.ready_at is not None:
                     if goal == "ready":
@@ -357,10 +371,13 @@ class Progress:
                 "assets": len(host.asset_reads),
                 "swaps": host.angle.info["swaps"] if host.angle else 0,
                 "heap_reuses": host.heap.reused,
+                "heap_mapped_bytes": host.heap.end - HEAP_BASE,
                 "engine_ready": host.jni.ready_at is not None,
                 "stage": stage,
                 "probe": launch.proof if launch else None,
                 "in_world": bool(launch and launch.in_world),
+                "top_screen": host.jni.top_screen,
+                "hud": launch.hud.copy() if launch and launch.hud else None,
             }
         )
 
@@ -391,6 +408,9 @@ if __name__ == "__main__":
         action="store_true",
         help="run until setRuntimeMsg reports engineIsReady (requires --angle)",
     )
+    parser.add_argument(
+        "--retry-imports", action="store_true", help="pause on missing adapters for interactive reload"
+    )
     parser.add_argument("--progress", action="store_true", help="periodic JSON status on stderr")
     parser.add_argument(
         "--until-interpreter",
@@ -408,9 +428,14 @@ if __name__ == "__main__":
         help="launch an isolated offline test world and confirm it via game Python",
     )
     parser.add_argument(
+        "--until-hud",
+        action="store_true",
+        help="wait for a confirmed level, gameplay UI and a subsequent frame",
+    )
+    parser.add_argument(
         "--world-config",
         type=Path,
-        help="mount one native agent_core world JSON read-only (requires --until-world)",
+        help="mount one native agent_core world JSON read-only (requires --until-world or --until-hud)",
     )
     args = parser.parse_args()
     try:
@@ -424,10 +449,12 @@ if __name__ == "__main__":
             args.ticks,
             native_libc=args.native_libc,
             fast=args.fast,
+            on_missing=prompt_retry if args.retry_imports else None,
             until_ready=args.until_ready,
             until_interpreter=args.until_interpreter,
             until_python=args.until_python,
             until_world=args.until_world,
+            until_hud=args.until_hud,
             world_config=args.world_config,
             progress=Progress(lambda item: print(json.dumps(item), file=sys.stderr, flush=True))
             if args.progress

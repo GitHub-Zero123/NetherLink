@@ -96,7 +96,7 @@ $r | Format-List paused,blocked,ticks,guest_ms,heap,graphics
 `guest_ms` 是客端时间，不代表实际用时。
 
 [GuestHeap](heap.py) 对可释放的 C 分配按 16 字节对齐尺寸复用，JNI 句柄另按会话生命周期分配。
-初始映射 128 MiB，按需扩展，地址空间上限 1,536 MiB。堆位于线程栈与共享库之间，不预先提交全部页。本次 180 tick 复用 4,597,737 次，映射 240 MiB，
+初始映射 128 MiB，按需扩展，地址空间上限 2,560 MiB。堆位于线程栈与共享库之间，不预先提交全部页。本次 180 tick 复用 4,597,737 次，映射 240 MiB，
 存活的 malloc 请求约 124 MiB。这不含引擎 ELF、GPU、Python 元数据等，不是整个进程的工作集。
 
 ### 可选 Win64 原生短调用模块
@@ -104,7 +104,10 @@ $r | Format-List paused,blocked,ticks,guest_ms,heap,graphics
 Windows x64 + MSVC，使用已安装的 Unicorn 2.1.4 wheel 的头文件及同一份 DLL。
 模块处理短 memcpy/memmove、memset、memcmp、memchr、strlen、strcmp、strncmp，
 并为 malloc/free、互斥锁加锁解锁直接转发参数，复用宿主的分配器和调度器。
-新 DLL 在满足目标缓冲区长度约束时还处理部分 `__*_chk` 接口；旧版 v1 自动回退。
+新 DLL 在满足目标缓冲区长度约束时还处理部分 `__*_chk` 接口，以及 `ldexpf`；旧版 v1 自动回退。
+一次本地进世界调试中，`ldexpf` 经 Python 调用了 6,291,456 次。用同一段 AArch64 循环测试 10 万次
+`ldexpf(1.5f, 0)`，旧 DLL 回退耗时 3.44 秒，新 DLL 原生路径耗时 0.014 秒。
+这只是单项吞吐，不是完整启动加速比。
 超出范围和其他接口仍由 Python 处理。只传入自己构建的可信 DLL。
 
 ```powershell
@@ -161,6 +164,14 @@ angle、offline 的方法修改。改初始化、数据布局、加载器、DLL 
 真实回归测试可设 `$env:NL_WARM_PROBE='1'`，运行
 `python -m unittest tools.spike.apk_host.test_checkpoint -v`，比较不中断运行和恢复后连续两轮的输出。
 
+### 缺少接口时，就地重试
+
+长时间调试可给 `run.py` 或 `warm.ps1` 追加 `--retry-imports`。缺少 libc、JNI 或 GLES 适配时，
+运行暂停，stderr 打印线程、tick 和缺少的接口。修改适配方法后输入 `r`，重载并在同一 guest 调用处重试；
+`q` 或输入结束则按原来的失败路径返回。不需要重新走 ARM64 启动或重放已接受的进世界脚本。
+只处理显式标记为 `MissingAdapter` 的未处理调用，不捕获内存错误、RPC 失败或其他异常。
+这是交互调试模式，CI 不要加。改 ABI、初始化、存储布局仍需重启。
+
 ### 等引擎回调，而不是猜进度
 
 ```powershell
@@ -170,7 +181,7 @@ $r = Get-Content -Raw "$work/ready.json" | ConvertFrom-Json
 $r | Format-List engine_ready,ready_at_tick,top_screen,paused,blocked,heap
 ```
 
-停止条件 `--ticks`、`--until-ready`、`--until-interpreter`、`--until-python`、`--until-world` 互斥。`--until-*` 在第 180 次 tick 后给资源线程更长的 CPU 时间片，
+停止条件 `--ticks`、`--until-ready`、`--until-interpreter`、`--until-python`、`--until-world`、`--until-hud` 互斥。`--until-*` 在第 180 次 tick 后给资源线程更长的 CPU 时间片，
 最多轮询 4,096 次。只在收到 `MainActivity.setRuntimeMsg` 的 JSON 字段
 `native_call_rn == "event:engineIsReady()"` 时置 `engine_ready`。这是 Android 版
 [OfflineLauncher](../../../android/app/src/main/java/dev/netherlink/game/OfflineLauncher.java)
@@ -192,6 +203,7 @@ stdout 仍是最终 JSON。ANGLE 也可能向 stderr 写入编译器警告。
 | `--until-interpreter` | 从客端的 `sys.modules` 确认游戏模块 `clientlevel` 已加载，不发送 RPC |
 | `--until-python` | 游戏自己算出 6 × 7，通过 `nativeJsCall` 回传答案和解释器版本 |
 | `--until-world` | 上述 RPC 验证通过，启动脚本返回成功且 `clientlevel` 确认存在有效关卡 |
+| `--until-hud` | 仍在关卡中，游戏报告玩法界面，随后出现有绘制调用的非纯色新帧 |
 
 ```powershell
 python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-interpreter --progress > "$work/interpreter.json"
@@ -227,6 +239,22 @@ $r.offline | ConvertTo-Json -Depth 5
 只读探测在收到 `Reject(-1)` 后可重试，确认关卡时也会重试尚未就绪的结果；启动脚本至多提交一次。
 只有 `offline.in_world=true` 才表示收到了进世界的确认。
 
+要等到玩法画面，使用更严格的目标（热测对应 `--hud`，不与 `--world` 同用）：
+
+```powershell
+$frame = Join-Path $work "hud-$(Get-Date -Format yyyyMMdd-HHmmss).png"
+python -B "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --fast --until-hud --progress --frame $frame > "$work/hud.json"
+$r = Get-Content -Raw "$work/hud.json" | ConvertFrom-Json
+$r | Format-List paused,blocked,ticks,top_screen
+$r.offline.hud
+```
+
+`--until-hud` 只在关卡 ID 有效后，按 Android 运行时的规则隐藏已知的 `launcher_scene`，
+再用客端 `GetTopUI()` 确认 `hud_screen` 或 `in_game_play_screen`。不会把超时当作成功。
+`offline.hud` 记录关卡 ID、界面名、启动器处理结果和后续帧号；
+`paused="hud ready"` 用于定位可见画面，不证明键鼠输入或帧率达标。
+需长测时可设 `$env:NL_HUD_PROBE='1'` 再运行 `python -m unittest tools.spike.apk_host.test_offline.OfflineTests.test_real_hud`。
+
 **实测：Python RPC 已通过。** 3.10.100.301421 + Win64 加速 DLL + `--fast`，一次独立冷启动
 耗时 381 秒（同时有其他测试）。第 599 tick 收到引擎事件，第 600、604 tick 收到 `Reject(-1)`，
 第 661 tick 收到成功码 0 和 `{"ret":[42,"2.7.13"]}`，`paused="python ready"`，`import_errors={}`。
@@ -242,10 +270,15 @@ $r.offline | ConvertTo-Json -Depth 5
 `offline.save_files` 只记录文件的逻辑字节数，不能替代 `in_world`。默认不写入 Windows 存档目录。
 
 调试记录：从第 655 tick 恢复的旧会话在第 694 tick 出现原生内存访问错误。
-另一轮不使用快照的启动在补齐适配接口后继续到了第 907 tick；其中第 897 tick 的
-`top_screen` 是 `world_loading_progress_screen - local_world_load`，随后客端记录了
-`Player connected: NetherLink`。会话中断前未收到有效关卡确认，尚不能据此判断可玩。
-复测这段应给足 tick 预算，例如 `warm.ps1 --at 655 --steps 500 --world`。
+不经过快照的会话已到 `world_loading_progress_screen - local_world_load`，客端记录了
+`Player connected: NetherLink`。另一次冷启动中，第 908 tick 耗尽了原来的 1,536 MiB 客端堆。
+扩容并续跑后，记录到 67,355 次资源请求、893 次换帧；此时 `uc_emu_start` 返回 Windows
+原生写访问错误。未确认根因；非快照模式也可能发生。未收到有效关卡确认，尚不能据此判断可玩。
+
+该会话停止时，堆映射约 1,872 MiB，存活 malloc 请求约 871 MiB；差额还包含宿主句柄、
+对齐填充和等待复用的块。现在大于 4 KiB 的分配每翻倍分成 16 个大小档，允许相近大小的纹理缓冲复用，
+客端可访问的逻辑长度仍按请求记录。扩容和分档不代表转译器访问错误已解决。
+复测这段应给足 tick 预算，例如 `warm.ps1 --at 655 --steps 500 --hud --retry-imports`。
 
 ```powershell
 python -m unittest tools.spike.apk_host.test_offline -v
@@ -300,7 +333,7 @@ $files = Join-Path $work 'sample-files'
 & $env:NL_WORLD_STORE $files world.list
 ```
 
-给 `--until-world` 追加 `--world-config "$files/nl/worlds/win64_test.json"`，将单份配置快照
+给 `--until-world` 或 `--until-hud` 追加 `--world-config "$files/nl/worlds/win64_test.json"`，将单份配置快照
 只读挂到 `/data/files/nl/worlds`，世界 ID 取自配置。不会把 Windows 目录暴露给 APK。
 测试验证了 C++ 创建、更新、枚举、客端读取和启动请求参数；没有验证游戏已消费配置。
 这不是双向同步，世界数据和资源包仍需单独挂载。

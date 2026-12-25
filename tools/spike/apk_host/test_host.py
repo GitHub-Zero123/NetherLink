@@ -35,6 +35,57 @@ class HostTest(unittest.TestCase):
         self.assertEqual(host.jni.strings[ref], "arm64")
         self.assertEqual(host.calls["jni:167"], 1)
 
+    def test_retry_does_not_reenter_guest(self):
+        for dll in [None] + ([os.environ["NL_NATIVE_LIBC"]] if os.getenv("NL_NATIVE_LIBC") else []):
+            with self.subTest(native=bool(dll)):
+                self._check_retry(dll)
+
+    def _check_retry(self, dll):
+        from unicorn.arm64_const import (
+            UC_ARM64_REG_LR,
+            UC_ARM64_REG_PC,
+            UC_ARM64_REG_SP,
+        )
+
+        host = Host(native_libc=dll)
+        if host.native_libc:
+            self.addCleanup(host.native_libc.close)
+        saved = []
+
+        def context():
+            return (
+                host.thread,
+                *(host.uc.reg_read(k) for k in (UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_LR)),
+            )
+
+        def retry(current, error):
+            self.assertIs(current, host)
+            self.assertIn("missing", str(error))
+            saved.append(context())
+
+            def dispatch(name, a, b, c, d):
+                self.assertEqual(context(), saved[0])
+                self.assertEqual((name, a, b, c, d), ("missing", 1, 2, 3, 4))
+                return 42
+
+            current.dispatch = dispatch
+            return True
+
+        host.on_missing = retry
+        self.assertEqual(host.call("custom", host.trap("missing"), 1, 2, 3, 4), 42)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(host.calls["missing"], 1)
+
+    def test_retry_declined_and_unrelated_errors_not_retried(self):
+        host = Host()
+        errors = []
+        host.on_missing = lambda h, e: errors.append(str(e))
+        with self.assertRaisesRegex(RuntimeError, "unimplemented import"):
+            host.call("custom", host.trap("missing"))
+        with self.assertRaisesRegex(RuntimeError, "buffer too small"):
+            host.call("copy", host.trap("__memcpy_chk"), 0, 0, 3, 2)
+        self.assertEqual(errors, ["unimplemented import missing"])
+
     def test_missing_import_does_not_return_zero(self):
         host = Host()
         with self.assertRaisesRegex(RuntimeError, "unimplemented import missing"):
@@ -357,6 +408,30 @@ class HostTest(unittest.TestCase):
         self.assertEqual(s.threads[2].io_result, (1 << 64) - 1)
         self.assertEqual(h.read(s.threads[2].errno, 4), struct.pack("<i", 110))
 
+    def test_world_loading_float_math_uses_arm64_registers(self):
+        import math
+
+        from unicorn.arm64_const import UC_ARM64_REG_S0, UC_ARM64_REG_S1
+
+        h = Host()
+
+        def bits(f):
+            return struct.unpack("<I", struct.pack("<f", f))[0]
+
+        for name, a, b, expected in (
+            ("atanf", 1, 0, math.pi / 4),
+            ("tanf", 0, 0, 0),
+            ("acosf", 0, 0, math.pi / 2),
+            ("asinf", 0, 0, 0),
+            ("exp2f", 3, 0, 8),
+            ("log10f", 100, 0, 2),
+            ("hypotf", 3, 4, 5),
+        ):
+            h.uc.reg_write(UC_ARM64_REG_S0, bits(a))
+            h.uc.reg_write(UC_ARM64_REG_S1, bits(b))
+            h.dispatch(name, 0, 0, 0, 0)
+            self.assertEqual(h.uc.reg_read(UC_ARM64_REG_S0), bits(expected), name)
+
     def test_python_frexp_ldexp_signed_exponent(self):
         from unicorn.arm64_const import UC_ARM64_REG_D0
 
@@ -422,6 +497,27 @@ class HostTest(unittest.TestCase):
         s.spawn(h.trap("gettid"), 0)
         third = s.spawn(h.trap("gettid"), 0)
         self.assertEqual(s.choose(after=2).tid, third)
+
+    def test_texture_buffer_reuse_preserves_exact_guest_extent(self):
+        from .heap import LIMIT
+
+        h = Host()
+        self.assertLess(HEAP + LIMIT, 1 << 32)
+        p = h.heap.malloc(427280)
+        h.heap.free(p)
+        top = h.heap.top
+        q = h.heap.malloc(427500)
+        self.assertEqual(q, p)
+        self.assertEqual(h.heap.top, top)
+        self.assertEqual(h.heap.remaining(q), 427500)
+        self.assertEqual(h.heap.remaining(q + 427500), 0)
+        self.assertEqual(h.heap.realloc(q, 427520), q)
+        self.assertEqual(h.heap.remaining(q), 427520)
+        for n in (4096, 4097, 8191, 8192, 8193, 427280, 1 << 25):
+            cap = h.heap.capacity(n)
+            self.assertGreaterEqual(cap, n)
+            self.assertLessEqual(cap, n + n // 16)
+            self.assertEqual(cap % 16, 0)
 
     def test_guest_heap_grows_in_chunks(self):
         h = Host()
@@ -506,6 +602,17 @@ class HostTest(unittest.TestCase):
 
         def call(name, *args):
             return h.call(name, h.trap(name), *args)
+
+        from unicorn.arm64_const import UC_ARM64_REG_S0
+
+        for power, expected in ((2, 6.0), (0xFFFFFFFE, 0.375)):
+            h.uc.reg_write(UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", 1.5))[0])
+            call("ldexpf", power)
+            self.assertEqual(
+                h.uc.reg_read(UC_ARM64_REG_S0), struct.unpack("<I", struct.pack("<f", expected))[0]
+            )
+        if h.native_libc.max_op >= 15:
+            self.assertEqual(h.native_libc.counts()["ldexpf"], 2)
 
         # Native register handling still uses exactly the host allocator.
         address = call("malloc", 32)

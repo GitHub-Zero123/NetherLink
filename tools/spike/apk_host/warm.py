@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import importlib
 import json
 import sys
 import time
@@ -16,29 +15,14 @@ if not __package__:
 
 from unicorn import UcError
 
-from . import angle, file_api, jni, offline, runtime, scheduler
+from . import offline, runtime
+from .adapters import bind_adapters, prompt_retry, reload_adapters
 from .checkpoint import Checkpoint, RecordedAngle
 from .run import MAX_TICKS, TRACY, Progress, _bootstrap, advance
 
 
 def emit(event):
     print(json.dumps(event), flush=True)
-
-
-def reload_adapters():
-    # Keep native resources and object state. Only method changes are safe:
-    # no constructor, storage schema, native ABI or initialization changes.
-    for module in (offline, jni, file_api, scheduler, angle, runtime):
-        importlib.reload(module)
-
-
-def bind_adapters(host):
-    # After a reload the saved objects still have their original classes.
-    host.__class__ = runtime.Host
-    host.jni.__class__ = jni.Jni
-    host.file_api.__class__ = file_api.FileAPI
-    host.scheduler.__class__ = scheduler.Scheduler
-    host.angle.renderer.__class__ = angle.Angle
 
 
 def summary(host):
@@ -51,19 +35,22 @@ def summary(host):
     }
 
 
-def trial(snapshot, count, *, reload=False, probe=False, world=False):
+def trial(snapshot, count, *, reload=False, probe=False, world=False, hud=False):
     start = time.perf_counter()
     host = snapshot.host
     snapshot.restore()
     if reload:
         reload_adapters()
     bind_adapters(host)
+    world = world or hud
     probe = probe or world
     if probe:
         if not host.rpc_entry:
             raise RuntimeError("guest has no nativeJsCall entry")
         offline.OfflineLaunch.check_assets(host.fs)
         host.jni.launch = offline.OfflineLaunch(host.rpc_entry, world=world)
+        if hud:
+            host.jni.launch.enable_hud()
     restored = time.perf_counter()
     target = host.jni.ticks + count
     report = {}
@@ -90,6 +77,9 @@ def main():
     parser.add_argument("--angle", required=True)
     parser.add_argument("--native-libc")
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument(
+        "--retry-imports", action="store_true", help="pause on missing adapters for interactive reload"
+    )
     parser.add_argument("--at", type=int, default=25, help="checkpoint after this many ticks")
     parser.add_argument("--steps", type=int, default=7, help="number of ticks in each trial")
     mode = parser.add_mutually_exclusive_group()
@@ -97,6 +87,7 @@ def main():
     mode.add_argument(
         "--world", action="store_true", help="launch an isolated world after the checkpoint"
     )
+    mode.add_argument("--hud", action="store_true", help="wait for a rendered gameplay UI after entry")
     parser.add_argument("--repeat", type=int, help="non-interactive number of trials")
     args = parser.parse_args()
     if not 1 <= args.at <= MAX_TICKS or not 1 <= args.steps <= MAX_TICKS:
@@ -116,6 +107,8 @@ def main():
             stack.callback(host.native_libc.close)
         if args.fast:
             host.native_libc.enable_block_budget()
+        if args.retry_imports:
+            host.on_missing = prompt_retry
         host.until_ready = True
         host.scheduler.progress = Progress(
             lambda event: print(json.dumps(event), file=sys.stderr, flush=True)
@@ -127,15 +120,17 @@ def main():
         host.scheduler.progress = None
         snapshot = Checkpoint(host)
         emit({"checkpoint_s": round(time.perf_counter() - start, 4), **summary(host)})
+        mode_args = {"probe": args.probe, "world": args.world, "hud": args.hud}
         if args.repeat:
             failed = False
             for _ in range(args.repeat):
-                report = trial(snapshot, args.steps, probe=args.probe, world=args.world)
+                report = trial(snapshot, args.steps, **mode_args)
                 emit(report)
                 failed |= (
                     "blocked" in report
                     or (args.probe and not report["offline"]["probe"])
                     or (args.world and not report["offline"]["in_world"])
+                    or (args.hud and report["offline"]["hud"]["frame"] is None)
                 )
             return 2 if failed else 0
         print("Enter: run | r: reload adapters and run | q: quit", file=sys.stderr, flush=True)
@@ -147,7 +142,7 @@ def main():
                 print("Expected Enter, r or q", file=sys.stderr, flush=True)
                 continue
             try:
-                emit(trial(snapshot, args.steps, reload=cmd == "r", probe=args.probe, world=args.world))
+                emit(trial(snapshot, args.steps, reload=cmd == "r", **mode_args))
             except (SyntaxError, ImportError) as exc:
                 emit({"reload_error": str(exc)})
             except (RuntimeError, UcError, KeyError, ValueError, TypeError) as exc:

@@ -1,6 +1,7 @@
 // Hot guest libc calls. Never dereference a guest address as a host pointer.
 #include <unicorn/unicorn.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -20,7 +21,8 @@ namespace {
         unlock,
         checked_length,
         checked_copy,
-        checked_fill
+        checked_fill,
+        scale_float
     };
 
     struct Slot {
@@ -53,6 +55,18 @@ namespace {
     // Only short transfers fit this path. Larger buffers and exceptional cases
     // are left to the ordinary host implementation with its detailed diagnostics.
     bool execute(uc_engine* cpu, Operation op, uint64_t& result) {
+        if (op == Operation::scale_float) {
+            // ldexpf(float, int): AAPCS64 uses S0 and W0, not S0 and S1.
+            float   value{};
+            int32_t exponent{};
+            if (uc_reg_read(cpu, UC_ARM64_REG_S0, &value) != UC_ERR_OK
+                || uc_reg_read(cpu, UC_ARM64_REG_W0, &exponent) != UC_ERR_OK)
+                return false;
+            value = std::ldexp(value, exponent);
+            if (!std::isfinite(value)) return false;
+            result = 0;
+            return uc_reg_write(cpu, UC_ARM64_REG_S0, &value) == UC_ERR_OK;
+        }
         uint64_t a{}, b{}, c{};
         if (uc_reg_read(cpu, UC_ARM64_REG_X0, &a) != UC_ERR_OK || uc_reg_read(cpu, UC_ARM64_REG_X1, &b) != UC_ERR_OK
             || uc_reg_read(cpu, UC_ARM64_REG_X2, &c) != UC_ERR_OK)
@@ -162,5 +176,5 @@ extern "C" __declspec(dllexport) uc_err nl_libc_attach_budget(uc_engine* cpu, in
 }
 
 extern "C" __declspec(dllexport) uint32_t nl_libc_max_operation() {
-    return static_cast<uint32_t>(Operation::checked_fill);
+    return static_cast<uint32_t>(Operation::scale_float);
 }
