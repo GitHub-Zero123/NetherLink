@@ -27,6 +27,12 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(NetherLinkTarget)
 
+# 网页后台：只构建浏览器里的工作台（docs/server.md），命令由服务器上的 nlk 执行。
+if(EMSCRIPTEN)
+    add_subdirectory(src/host/web)
+    return()
+endif()
+
 # 运行侧：PC 构建 daemon 与 CLI；Android 构建 agent。两端都构建 common/proto/link。
 if(ANDROID)
     set(NETHERLINK_SIDE "agent")

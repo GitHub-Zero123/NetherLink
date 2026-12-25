@@ -181,6 +181,7 @@ nlk test .\check_players.py --repeat 3 --json
 ## 更多文档
 
 - [AI Agent 使用说明](docs/agents.md) · 也可运行 `nlk guide`；用 `nlk schema --json` 查看当前版本可用的命令
+- [用 Docker 运行：MCP 与网页后台](docs/server.md) · 让 Claude 等 Agent 经公网 MCP 调试，自己在浏览器里用工作台
 - [构建与测试](docs/build.md) · 编译 Windows / macOS 工具和 Android APK
 - [验证记录](docs/spike-results.md) · 早期原型的测试环境与结果
 - [设计文档](docs/design.md) · 架构、实现细节与开发计划

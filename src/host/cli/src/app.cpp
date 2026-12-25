@@ -101,8 +101,10 @@ int run(
         } catch (const std::exception&) { /* Observers must not change the CLI result. */
         }
     };
+    // The web console (server/) polls through this program, the desktop in its own process.
+    const bool workbench = environment.desktop || (environment.get && environment.get("NLK_ACTOR") == "WEB");
     if (command->name != "daemon"
-        && !(environment.desktop && (command->name == "logs" || command->name == "devices" || command->name == "fps"))) {
+        && !(workbench && (command->name == "logs" || command->name == "devices" || command->name == "fps"))) {
         context.onConnected = [&](const host::DaemonInfo& info) {
             if (observed) return;
             auto actor = environment.desktop ? std::string("GUI") : std::string("CLI");

@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+# nlk, its MCP server and the web console. Build from the repository root, with submodules:
+#   docker compose -f docker/compose.yaml build
+
+FROM debian:trixie-slim AS nlk
+RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ ninja-build python3
+COPY CMakeLists.txt /src/
+COPY cmake /src/cmake
+COPY docs /src/docs
+COPY external /src/external
+COPY third_party /src/third_party
+COPY src /src/src
+RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNETHERLINK_BUILD_TESTS=OFF -DNETHERLINK_BUILD_SPIKES=OFF -DNETHERLINK_BUILD_DEV_TOOLS=OFF \
+        -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+    && cmake --build /build --target nlk \
+    && strip /build/src/host/cli/nlk
+
+FROM emscripten/emsdk:7.0.5 AS workbench
+RUN apt-get update && apt-get install -y --no-install-recommends ninja-build
+COPY CMakeLists.txt /src/
+COPY cmake /src/cmake
+COPY docs /src/docs
+COPY external /src/external
+COPY third_party /src/third_party
+COPY src /src/src
+RUN emcmake cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /build
+
+FROM python:3.13-slim-trixie AS fonts
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-mono
+RUN pip install --no-cache-dir fonttools==4.69.1
+COPY src/host/web/fonts.py /
+RUN python /fonts.py /fonts
+
+FROM tailscale/tailscale:stable AS tailscale
+# A new volume takes its owner from these directories.
+RUN mkdir -p /state /socket && chown 10001:10001 /state /socket
+USER 10001:10001
+# Not the image's own start script: that one signs in by itself and exits when signed out. The server
+# does both, from the console or nlkctl.
+ENTRYPOINT ["tailscaled", "--tun=userspace-networking", "--statedir=/state", "--socket=/socket/tailscaled.sock"]
+
+FROM python:3.13-slim-trixie AS server
+COPY server/requirements.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+COPY server/pyproject.toml /tmp/server/
+COPY server/netherlink_server /tmp/server/netherlink_server
+RUN pip install --no-cache-dir --no-deps /tmp/server && rm -r /tmp/server \
+    && mkdir /data /socket && chown 10001:10001 /data /socket
+COPY --from=nlk /build/src/host/cli/nlk /usr/local/bin/
+COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/
+COPY --from=workbench /build/site /opt/netherlink/site
+COPY --from=fonts /fonts /opt/netherlink/site
+COPY LICENSE THIRD_PARTY_NOTICES.md /opt/netherlink/
+ENV HOME=/data NLK_HOME=/data PYTHONUNBUFFERED=1
+USER 10001:10001
+VOLUME /data
+HEALTHCHECK --interval=30s --timeout=6s --start-period=20s CMD ["netherlink-server", "healthcheck"]
+CMD ["netherlink-server"]
