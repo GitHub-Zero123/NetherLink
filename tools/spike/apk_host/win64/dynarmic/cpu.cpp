@@ -1,5 +1,5 @@
 // Win64 only. All guest addresses are translated through this instance's mappings.
-#include "../guest_ops.hpp"
+#include "cpu_api.hpp"
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/shared_code_cache.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -12,21 +12,12 @@
 #include <stdexcept>
 #include <vector>
 
-namespace {
+namespace nldyn {
     namespace A64                  = Dynarmic::A64;
     using Addr                     = uint64_t;
     constexpr Addr     page        = 4096;
     constexpr unsigned addressBits = 35;
     constexpr unsigned R = 1, W = 2, X = 4;
-
-    // Flat C ABI, also used for parked threads. Never serialize JIT pointers.
-    struct State {
-        std::array<uint64_t, 31>    x;
-        uint64_t                    sp, pc, tls;
-        std::array<A64::Vector, 32> v;
-        uint32_t                    pstate, fpcr, fpsr, reserved;
-    };
-    static_assert(sizeof(State) == 800);
 
     struct Region {
         Addr                       end;
@@ -224,7 +215,7 @@ namespace {
             const auto op   = slot.op;
             const auto x    = jit->GetRegisterData();
             uint64_t   result{};
-            if (op >= Operation::allocate && op <= Operation::unlock) {
+            if (op >= Operation::allocate && op <= Operation::unlock && bridge.unary) {
                 result = bridge.unary(static_cast<uint32_t>(op), x[0]);
             } else if (op == Operation::scale_float) {
                 auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
@@ -232,7 +223,7 @@ namespace {
                 jit->SetVector(0, {std::bit_cast<uint32_t>(value), 0});
             } else if (op == Operation::fallback || !guest::transfer(mem, op, x[0], x[1], x[2], x[3], result)) {
                 // Never mutate PC or invalidate translated code inside a JIT
-                // callback. Python dispatches the call once Run has returned.
+                // callback. The host dispatches the call once Run has returned.
                 event = 1;
                 jit->HaltExecution();
                 return;
@@ -280,55 +271,55 @@ namespace {
         }
         return -1;
     }
-} // namespace
 
-#define ABI extern "C" __declspec(dllexport)
-ABI Cpu* nl_dyn_create(guest::Bridge* bridge, Addr stop, const wchar_t* cacheDir) noexcept {
-    try {
-        return new Cpu(*bridge, stop, cacheDir);
-    } catch (...) {
-        return nullptr;
+
+    Cpu* nl_dyn_create(guest::Bridge* bridge, Addr stop, const wchar_t* cacheDir) noexcept {
+        try {
+            return new Cpu(*bridge, stop, cacheDir);
+        } catch (...) {
+            return nullptr;
+        }
     }
-}
-ABI void        nl_dyn_destroy(Cpu* cpu) { delete cpu; }
-ABI const char* nl_dyn_error(Cpu* cpu) { return cpu->error; }
-ABI void        nl_dyn_stop(Cpu* cpu) { cpu->jit->HaltExecution(); }
-ABI int         nl_dyn_run(Cpu* cpu, State* state, uint64_t* budget, bool switched) {
-    return checked(cpu, [&] { return cpu->run(*state, *budget, switched); });
-}
-ABI int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {
-    return checked(cpu, [&] {
-        if (cpu->started && cpu->mem.executable(start, size)) cpu->jit->InvalidateCacheRange(start, size);
-        cpu->mem.change(start, size, mode, op);
-        return 0;
-    });
-}
-ABI size_t nl_dyn_regions(Cpu* cpu, uint64_t* out, size_t count) { return cpu->mem.list(out, count); }
-ABI int    nl_dyn_copy(Cpu* cpu, Addr p, void* data, size_t n, bool write) {
-    return checked(cpu, [&] {
-        // Debugger/loader writes may initialize read-only ELF segments.
-        if (write && cpu->started && cpu->mem.executable(p, n)) cpu->jit->InvalidateCacheRange(p, n);
-        bool ok = write ? cpu->mem.copy<true>(p, data, n, 0) : cpu->mem.copy<false>(p, data, n, 0);
-        if (!ok) throw std::runtime_error("unmapped host transfer");
-        return 0;
-    });
-}
-ABI int nl_dyn_register(Cpu* cpu, const char* identity, Addr addr, size_t size) {
-    return checked(cpu, [&] {
-        cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->MemoryReadCode(p); }, false);
-        return 0;
-    });
-}
-ABI int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
-    return checked(cpu, [&] {
-        cpu->cache->FlushPersistence();
-        auto s = cpu->cache->GetStatistics();
-        out[0] = cpu->jit->GetCacheStatistics().compiled_blocks;
-        out[1] = s.compiled_blocks;
-        out[2] = s.restored_blocks;
-        out[3] = s.persisted_regions;
-        out[4] = s.persistence_failures;
-        out[5] = cpu->elapsed;
-        return 0;
-    });
-}
+    void        nl_dyn_destroy(Cpu* cpu) { delete cpu; }
+    const char* nl_dyn_error(Cpu* cpu) { return cpu->error; }
+    void        nl_dyn_stop(Cpu* cpu) { cpu->jit->HaltExecution(); }
+    int         nl_dyn_run(Cpu* cpu, State* state, uint64_t* budget, bool switched) {
+        return checked(cpu, [&] { return cpu->run(*state, *budget, switched); });
+    }
+    int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {
+        return checked(cpu, [&] {
+            if (cpu->started && cpu->mem.executable(start, size)) cpu->jit->InvalidateCacheRange(start, size);
+            cpu->mem.change(start, size, mode, op);
+            return 0;
+        });
+    }
+    size_t nl_dyn_regions(Cpu* cpu, uint64_t* out, size_t count) { return cpu->mem.list(out, count); }
+    int    nl_dyn_copy(Cpu* cpu, Addr p, void* data, size_t n, bool write) {
+        return checked(cpu, [&] {
+            // Debugger/loader writes may initialize read-only ELF segments.
+            if (write && cpu->started && cpu->mem.executable(p, n)) cpu->jit->InvalidateCacheRange(p, n);
+            bool ok = write ? cpu->mem.copy<true>(p, data, n, 0) : cpu->mem.copy<false>(p, data, n, 0);
+            if (!ok) throw std::runtime_error("unmapped host transfer");
+            return 0;
+        });
+    }
+    int nl_dyn_register(Cpu* cpu, const char* identity, Addr addr, size_t size) {
+        return checked(cpu, [&] {
+            cpu->cache->RegisterImage(identity, addr, size, [cpu](Addr p) { return cpu->MemoryReadCode(p); }, false);
+            return 0;
+        });
+    }
+    int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
+        return checked(cpu, [&] {
+            cpu->cache->FlushPersistence();
+            auto s = cpu->cache->GetStatistics();
+            out[0] = cpu->jit->GetCacheStatistics().compiled_blocks;
+            out[1] = s.compiled_blocks;
+            out[2] = s.restored_blocks;
+            out[3] = s.persisted_regions;
+            out[4] = s.persistence_failures;
+            out[5] = cpu->elapsed;
+            return 0;
+        });
+    }
+} // namespace nldyn

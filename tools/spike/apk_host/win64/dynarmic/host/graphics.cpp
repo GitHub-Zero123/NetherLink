@@ -1,0 +1,593 @@
+#include "graphics.hpp"
+#include "runtime.hpp"
+#include <windows.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <bit>
+#include <format>
+#include <set>
+
+namespace apk {
+    namespace {
+        struct Module {
+            HMODULE handle;
+            Module(const std::filesystem::path& path) {
+                handle = LoadLibraryExW(
+                    std::filesystem::absolute(path).c_str(),
+                    nullptr,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                );
+                if (!handle) throw std::runtime_error("cannot load ANGLE DLL");
+            }
+            ~Module() { FreeLibrary(handle); }
+            template <class T>
+            T proc(const char* name) const {
+                auto fn = GetProcAddress(handle, name);
+                if (!fn) throw std::runtime_error(string("missing ANGLE symbol ") + name);
+                return std::bit_cast<T>(fn);
+            }
+        };
+        std::vector<EGLint> attributes(Host& host, Addr p, bool pbuffer = false) {
+            std::map<int, int> values;
+            if (p)
+                for (int i = 0;; ++i) {
+                    if (i == 64) throw std::runtime_error("bad EGL attributes");
+                    auto key = host.get<int>(p + i * 8);
+                    if (key == EGL_NONE) break;
+                    values[key] = host.get<int>(p + i * 8 + 4);
+                }
+            if (pbuffer) values[EGL_SURFACE_TYPE] = EGL_PBUFFER_BIT;
+            std::vector<int> list;
+            for (auto& [k, v] : values) {
+                list.push_back(k);
+                list.push_back(v);
+            }
+            list.push_back(EGL_NONE);
+            return list;
+        }
+        constexpr unsigned maxBuffer = 64 << 20;
+    } // namespace
+
+    struct Graphics::Driver {
+        Module                gl, egl;
+        std::map<Addr, void*> handles{{0, nullptr}};
+        EGLDisplay            display{};
+        Symbols               strings;
+        struct ClientArray {
+            GLuint buffer;
+            Addr   source;
+            size_t size;
+        };
+        std::map<std::pair<GLuint, GLuint>, ClientArray> client;
+        std::map<Addr, GLsync>                           syncs;
+        std::map<GLuint, std::pair<Addr, size_t>>        readbacks;
+        std::set<GLenum>                                 errors;
+        explicit Driver(const std::filesystem::path& path) : gl(path / "libGLESv2.dll"), egl(path / "libEGL.dll") {}
+        ~Driver() {
+            if (display) {
+                egl.proc<decltype(&eglMakeCurrent)>("eglMakeCurrent")(display, nullptr, nullptr, nullptr);
+                egl.proc<decltype(&eglTerminate)>("eglTerminate")(display);
+            }
+        }
+    };
+
+    Graphics::Graphics(const std::filesystem::path& path) : driver(std::make_unique<Driver>(path)) {}
+    Graphics::~Graphics() = default;
+
+// Only statically typed, allowlisted calls reach the driver. A dlsym result
+// is a guest SVC trampoline, not an arbitrary Windows function pointer.
+#define GL(fn)  driver->gl.proc<decltype(&fn)>(#fn)
+#define EGL(fn) driver->egl.proc<decltype(&fn)>(#fn)
+    Addr Graphics::dispatch(Host& h, const string& n) {
+        auto& s = h.state();
+        auto& x = s.x;
+        Addr  a = x[0], b = x[1], c = x[2], d = x[3];
+        auto  A = GLuint(a), B = GLuint(b), C = GLuint(c), D = GLuint(d);
+        auto  floatArg = [&](int i) { return std::bit_cast<float>(uint32_t(s.v[i][0])); };
+        auto& handles  = driver->handles;
+        auto  handle   = [&](void* ptr) -> Addr {
+            if (!ptr) return 0;
+            auto ref     = h.alloc(8);
+            handles[ref] = ptr;
+            return ref;
+        };
+        auto str = [&](const void* p) -> Addr {
+            if (!p) return 0;
+            auto  data = static_cast<const char*>(p);
+            auto& id   = driver->strings[data];
+            if (!id) id = h.cstring(data);
+            return id;
+        };
+        auto getInt = [&](GLenum key) {
+            GLint i = 0;
+            GL(glGetIntegerv)(key, &i);
+            return i;
+        };
+        auto bytes = [&](Addr addr, Addr size) {
+            if (size > maxBuffer) throw std::runtime_error("GLES transfer limit");
+            Bytes temp(size);
+            h.read(addr, temp.data(), temp.size());
+            return temp;
+        };
+        if (n == "eglGetDisplay") {
+            driver->display = EGL(eglGetDisplay)(EGL_DEFAULT_DISPLAY);
+            return handle(driver->display);
+        }
+        if (n == "eglInitialize") {
+            int  major = 0, minor = 0;
+            auto ok = EGL(eglInitialize)(handles.at(a), &major, &minor);
+            if (b) h.put(b, major);
+            if (c) h.put(c, minor);
+            return ok;
+        }
+        if (n == "eglQueryString") return str(EGL(eglQueryString)(handles.at(a), B));
+        if (n == "eglChooseConfig") {
+            auto      list  = attributes(h, b, true);
+            int       count = 0;
+            EGLConfig configs[256]{};
+            auto      length = c ? std::min(D, 256u) : 0;
+            auto      ok     = EGL(eglChooseConfig)(handles.at(a), list.data(), c ? configs : nullptr, length, &count);
+            if (ok) {
+                h.put(x[4], count);
+                if (c)
+                    for (int i = 0; i < std::min<int>(count, length); ++i) h.put(c + i * 8, handle(configs[i]));
+            }
+            return ok;
+        }
+        if (n == "eglCreateWindowSurface") {
+            const int attrs[] = {EGL_WIDTH, 1280, EGL_HEIGHT, 720, EGL_NONE};
+            return handle(EGL(eglCreatePbufferSurface)(handles.at(a), handles.at(b), attrs));
+        }
+        if (n == "eglGetConfigAttrib" || n == "eglQueryContext" || n == "eglQuerySurface") {
+            int  value = 0;
+            auto call  = n == "eglGetConfigAttrib" ? EGL(eglGetConfigAttrib)
+                       : n == "eglQueryContext"    ? EGL(eglQueryContext)
+                                                   : EGL(eglQuerySurface);
+            auto ok    = call(handles.at(a), handles.at(b), C, &value);
+            if (ok) h.put(d, value);
+            return ok;
+        }
+        if (n == "eglCreateContext")
+            return handle(EGL(eglCreateContext)(handles.at(a), handles.at(b), handles.at(c), attributes(h, d).data()));
+        if (n == "eglMakeCurrent")
+            return EGL(eglMakeCurrent)(handles.at(a), handles.at(b), handles.at(c), handles.at(d));
+        if (n == "eglDestroyContext") return EGL(eglDestroyContext)(handles.at(a), handles.at(b));
+        if (n == "eglDestroySurface") return EGL(eglDestroySurface)(handles.at(a), handles.at(b));
+        if (n == "eglSwapInterval") return EGL(eglSwapInterval)(handles.at(a), B);
+        if (n == "eglReleaseThread") return EGL(eglReleaseThread)();
+        if (n == "eglWaitClient") return EGL(eglWaitClient)();
+        if (n == "eglGetError") return EGL(eglGetError)();
+        if (n == "eglSwapBuffers") {
+            for (int i = 0; i < 16; i++) {
+                auto err = GL(glGetError)();
+                if (!err) break;
+                if (err == GL_OUT_OF_MEMORY || i == 15) throw std::runtime_error("guest GL failure");
+                driver->errors.insert(err);
+            }
+            auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING), readBuffer = getInt(GL_READ_FRAMEBUFFER_BINDING);
+            if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+            if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            rgba.resize(1280 * 720 * 4);
+            GL(glReadPixels)(0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            if (readBuffer) GL(glBindFramebuffer)(GL_READ_FRAMEBUFFER, readBuffer);
+            if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, buffer);
+            if (GL(glGetError)()) throw std::runtime_error("host GL readback failed");
+            auto ok = EGL(eglSwapBuffers)(handles.at(a), handles.at(b));
+            if (ok) ++swaps;
+            return ok;
+        }
+        if (n == "eglGetProcAddress" || (n == "dlsym" && !a)) {
+            auto symbol = h.text(n == "dlsym" ? b : a);
+            return symbol.starts_with("gl") && GetProcAddress(driver->gl.handle, symbol.c_str()) ? h.trap(symbol) : 0;
+        }
+        if (n == "glGetString") return str(GL(glGetString)(A));
+        if (n == "glGetStringi") return str(GL(glGetStringi)(A, B));
+        if (n == "glGetError") {
+            if (driver->errors.empty()) return GL(glGetError)();
+            return driver->errors.extract(driver->errors.begin()).value();
+        }
+        if (n == "glGetIntegerv" || n == "glGetFloatv") {
+            int count = 1;
+            switch (A) {
+            case GL_MAX_VIEWPORT_DIMS:
+            case GL_ALIASED_LINE_WIDTH_RANGE:
+            case GL_ALIASED_POINT_SIZE_RANGE:
+            case GL_DEPTH_RANGE:
+                count = 2;
+                break;
+            case GL_VIEWPORT:
+            case GL_SCISSOR_BOX:
+            case GL_COLOR_CLEAR_VALUE:
+            case GL_COLOR_WRITEMASK:
+            case GL_BLEND_COLOR:
+                count = 4;
+                break;
+            case GL_COMPRESSED_TEXTURE_FORMATS:
+                count = getInt(GL_NUM_COMPRESSED_TEXTURE_FORMATS);
+                break;
+            case GL_SHADER_BINARY_FORMATS:
+                count = getInt(GL_NUM_SHADER_BINARY_FORMATS);
+                break;
+            case GL_PROGRAM_BINARY_FORMATS:
+                count = getInt(GL_NUM_PROGRAM_BINARY_FORMATS);
+                break;
+            }
+            if (count < 0 || count > 4096) throw std::runtime_error("invalid GL query length");
+            if (n == "glGetIntegerv") {
+                GLint buf[4096]{};
+                GL(glGetIntegerv)(A, buf);
+                h.write(b, buf, count * 4);
+            } else {
+                GLfloat buf[4096]{};
+                GL(glGetFloatv)(A, buf);
+                h.write(b, buf, count * 4);
+            }
+            return 0;
+        }
+        if (n == "glPixelStorei" && (A == GL_PACK_ROW_LENGTH || A == GL_PACK_SKIP_ROWS || A == GL_PACK_SKIP_PIXELS)
+            && B)
+            throw std::runtime_error("non-contiguous pixel packing");
+#define INVOKE(fn, ...)                                                                                                \
+    if (n == #fn) {                                                                                                    \
+        GL(fn)(__VA_ARGS__);                                                                                           \
+        return 0;                                                                                                      \
+    }
+        INVOKE(glClear, A)
+        INVOKE(glClearStencil, A)
+        INVOKE(glViewport, A, B, C, D)
+        INVOKE(glScissor, A, B, C, D)
+        INVOKE(glEnable, A)
+        INVOKE(glDisable, A)
+        INVOKE(glFlush)
+        INVOKE(glFinish)
+        INVOKE(glReleaseShaderCompiler)
+        INVOKE(glColorMask, GLboolean(A), GLboolean(B), GLboolean(C), GLboolean(D))
+        INVOKE(glDepthMask, GLboolean(A))
+        INVOKE(glDepthFunc, A)
+        INVOKE(glStencilMask, A)
+        INVOKE(glStencilMaskSeparate, A, B)
+        INVOKE(glStencilFuncSeparate, A, B, C, D)
+        INVOKE(glStencilOpSeparate, A, B, C, D)
+        INVOKE(glFrontFace, A)
+        INVOKE(glCullFace, A)
+        INVOKE(glBindTexture, A, B)
+        INVOKE(glGenerateMipmap, A)
+        INVOKE(glActiveTexture, A)
+        INVOKE(glBindFramebuffer, A, B)
+        INVOKE(glBindRenderbuffer, A, B)
+        INVOKE(glFramebufferRenderbuffer, A, B, C, D)
+        INVOKE(glReadBuffer, A)
+        INVOKE(glBindBuffer, A, B)
+        INVOKE(glBlendFunc, A, B)
+        INVOKE(glBlendFuncSeparate, A, B, C, D)
+        INVOKE(glBlendEquationSeparate, A, B)
+        INVOKE(glPixelStorei, A, B)
+        INVOKE(glUseProgram, A)
+        INVOKE(glCompileShader, A)
+        INVOKE(glAttachShader, A, B)
+        INVOKE(glDetachShader, A, B)
+        INVOKE(glLinkProgram, A)
+        INVOKE(glDeleteShader, A)
+        INVOKE(glDeleteProgram, A)
+        INVOKE(glUniform1i, A, B)
+        INVOKE(glTexParameteri, A, B, C)
+        INVOKE(glBindVertexArray, A)
+        INVOKE(glEnableVertexAttribArray, A)
+        INVOKE(glDisableVertexAttribArray, A)
+        INVOKE(glClearColor, floatArg(0), floatArg(1), floatArg(2), floatArg(3))
+        INVOKE(glClearDepthf, floatArg(0))
+        INVOKE(glDepthRangef, floatArg(0), floatArg(1))
+        INVOKE(glPolygonOffset, floatArg(0), floatArg(1))
+        INVOKE(glBlendColor, floatArg(0), floatArg(1), floatArg(2), floatArg(3))
+        INVOKE(glLineWidth, floatArg(0))
+        INVOKE(glFramebufferTexture2D, A, B, C, D, int(x[4]))
+#undef INVOKE
+        using Gen = void(GL_APIENTRY*)(GLsizei, GLuint*);
+        using Del = void(GL_APIENTRY*)(GLsizei, const GLuint*);
+        Gen gen   = n == "glGenTextures"      ? GL(glGenTextures)
+                  : n == "glGenBuffers"       ? GL(glGenBuffers)
+                  : n == "glGenFramebuffers"  ? GL(glGenFramebuffers)
+                  : n == "glGenRenderbuffers" ? GL(glGenRenderbuffers)
+                  : n == "glGenVertexArrays"  ? GL(glGenVertexArrays)
+                                              : nullptr;
+        Del del   = n == "glDeleteTextures"      ? GL(glDeleteTextures)
+                  : n == "glDeleteBuffers"       ? GL(glDeleteBuffers)
+                  : n == "glDeleteFramebuffers"  ? GL(glDeleteFramebuffers)
+                  : n == "glDeleteRenderbuffers" ? GL(glDeleteRenderbuffers)
+                  : n == "glDeleteVertexArrays"  ? GL(glDeleteVertexArrays)
+                                                 : nullptr;
+        if (gen || del) {
+            if (a > 4096) throw std::runtime_error("GL object limit");
+            std::vector<GLuint> ids(a);
+            if (gen) {
+                gen(A, ids.data());
+                h.write(b, ids.data(), a * 4);
+            } else {
+                h.read(b, ids.data(), a * 4);
+                del(A, ids.data());
+            }
+            return 0;
+        }
+        if (n == "glTexStorage2D") {
+            auto height = GLuint(x[4]);
+            if (D > 8192 || height > 8192 || uint64_t(D) * height > 16 << 20)
+                throw std::runtime_error("oversized texture");
+            GL(glTexStorage2D)(A, B, C, D, height);
+            return 0;
+        }
+        if (n == "glTexSubImage2D" || n == "glTexImage2D") {
+            bool full = n == "glTexImage2D";
+            auto w = full ? D : GLuint(x[4]), height = GLuint(x[full ? 4 : 5]);
+            auto fmt = GLuint(x[6]), kind = GLuint(x[7]);
+            auto ptr = h.get<Addr>(s.sp);
+            if (fmt != GL_RGBA || kind != GL_UNSIGNED_BYTE || w > 8192 || height > 8192
+                || uint64_t(w) * height > 16 << 20 || getInt(GL_PIXEL_UNPACK_BUFFER_BINDING)
+                || getInt(GL_UNPACK_ROW_LENGTH) || getInt(GL_UNPACK_SKIP_ROWS) || getInt(GL_UNPACK_SKIP_PIXELS)
+                || getInt(GL_UNPACK_ALIGNMENT) > 4)
+                throw std::runtime_error("unsupported texture data layout");
+            auto data = full && !ptr ? Bytes{} : bytes(ptr, w * height * 4);
+            if (full) GL(glTexImage2D)(A, B, C, w, height, int(x[5]), fmt, kind, data.empty() ? nullptr : data.data());
+            else GL(glTexSubImage2D)(A, B, C, D, w, height, fmt, kind, data.data());
+            return 0;
+        }
+        if (n == "glBufferData" && b <= maxBuffer) {
+            auto buf = c ? bytes(c, b) : Bytes{};
+            GL(glBufferData)(A, b, c ? buf.data() : nullptr, D);
+            return 0;
+        }
+        if (n == "glBufferSubData" && b <= maxBuffer && c <= maxBuffer) {
+            GL(glBufferSubData)(A, b, c, bytes(d, c).data());
+            return 0;
+        }
+        if (n == "glCheckFramebufferStatus") return GL(glCheckFramebufferStatus)(A);
+        if (n == "glGetTexParameteriv" && B >= GL_TEXTURE_MAG_FILTER && B <= GL_TEXTURE_WRAP_T) {
+            GLint value{};
+            GL(glGetTexParameteriv)(A, B, &value);
+            h.put(c, value);
+            return 0;
+        }
+        if (n == "glDrawBuffers" && a <= 16) {
+            GLenum list[16]{};
+            h.read(b, list, a * 4);
+            GL(glDrawBuffers)(A, list);
+            return 0;
+        }
+        if (n == "glRenderbufferStorage" && c <= 8192 && d <= 8192 && c * d <= 16 << 20) {
+            GL(glRenderbufferStorage)(A, B, C, D);
+            return 0;
+        }
+        if (n == "glFenceSync") {
+            auto sync = GL(glFenceSync)(A, B);
+            if (!sync) return 0;
+            auto id = h.alloc(8);
+            driver->syncs.emplace(id, sync);
+            return id;
+        }
+        if (n == "glClientWaitSync") return GL(glClientWaitSync)(driver->syncs.at(a), B, std::min<Addr>(c, 100000000));
+        if (n == "glIsSync") return driver->syncs.contains(a);
+        if (n == "glDeleteSync") {
+            if (a) {
+                GL(glDeleteSync)(driver->syncs.at(a));
+                driver->syncs.erase(a);
+            }
+            return 0;
+        }
+        if (n == "glBlitFramebuffer") {
+            GL(glBlitFramebuffer)(
+                A,
+                B,
+                C,
+                D,
+                GLint(x[4]),
+                GLint(x[5]),
+                GLint(x[6]),
+                GLint(x[7]),
+                h.get<GLuint>(s.sp),
+                h.get<GLuint>(s.sp + 8)
+            );
+            return 0;
+        }
+        // Pixel transfers use offsets into a bound PBO. Never pass a guest pointer to the driver.
+        if (n == "glReadPixels" && getInt(GL_PIXEL_PACK_BUFFER_BINDING) && x[4] == GL_RGBA && x[5] == GL_UNSIGNED_BYTE
+            && !x[6] && c <= 8192 && d <= 8192 && c * d <= 16 << 20) {
+            GL(glReadPixels)(A, B, C, D, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            return 0;
+        }
+        if (n == "glMapBufferRange" && A == GL_PIXEL_PACK_BUFFER && D == GL_MAP_READ_BIT && c && c <= maxBuffer
+            && b <= maxBuffer - c) {
+            auto buffer = getInt(GL_PIXEL_PACK_BUFFER_BINDING);
+            if (!buffer) throw std::runtime_error("no pixel buffer bound");
+            auto ptr = GL(glMapBufferRange)(A, b, c, D);
+            if (!ptr) return 0;
+            auto& [ref, capacity] = driver->readbacks[buffer];
+            if (capacity < c) {
+                ref      = h.alloc(c);
+                capacity = c;
+            }
+            h.write(ref, ptr, c);
+            return ref;
+        }
+        if (n == "glUnmapBuffer" && A == GL_PIXEL_PACK_BUFFER) return GL(glUnmapBuffer)(A);
+        if (n == "glInvalidateFramebuffer" && b <= 32) {
+            GLenum list[32]{};
+            h.read(c, list, b * 4);
+            GL(glInvalidateFramebuffer)(A, B, list);
+            return 0;
+        }
+        if (n == "glGetShaderPrecisionFormat") {
+            GLint range[2]{}, p{};
+            GL(glGetShaderPrecisionFormat)(A, B, range, &p);
+            h.write(c, range, 8);
+            h.put(d, p);
+            return 0;
+        }
+        if (n == "glCreateProgram") return GL(glCreateProgram)();
+        if (n == "glCreateShader") return GL(glCreateShader)(A);
+        if (n == "glShaderSource" && b && b <= 64) {
+            std::vector<string>      parts;
+            std::vector<GLint>       lengths;
+            std::vector<const char*> sources;
+            for (unsigned i = 0; i < B; i++) {
+                auto addr   = h.get<Addr>(c + i * 8);
+                auto length = d ? h.get<int>(d + i * 4) : -1;
+                if (length > 1 << 20) throw std::runtime_error("oversized shader");
+                if (length < 0) parts.push_back(h.text(addr));
+                else {
+                    parts.emplace_back(length, 0);
+                    h.read(addr, parts.back().data(), length);
+                }
+            }
+            for (auto& part : parts) {
+                lengths.push_back(int(part.size()));
+                sources.push_back(part.data());
+            }
+            GL(glShaderSource)(A, B, sources.data(), lengths.data());
+            return 0;
+        }
+        if (n == "glGetShaderiv" || n == "glGetProgramiv") {
+            GLint values[3]{};
+            auto  query = n == "glGetShaderiv" ? GL(glGetShaderiv) : GL(glGetProgramiv);
+            query(A, B, values);
+            h.write(c, values, B == 0x8267 ? 12 : 4);
+            return 0;
+        }
+        if (n == "glGetShaderInfoLog" || n == "glGetProgramInfoLog") {
+            if (!b || b > 65536) throw std::runtime_error("invalid log size");
+            auto    query = n == "glGetShaderInfoLog" ? GL(glGetShaderInfoLog) : GL(glGetProgramInfoLog);
+            GLsizei len   = 0;
+            string  strbuf(b, 0);
+            query(A, B, &len, strbuf.data());
+            if (c) h.put(c, len);
+            h.write(d, strbuf.c_str(), len + 1);
+            return 0;
+        }
+        if (n == "glGetUniformLocation" || n == "glGetAttribLocation") {
+            auto query = n == "glGetUniformLocation" ? GL(glGetUniformLocation) : GL(glGetAttribLocation);
+            return query(A, h.text(b).c_str());
+        }
+        if (n == "glBindAttribLocation") {
+            GL(glBindAttribLocation)(A, B, h.text(c).c_str());
+            return 0;
+        }
+        if ((n == "glGetActiveUniform" || n == "glGetActiveAttrib") && c && c <= 65536) {
+            auto    query = n == "glGetActiveUniform" ? GL(glGetActiveUniform) : GL(glGetActiveAttrib);
+            GLsizei len{};
+            GLint   size{};
+            GLenum  type{};
+            string  label(c, 0);
+            query(A, B, C, &len, &size, &type, label.data());
+            if (d) h.put(d, len);
+            if (x[4]) h.put(x[4], size);
+            if (x[5]) h.put(x[5], type);
+            h.write(x[6], label.c_str(), len + 1);
+            return 0;
+        }
+        if (b <= 4096) {
+            if (n == "glUniformMatrix4fv" || n == "glUniformMatrix3fv") {
+                bool               four = n == "glUniformMatrix4fv";
+                std::vector<float> values(b * (four ? 16 : 9));
+                h.read(d, values.data(), values.size() * 4);
+                auto set = four ? GL(glUniformMatrix4fv) : GL(glUniformMatrix3fv);
+                set(A, B, GLboolean(c), values.data());
+                return 0;
+            }
+#define UNIFORM(fn, type, len)                                                                                         \
+    if (n == #fn) {                                                                                                    \
+        std::vector<type> values(b * len);                                                                             \
+        h.read(c, values.data(), values.size() * 4);                                                                   \
+        GL(fn)(A, B, values.data());                                                                                   \
+        return 0;                                                                                                      \
+    }
+            UNIFORM(glUniform1fv, GLfloat, 1)
+            UNIFORM(glUniform2fv, GLfloat, 2)
+            UNIFORM(glUniform3fv, GLfloat, 3)
+            UNIFORM(glUniform4fv, GLfloat, 4)
+            UNIFORM(glUniform1iv, GLint, 1)
+            UNIFORM(glUniform2iv, GLint, 2)
+            UNIFORM(glUniform3iv, GLint, 3)
+            UNIFORM(glUniform4iv, GLint, 4)
+#undef UNIFORM
+        }
+        if (n == "glVertexAttribPointer") {
+            auto key     = std::pair(GLuint(getInt(GL_VERTEX_ARRAY_BINDING)), A);
+            auto stride  = GLsizei(x[4]);
+            auto address = x[5];
+            if (getInt(GL_ARRAY_BUFFER_BINDING)) {
+                if (address > maxBuffer) throw std::runtime_error("vertex offset out of bounds");
+                if (auto old = driver->client.find(key); old != driver->client.end()) {
+                    GL(glDeleteBuffers)(1, &old->second.buffer);
+                    driver->client.erase(old);
+                }
+                GL(glVertexAttribPointer)(A, B, C, GLboolean(D), stride, reinterpret_cast<void*>(address));
+            } else {
+                // The guest can set up an attribute before binding its real vertices.
+                // Never pass a guest address as a Windows pointer, even on a null reset.
+                if (!EGL(eglGetCurrentContext)()) return 0;
+                if (address && address < page && key.first) {
+                    driver->errors.insert(GL_INVALID_OPERATION);
+                    return 0;
+                }
+                size_t extent = 0;
+                if (address >= heapBase) {
+                    auto it = std::upper_bound(h.starts.begin(), h.starts.end(), address);
+                    if (it != h.starts.begin()) {
+                        auto base  = *--it;
+                        auto entry = h.sizes.find(base);
+                        if (entry != h.sizes.end() && address - base < entry->second)
+                            extent = entry->second - (address - base);
+                    }
+                } else if (address >= page) {
+                    // Transient vertices may live on a guest stack, outside malloc.
+                    std::vector<std::array<Addr, 3>> regions(nl_dyn_regions(h.cpu.get(), nullptr, 0));
+                    if (!regions.empty()) nl_dyn_regions(h.cpu.get(), regions.front().data(), regions.size());
+                    for (auto r : regions)
+                        if (r[0] <= address && address <= r[1] && (r[2] & 1)) {
+                            extent = r[1] + 1 - address;
+                            break;
+                        }
+                }
+                if ((address >= page && !extent) || extent > 16 << 20)
+                    throw std::runtime_error(std::format("invalid guest vertex array at {:#x}", address));
+                auto& array = driver->client[key];
+                if (!array.buffer) GL(glGenBuffers)(1, &array.buffer);
+                array.source = address;
+                array.size   = extent;
+                GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
+                GL(glVertexAttribPointer)(A, B, C, GLboolean(D), stride, nullptr);
+                GL(glBindBuffer)(GL_ARRAY_BUFFER, 0);
+            }
+            return 0;
+        }
+        if (n == "glDrawElements" || n == "glDrawArrays") {
+            auto vao  = GLuint(getInt(GL_VERTEX_ARRAY_BINDING));
+            auto prev = getInt(GL_ARRAY_BUFFER_BINDING);
+            for (auto& [key, array] : driver->client)
+                if (key.first == vao) {
+                    GLint enabled{};
+                    GL(glGetVertexAttribiv)(key.second, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+                    if (!enabled) continue;
+                    if (!array.size) {
+                        GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+                        driver->errors.insert(GL_INVALID_OPERATION);
+                        return 0;
+                    }
+                    GL(glBindBuffer)(GL_ARRAY_BUFFER, array.buffer);
+                    GL(glBufferData)(
+                        GL_ARRAY_BUFFER,
+                        array.size,
+                        bytes(array.source, array.size).data(),
+                        GL_STREAM_DRAW
+                    );
+                }
+            GL(glBindBuffer)(GL_ARRAY_BUFFER, prev);
+            if (n == "glDrawElements") {
+                if (!getInt(GL_ELEMENT_ARRAY_BUFFER_BINDING) || d > maxBuffer)
+                    throw std::runtime_error("no element buffer");
+                GL(glDrawElements)(A, B, C, reinterpret_cast<void*>(d));
+            } else GL(glDrawArrays)(A, B, C);
+            ++draws;
+            return 0;
+        }
+        throw std::runtime_error("unsupported graphics import " + n);
+    }
+} // namespace apk

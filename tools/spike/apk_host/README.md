@@ -4,7 +4,51 @@
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
-## 复现（在仓库根目录执行）
+## 推荐：Win64 C++ 宿主
+
+在仓库根目录、x64 MSVC 开发者 PowerShell 中运行。需要 Ninja、Git、CMake、curl、tar 和仓库的
+`third_party/freetype`、`third_party/SDL`、`external/MCDevLink` 子模块。构建自动运行 C++ ZIP / 文件系统测试。
+**无需安装 Windows Python、Unicorn 或 Java**，也不需要启动 Android 模拟器。
+
+```powershell
+$work = (New-Item -ItemType Directory -Force .tmp/apk-host/dyn-check).FullName
+$env:TEMP = $env:TMP = $work
+.\tools\spike\apk_host\win64\dynarmic\build.ps1
+$exe = "$work/host/nl_apk_host.exe"
+$apk = 'local/apk/dev_launcher_3.10.100.301421.apk'
+$angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE DLL 目录
+& $exe engine $apk --activity
+& $exe engine $apk --angle $angle --ticks 32 --frame "$work/first.bmp"
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-rpc
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-hud --frame "$work/world.bmp"
+```
+
+- 核心运行目录只放 `nl_apk_host.exe` 和 `nl_guest_dynarmic.dll`。离屏渲染再提供
+  `libEGL.dll` 和 `libGLESv2.dll`。实测约 6.03 MiB / 18.39 MiB，四文件 ZIP 约 6.80 MiB；
+  不含游戏 APK、可选 JIT 缓存、调试文件和许可证材料。这里测的是本机依赖，不是可公开分发的安装包。
+- `smoke APK` 验证无 DEX 软件绘制；`engine APK --activity` 验证引擎版本、JNI 注册和工作线程。
+  图形模式的 `--ticks N`、`--until-rpc`、`--until-world`、`--until-hud` 互斥。后者依次要求真实回调、
+  有效关卡、游戏 HUD 与后续换帧。失败返回非零并输出所停的接口。`--frame` 只新建 BMP，不覆盖。
+- APK 解析、重定位、调度、JNI、文件系统、图形和启动状态机均为 C/C++。游戏本身依赖内置解释器：
+  离线进世界复用 Android 现有的 `nl_start_world.py` 客端资源，构建时作为数据嵌入；只在游戏内部执行。
+  Windows 不运行脚本，也不带解释器或 .pyd。实时键鼠与暂停菜单的旧实验不等于 C++ 版已经可玩。
+- [Source](win64/dynarmic/host/apk.hpp) 提供只读包资源；通过 `Host::mount` 在启动前替换
+  [Storage](win64/dynarmic/host/storage.hpp)，由业务实现目录、文件替换、可用空间、懒加载与 `File::flush`。
+  默认写入内存，退出丢弃，不访问真实存档。只用可信 APK 和私有的本机缓存目录。
+
+### C++ 实测（开发版 3.10.100.301421）
+
+32 tick 时 17 次换帧、152 次绘制，1280×720 RGB 像素哈希与对照版一致。带缓存的长测中，
+第 599 tick 收到就绪事件，661 收到 RPC 回调，909 确认关卡，987 确认 `win64_test` 的
+`hud_screen`，1077 结束。最后一帧可见草地、天空和控件。全程约 145 秒，包括启动和加载。
+从 HUD 回调到结束的 90 次换帧约 4.56 秒（按日志时间估算），包含地形加载，期间还有另一实例在启动。
+
+另外用临时 C++ 计时版在 HUD 后先等待 90 次换帧，再按“读回 / 不读回 / 不读回 / 读回”
+各测 30 帧。静止视角、离屏、单次短测：正常全帧读回合计约 24.4 FPS，禁用宿主额外读回约
+26.5 FPS。读回约 3.5–3.6 ms/帧；包含寄存器交接的 Dynarmic 运行调用合计约 28–35 ms/帧。
+正常版本仍每帧读回。这不是窗口呈现、移动或联机帧率，也不能据此声称稳定 30 FPS。
+
+## 旧版对照实验（以下命令不属于 C++ 运行时）
 
 Windows x64，实测 Python 3.13 x64。依赖版本见 requirements.txt；使用下面的隔离目录，不写全局 Python 环境。
 
@@ -17,7 +61,7 @@ $src = 'tools/spike/apk_host'
 python -m pip install --disable-pip-version-check --no-cache-dir --target $env:PYTHONPATH -r "$src/requirements.txt"
 ```
 
-### 可选：只构建 Win64 x64 的 Dynarmic 后端
+### 可选：复用 Win64 x64 的 Dynarmic 后端
 
 在仓库根目录的 **x64 Native Tools** 环境中运行（MSVC、CMake 3.24+、Ninja、Git、curl 和 tar）。
 首次构建脚本下载固定的 [Dynarmic 版本](https://github.com/h-sumiya/dynarmic/tree/91b91175be4ea35733da9e40329fad3adef7dfcc)、

@@ -1,0 +1,3 @@
+#pragma once
+// Executed by the game's own interpreter, never by a Windows interpreter.
+constexpr char worldScript[] = R"NL_GUEST(@GUEST_SCRIPT@)NL_GUEST";

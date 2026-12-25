@@ -1,0 +1,677 @@
+#include "runtime.hpp"
+#include "graphics.hpp"
+#include <windows.h>
+#include <bcrypt.h>
+#include <bit>
+#include <cmath>
+#include <format>
+
+namespace apk {
+    namespace {
+        using guest::Operation;
+        const std::unordered_map<string, Operation> fast{
+            {"memcpy", Operation::copy},
+            {"memmove", Operation::copy},
+            {"memset", Operation::fill},
+            {"memcmp", Operation::compare},
+            {"memchr", Operation::find},
+            {"strlen", Operation::length},
+            {"strcmp", Operation::strings},
+            {"strncmp", Operation::prefix},
+            {"__strlen_chk", Operation::checked_length},
+            {"__memcpy_chk", Operation::checked_copy},
+            {"__memmove_chk", Operation::checked_copy},
+            {"__memset_chk", Operation::checked_fill},
+            {"ldexpf", Operation::scale_float}
+        };
+        uint64_t capacity(size_t size) {
+            auto step = size <= 4096 ? 16ull : 1ull << (std::bit_width(size) - 5);
+            return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
+        }
+    } // namespace
+    Host::Host(Source& apk, const wchar_t* cache)
+    : slots((stop - traps) / 8),
+      bridge{traps, slots.size(), slots.data(), nullptr, nullptr},
+      cpu(nldyn::nl_dyn_create(&bridge, stop, cache), nldyn::nl_dyn_destroy),
+      source(apk),
+      caching(cache != nullptr) {
+        if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        using namespace std::chrono;
+        now      = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+        epoch    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count() - now;
+        start    = now;
+        storage  = memoryStorage(source);
+        profiler = alloc(page);
+        map(traps, stop - traps + page, 5);
+        put<uint32_t>(stop, 0xd4000021);
+        threads.emplace_back();
+        map(0x1000000, 8 << 20, 3);
+        state().tls         = alloc(page);
+        thread().error      = alloc(4);
+        vm                  = table("vm:", 8);
+        env                 = table("jni:", 233);
+        activity            = object(string(activityClass));
+        assets              = object("android/content/res/AssetManager");
+        config              = object("android/content/res/Configuration");
+        classLoader         = object("java/lang/ClassLoader");
+        window              = alloc(8);
+        auto standard       = alloc(page);
+        dataSymbols["__sF"] = standard;
+        for (auto [key, p] : std::initializer_list<std::pair<string, Addr>>{
+                 {"stdin", standard},
+                 {"stdout", standard + 152},
+                 {"stderr", standard + 304},
+                 {"environ", alloc(8)}
+             }) {
+            auto ref = alloc(8);
+            put(ref, p);
+            dataSymbols[key] = ref;
+        }
+    }
+    void Host::check(int result) const {
+        if (result < 0) throw std::runtime_error(nl_dyn_error(cpu.get()));
+    }
+    void Host::map(Addr addr, size_t size, unsigned mode) { check(nl_dyn_map(cpu.get(), addr, size, mode, 0)); }
+    void Host::read(Addr addr, void* out, size_t n) const {
+        if (n) check(nl_dyn_copy(cpu.get(), addr, out, n, false));
+    }
+    void Host::write(Addr addr, const void* in, size_t n) {
+        if (n) check(nl_dyn_copy(cpu.get(), addr, const_cast<void*>(in), n, true));
+    }
+    string Host::text(Addr addr, size_t max) const {
+        string result;
+        char   buf[256];
+        while (result.size() < max && result.size() < (1 << 20)) {
+            auto n = std::min<size_t>({sizeof(buf), page - addr % page, max - result.size()});
+            read(addr, buf, n);
+            auto at = std::find(buf, buf + n, 0);
+            result.append(buf, at);
+            if (at != buf + n) return result;
+            addr += n;
+        }
+        if (result.size() == max) return result;
+        throw std::runtime_error("unterminated guest string");
+    }
+    Addr Host::alloc(size_t n, size_t align) {
+        constexpr auto ceiling = heapBase + (2560ull << 20);
+        if (!std::has_single_bit(align) || align > (1 << 30)) throw std::runtime_error("bad alignment");
+        auto ptr = (top + align - 1) & ~(align - 1);
+        if (ptr >= ceiling || n > ceiling - ptr) throw std::runtime_error("guest heap exhausted");
+        top = ptr + std::max<size_t>(n, 1);
+        if (top > end) {
+            constexpr Addr chunk = 16 << 20;
+            auto           next  = (top + chunk - 1) & ~(chunk - 1);
+            map(end, next - end, 3);
+            end = next;
+        }
+        return ptr;
+    }
+    Addr Host::allocate(size_t n, size_t align, bool clear) {
+        if (n > 2560ull << 20) throw std::runtime_error("oversized allocation");
+        auto  cap  = capacity(n);
+        auto& pool = freeLists[cap];
+        Addr  ptr;
+        if (!pool.empty() && align <= 16) {
+            ptr = pool.back();
+            pool.pop_back();
+            if (clear) write(ptr, Bytes(n).data(), n);
+        } else {
+            ptr = alloc(cap, std::max<size_t>(align, 16));
+            starts.push_back(ptr);
+        }
+        sizes.emplace(ptr, n);
+        return ptr;
+    }
+    void Host::release(Addr p) {
+        if (!p) return;
+        auto found = sizes.find(p);
+        if (found == sizes.end()) throw std::runtime_error("invalid guest free");
+        freeLists[capacity(found->second)].push_back(p);
+        sizes.erase(found);
+    }
+    Addr Host::cstring(const string& s) {
+        auto ref = alloc(s.size() + 1);
+        write(ref, s.c_str(), s.size() + 1);
+        return ref;
+    }
+    Addr Host::trap(const string& name) {
+        if (auto i = trapsByName.find(name); i != trapsByName.end()) return i->second;
+        if (names.size() == slots.size()) throw std::runtime_error("too many imports");
+        auto addr = traps + 8 * names.size();
+        if (auto op = fast.find(name); op != fast.end()) slots[names.size()].op = op->second;
+        names.push_back(name);
+        trapsByName.emplace(name, addr);
+        put<uint64_t>(addr, 0xd65f03c0d4000001ull);
+        return addr;
+    }
+
+    void Host::registerImage(const string& name, Addr base, View data) {
+        unsigned char digest[32];
+        if (BCryptHash(
+                BCRYPT_SHA256_ALG_HANDLE,
+                nullptr,
+                0,
+                const_cast<PUCHAR>(data.data()),
+                static_cast<ULONG>(data.size()),
+                digest,
+                sizeof digest
+            )
+            < 0)
+            throw std::runtime_error("cache identity unavailable");
+        string key = std::format("native:{}:{:x}:", name, base);
+        for (auto v : digest) key += std::format("{:02x}", v);
+        check(nl_dyn_register(cpu.get(), key.c_str(), base, data.size()));
+    }
+    std::array<uint64_t, 6> Host::stats() {
+        std::array<uint64_t, 6> out{};
+        check(nl_dyn_stats(cpu.get(), out.data()));
+        return out;
+    }
+
+    void Host::spawn(Addr entry, Addr arg) {
+        if (threads.size() >= 32) throw std::runtime_error("guest thread limit");
+        auto& t     = threads.emplace_back();
+        Addr  stack = 0x20000000 + threads.size() * 0x800000;
+        map(stack, 4 << 20, 3);
+        t.state.sp    = stack + (4 << 20) - 256;
+        t.state.pc    = entry;
+        t.state.x[30] = stop;
+        t.state.tls   = alloc(page);
+        t.state.x[0]  = arg;
+        t.error       = alloc(4);
+    }
+
+    bool Host::lock(Addr id) {
+        auto& [owner, depth] = locks[id];
+        if (depth && owner != current) return false;
+        owner = current;
+        ++depth;
+        return true;
+    }
+    void Host::unlock(Addr id) {
+        auto& [owner, depth] = locks.at(id);
+        if (!depth || owner != current) throw std::runtime_error("guest mutex not owned");
+        if (!--depth) {
+            locks.erase(id);
+            for (auto& t : threads)
+                if (t.wait == Thread::mutex && t.key == id) {
+                    t.wait = Thread::ready;
+                    if (&t == &threads[0]) yield = true;
+                    break;
+                }
+        }
+    }
+    void Host::schedule() {
+        if (pendingUi) {
+            if (!uiEntry || threads[0].wait != Thread::parked) throw std::runtime_error("UI thread unavailable");
+            current       = 0;
+            thread().wait = Thread::ready;
+            state().pc    = uiEntry;
+            state().x[30] = stop;
+            state().x[0]  = env;
+            state().x[1]  = activity;
+            state().x[2]  = *pendingUi;
+            pendingUi.reset();
+            return;
+        }
+        Addr next = UINT64_MAX;
+        for (auto& t : threads)
+            if (t.deadline) {
+                if (t.deadline <= now) {
+                    if (t.wait == Thread::condition) t.state.x[0] = 110;
+                    t.deadline = 0;
+                    t.wait     = Thread::ready;
+                } else next = std::min(next, t.deadline);
+            }
+        auto count = threads.size();
+        for (size_t i = 1; i <= count; ++i) {
+            size_t j = (current + i) % count;
+            auto&  t = threads[j];
+            if (t.wait != Thread::ready) continue;
+            current = j;
+            if (t.relock) {
+                if (!lock(t.relock)) {
+                    t.wait = Thread::mutex;
+                    t.key  = t.relock;
+                    schedule();
+                    return;
+                }
+                t.relock = 0;
+            }
+            return;
+        }
+        if (next != UINT64_MAX) {
+            now = next;
+            schedule();
+            return;
+        }
+        throw std::runtime_error("guest deadlock");
+    }
+
+    void Host::run() {
+        paused = false;
+        for (unsigned slice = 0; slice < 32768; ++slice) {
+            uint64_t budget  = current > 1 && ticks >= 180 ? 8000000 : 500000;
+            now             += 500000;
+            yield            = false;
+            bool switched    = true;
+            while (budget && !yield && thread().wait == Thread::ready) {
+                int event = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                switched  = false;
+                check(event);
+                if (state().pc == stop) {
+                    if (!current) {
+                        thread().wait = Thread::parked;
+                        if (!uiCaller) return;
+                        current       = std::exchange(uiCaller, 0);
+                        thread().wait = Thread::ready;
+                        break;
+                    }
+                    thread().wait = Thread::finished;
+                    break;
+                }
+                if (event == 3) continue;
+                if (!event) break;
+                if (event != 1 || state().pc < traps + 4 || state().pc > stop)
+                    throw std::runtime_error("unexpected guest trap");
+                const auto& name = names.at((state().pc - traps - 4) / 8);
+                try {
+                    state().x[0] = dispatch(name);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(
+                        std::format(
+                            "{} (tick={}, tid={}, LR={:#x}, args={:#x},{:#x},{:#x}) : {}",
+                            name,
+                            ticks,
+                            current + 1,
+                            state().x[30],
+                            state().x[0],
+                            state().x[1],
+                            state().x[2],
+                            e.what()
+                        )
+                    );
+                }
+            }
+            if (paused) {
+                cursor  = current;
+                current = 0;
+                return;
+            }
+            schedule();
+        }
+        throw std::runtime_error("guest scheduling budget reached");
+    }
+    void Host::resume() {
+        current = cursor;
+        schedule();
+        run();
+    }
+    Addr Host::call(Addr address, std::initializer_list<Addr> args) {
+        if (!address || args.size() > 8) throw std::runtime_error("invalid guest call");
+        current       = 0;
+        thread().wait = Thread::ready;
+        state().sp    = 0x1800000 - 256;
+        state().pc    = address;
+        state().x[30] = stop;
+        std::copy(args.begin(), args.end(), state().x.begin());
+        run();
+        return state().x[0];
+    }
+    Addr Host::pthreadCall(const string& name) {
+        auto& x = state().x;
+        Addr  a = x[0], b = x[1];
+        if (name == "pthread_self" || name == "gettid") return current + 1;
+        if (name == "pthread_equal") return a == b;
+        if (name == "pthread_gettid_np") return a;
+        if (name == "pthread_attr_destroy" || name == "pthread_attr_setstacksize" || name == "pthread_setname_np")
+            return 0;
+        if (name == "pthread_key_delete") {
+            for (auto& t : threads) t.tls.erase(a);
+            return 0;
+        }
+        if (name == "pthread_create") {
+            spawn(x[2], x[3]);
+            put<Addr>(a, threads.size());
+            return 0;
+        }
+        if (name == "pthread_once") {
+            if (!get<uint32_t>(a)) {
+                put<uint32_t>(a, 2);
+                thread().returns.push_back(x[30]);
+                x[30]      = trap("pthread_once_done");
+                state().pc = b;
+            }
+            return 0;
+        }
+        if (name == "pthread_once_done") {
+            if (thread().returns.empty()) throw std::runtime_error("unexpected pthread_once return");
+            x[30] = thread().returns.back();
+            thread().returns.pop_back();
+            return 0;
+        }
+        if (name == "pthread_key_create") {
+            put(a, nextKey++);
+            return 0;
+        }
+        if (name == "pthread_setspecific") {
+            thread().tls[a] = b;
+            return 0;
+        }
+        if (name == "pthread_getspecific") return thread().tls[a];
+        if (name == "pthread_mutex_lock" || name == "pthread_mutex_trylock") {
+            if (!lock(a)) {
+                if (name == "pthread_mutex_trylock") return 16;
+                thread().wait = Thread::mutex;
+                thread().key = thread().relock = a;
+            }
+            return 0;
+        }
+        if (name == "pthread_mutex_unlock") {
+            unlock(a);
+            return 0;
+        }
+        if (name == "pthread_detach" || name == "pthread_condattr_init" || name == "pthread_condattr_destroy"
+            || name == "pthread_condattr_setclock" || name == "pthread_cond_destroy")
+            return 0;
+        if (name == "pthread_cond_wait" || name == "pthread_cond_timedwait") {
+            if (name == "pthread_cond_timedwait") {
+                auto tm           = get<std::array<Addr, 2>>(x[2]);
+                Addr target       = tm[0] * 1000000000 + tm[1];
+                thread().deadline = std::max<Addr>(1, target > epoch ? target - epoch : target);
+            }
+            unlock(b);
+            thread().wait   = Thread::condition;
+            thread().key    = a;
+            thread().relock = b;
+            return 0;
+        }
+        if (name == "pthread_cond_broadcast" || name == "pthread_cond_signal") {
+            for (auto& t : threads)
+                if (t.wait == Thread::condition && t.key == a) {
+                    t.wait     = Thread::ready;
+                    t.deadline = 0;
+                    if (&t == &threads[0]) yield = true;
+                    if (name == "pthread_cond_signal") break;
+                }
+            return 0;
+        }
+        if (name == "pthread_mutex_init" || name == "pthread_mutex_destroy" || name == "pthread_cond_init"
+            || name == "pthread_mutexattr_init" || name == "pthread_mutexattr_settype"
+            || name == "pthread_mutexattr_destroy" || name == "pthread_attr_init"
+            || name == "pthread_attr_setdetachstate" || name == "pthread_rwlock_init" || name == "pthread_rwlock_rdlock"
+            || name == "pthread_rwlock_wrlock" || name == "pthread_rwlock_unlock" || name == "pthread_rwlock_destroy")
+            return 0;
+        throw std::runtime_error("unsupported pthread call");
+    }
+    Addr Host::dispatch(const string& n) {
+        auto& x = state().x;
+        Addr  a = x[0], b = x[1], c = x[2], d = x[3];
+        if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
+        if (n.starts_with("pthread_") || n == "gettid") return pthreadCall(n);
+        if (n == "memalign") return allocate(b, a);
+        if (n == "malloc") return allocate(a);
+        if (n == "free") {
+            release(a);
+            return 0;
+        }
+        if (n == "calloc") {
+            if (a && b > imageLimit / a) throw std::runtime_error("calloc overflow");
+            return allocate(a * b, 16, true);
+        }
+        if (n == "realloc") {
+            if (!a) return allocate(b);
+            if (!b) {
+                release(a);
+                return 0;
+            }
+            size_t old = sizes.at(a);
+            if (capacity(old) == capacity(b)) {
+                sizes[a] = b;
+                return a;
+            }
+            auto  ptr = allocate(b);
+            Bytes temp(std::min(b, old));
+            read(a, temp.data(), temp.size());
+            write(ptr, temp.data(), temp.size());
+            release(a);
+            return ptr;
+        }
+        if (n == "posix_memalign") {
+            put(a, allocate(c, b));
+            return 0;
+        }
+        if (n == "newlocale") return alloc(256);
+        if (n == "uselocale") return UINT64_MAX;
+        if (n == "__ctype_get_mb_cur_max") return 1;
+        if (n == "mbtowc" || n == "mbrtowc") {
+            if (!b) return 0;
+            auto ch = get<uint8_t>(b);
+            if (!c || ch > 127) return UINT64_MAX;
+            if (a) put<uint32_t>(a, ch);
+            return ch != 0;
+        }
+        if (n == "getauxval") return a == 6 ? page : a == 16 ? 3 : 0;
+        if (n == "__system_property_get") {
+            put<uint8_t>(b, 0);
+            return 0;
+        }
+        if (n == "syscall" && a == 178) return current + 1;
+        if (n == "syscall" && a == 278) {
+            if (d & ~3ull) return error(22);
+            Bytes buf(std::min<Addr>(c, 65536));
+            if (!buf.empty()
+                && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                throw std::runtime_error("entropy unavailable");
+            write(b, buf.data(), buf.size());
+            return buf.size();
+        }
+        if (n == "syscall") throw std::runtime_error(std::format("unsupported syscall {} ({:#x}, {:#x})", a, b, c));
+        if (n == "getpagesize") return page;
+        if (n == "getpid") return 1;
+        if (n == "dlopen") {
+            linkError = cstring("dynamic loading unavailable");
+            return 0;
+        }
+        if (n == "dlerror") return std::exchange(linkError, 0);
+        if (n == "__errno") return thread().error;
+        if (n == "clock_gettime") {
+            Addr stamp = a ? now : now + epoch;
+            put<Addr>(b, stamp / 1000000000);
+            put<Addr>(b + 8, stamp % 1000000000);
+            return 0;
+        }
+        if (n == "time") {
+            Addr stamp = (now + epoch) / 1000000000;
+            if (a) put(a, stamp);
+            return stamp;
+        }
+        if (n == "srand") {
+            random.seed(uint32_t(a));
+            return 0;
+        }
+        if (n == "rand") return random() & 0x7fffffff;
+        if (n == "__cxa_atexit" || n == "sigaction" || n == "freelocale") return 0;
+        if (n == "localeconv") {
+            if (!locale) {
+                locale   = alloc(96);
+                auto dot = cstring(".");
+                for (int i = 0; i < 10; i++) put(locale + 8 * i, dot + (i ? 1 : 0));
+                write(locale + 80, Bytes(14, 127).data(), 14);
+            }
+            return locale;
+        }
+        if (n.starts_with("sem_")) {
+            if (n == "sem_init") {
+                if (b || c > INT32_MAX) return error(22);
+                semaphores[a] = uint32_t(c);
+                return 0;
+            }
+            if (!semaphores.contains(a)) return error(22);
+            auto& count = semaphores.at(a);
+            if (n == "sem_post") {
+                for (auto& t : threads)
+                    if (t.wait == Thread::semaphore && t.key == a) {
+                        t.wait = Thread::ready;
+                        return 0;
+                    }
+                if (count == INT32_MAX) return error(75);
+                ++count;
+                return 0;
+            }
+            if (n == "sem_destroy") {
+                semaphores.erase(a);
+                return 0;
+            }
+            if (n == "sem_wait" || n == "sem_trywait") {
+                if (count) {
+                    --count;
+                    return 0;
+                }
+                if (n == "sem_trywait") return error(11);
+                thread().wait = Thread::semaphore;
+                thread().key  = a;
+                return 0;
+            }
+        }
+        if (n == "__android_log_vprint" || n == "__android_log_print" || n == "__android_log_write") return 1;
+        if (n == "sinf" || n == "cosf" || n == "sincosf" || n == "nextafterf") {
+            auto f = std::bit_cast<float>(uint32_t(state().v[0][0]));
+            if (n == "sincosf") {
+                put<float>(a, std::sin(f));
+                put<float>(b, std::cos(f));
+                return 0;
+            }
+            auto result     = n == "sinf" ? std::sin(f)
+                            : n == "cosf" ? std::cos(f)
+                                          : std::nextafter(f, std::bit_cast<float>(uint32_t(state().v[1][0])));
+            state().v[0][0] = std::bit_cast<uint32_t>(result);
+            return 0;
+        }
+        if (n == "__strncpy_chk2" || n == "__strncpy_chk" || n == "strncpy") {
+            if (c > 65536 || (n != "strncpy" && c > d)) throw std::runtime_error("strncpy bound");
+            auto str = text(b, c);
+            str.resize(c);
+            write(a, str.data(), c);
+            return a;
+        }
+        if (n == "strrchr" || n == "strchr") {
+            auto s = text(a);
+            s.push_back(0);
+            auto at = n == "strrchr" ? s.rfind(char(b)) : s.find(char(b));
+            return at == string::npos ? 0 : a + at;
+        }
+        if (n == "strlen" || n == "__strlen_chk") {
+            auto len = text(a).size();
+            if (n == "__strlen_chk" && len >= b) throw std::runtime_error("strlen bound");
+            return len;
+        }
+        if (n == "strcmp" || n == "strncmp") {
+            auto limit = n == "strncmp" ? c : 1 << 20;
+            return text(a, limit).compare(text(b, limit));
+        }
+        if (n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp" || n == "memchr" || n == "__memcpy_chk"
+            || n == "__memmove_chk" || n == "__memset_chk") {
+            if (c > 128 << 20 || (n.starts_with("__") && c > d)) throw std::runtime_error("memory transfer bound");
+            Bytes buf(c);
+            if (n == "memcmp" || n == "memchr") {
+                read(a, buf.data(), c);
+                if (n == "memchr") {
+                    auto i = std::find(buf.begin(), buf.end(), uint8_t(b));
+                    return i == buf.end() ? 0 : a + (i - buf.begin());
+                }
+                Bytes second(c);
+                read(b, second.data(), c);
+                return std::memcmp(buf.data(), second.data(), c);
+            }
+            if (n.find("memset") != string::npos) std::fill(buf.begin(), buf.end(), uint8_t(b));
+            else read(b, buf.data(), c);
+            write(a, buf.data(), c);
+            return a;
+        }
+        if (n == "open" || n == "__open_2") {
+            auto   path = text(a);
+            string data;
+            if (path == "/proc/cpuinfo")
+                data = "processor\t: 0\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU "
+                       "variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 0\n\n";
+            else if (
+                path == "/sys/devices/system/cpu/online" || path == "/sys/devices/system/cpu/possible"
+                || path == "/sys/devices/system/cpu/present"
+            )
+                data = "0\n";
+            else if (path != "/dev/urandom") return ioCall(n);
+            auto fd   = nextFd++;
+            files[fd] = Bytes(data.begin(), data.end());
+            if (path == "/dev/urandom") entropy.insert(fd);
+            return fd;
+        }
+        if ((n == "read" || n == "__read_chk") && files.contains(int(a))) {
+            if (n == "__read_chk" && c > d) throw std::runtime_error("read bound");
+            if (entropy.contains(a)) {
+                Bytes buf(std::min<Addr>(c, 65536));
+                if (!buf.empty()
+                    && BCryptGenRandom(nullptr, buf.data(), ULONG(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                    throw std::runtime_error("entropy unavailable");
+                write(b, buf.data(), buf.size());
+                return buf.size();
+            }
+            auto& f    = files.at(int(a));
+            auto  size = std::min(c, f.size());
+            write(b, f.data(), size);
+            f.erase(f.begin(), f.begin() + size);
+            return size;
+        }
+        if (n == "close" && files.erase(int(a))) {
+            entropy.erase(a);
+            return 0;
+        }
+        if ((n == "stat" && text(a) == "/dev/urandom") || (n == "fstat" && entropy.contains(a))) {
+            std::array<Addr, 16> st{2, 9, 0x1000021b6ull, 0, 0x109, 0, 0, 4096};
+            write(b, st.data(), 128);
+            return 0;
+        }
+        if (n == "pipe") {
+            pipes[nextFd] = {};
+            put(a, nextFd++);
+            put(a + 4, nextFd++);
+            return 0;
+        }
+        if (n == "ALooper_prepare" || n == "ALooper_forThread") return thread().state.tls + 1024;
+        if (n == "ALooper_acquire" || n == "fcntl") return 0;
+        if (n == "ALooper_addFd") {
+            sources[b] = {a, c, d, x[4], x[5]};
+            return 1;
+        }
+        if (n == "AConfiguration_new") return alloc(256);
+        if (n == "AConfiguration_fromAssetManager") return 0;
+        if (n == "AConfiguration_getLanguage" || n == "AConfiguration_getCountry") {
+            write(b, n.ends_with("Language") ? "zh" : "CN", 2);
+            return 0;
+        }
+        if (n == "AAssetManager_fromJava" && b == assets) return assets;
+        if (n == "ANativeWindow_getFormat" && a == window) return 1;
+        if (n == "ANativeWindow_getWidth" && a == window) return probing ? 1280 : smokeWidth;
+        if (n == "ANativeWindow_getHeight" && a == window) return probing ? 720 : smokeHeight;
+        if (n == "ANativeWindow_lock" && a == window && !locked && !c) {
+            if (!pixels) pixels = alloc(smokeWidth * smokeHeight * 4);
+            std::array<uint32_t, 4> meta{smokeWidth, smokeHeight, smokeWidth, 1};
+            write(b, meta.data(), 16);
+            put(b + 16, pixels);
+            locked = true;
+            return 0;
+        }
+        if (n == "ANativeWindow_unlockAndPost" && a == window && locked) {
+            frame.resize(smokeWidth * smokeHeight * 4);
+            read(pixels, frame.data(), frame.size());
+            locked = false;
+            return 0;
+        }
+        if (n.starts_with("A") || n.starts_with("_ZN5tracy") || n == "___tracy_connected") return android(n);
+        if (n.starts_with("gl") || n.starts_with("egl") || n == "dlsym") {
+            if (!graphics) throw std::runtime_error("missing graphics backend");
+            return graphics->dispatch(*this, n);
+        }
+        return libc(n);
+    }
+} // namespace apk
