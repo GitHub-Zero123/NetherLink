@@ -370,21 +370,53 @@ async function follow() {
 }
 
 async function start() {
-  const asset = async (name) => {
-    const reply = await fetch(name);
-    if (!reply.ok) throw new Error(`缺少文件 ${name}`);
-    return reply;
+  // Links through a relay can be slow and break off: show progress and try again.
+  const received = {};
+  const bytes = async (name) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const reply = await fetch(name);
+        if (reply.status === 401) {
+          location.reload();
+          await new Promise(() => {});
+        }
+        if (!reply.ok) throw Object.assign(new Error(`缺少文件 ${name}`), { final: reply.status < 500 });
+        const chunks = [];
+        received[name] = 0;
+        for (const reader = reply.body.getReader(); ; ) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received[name] += value.length;
+          if ($("loading")) {
+            const sum = Object.values(received).reduce((a, b) => a + b, 0);
+            $("loading").textContent = `正在加载… ${(sum / 1e6).toFixed(1)} MB`;
+          }
+        }
+        return new Uint8Array(await new Blob(chunks).arrayBuffer());
+      } catch (error) {
+        if (error.final || attempt === 8) throw error;
+        await new Promise((done) => setTimeout(done, 1000 * attempt));
+      }
+    }
   };
-  const bytes = async (name) => new Uint8Array(await (await asset(name)).arrayBuffer());
-  const stored = api("workspace").then(async (reply) => {
-    projectVersion = reply.headers.get("ETag") ?? "";
-    return reply.text();
-  });
-  const [module, regular, bold, code, icons, projects] = await Promise.all([
-    createWorkbench({ host }), bytes("ui-regular.otf"), bytes("ui-bold.otf"), bytes("code.ttf"),
-    asset("icons.png").then((reply) => reply.blob()).then(pixels), stored,
+  const workspace = async (attempt = 1) => {
+    try {
+      const reply = await api("workspace");
+      const text = await reply.text();
+      projectVersion = reply.headers.get("ETag") ?? "";
+      return text;
+    } catch (error) {
+      if (attempt === 8) throw error;
+      await new Promise((done) => setTimeout(done, 1000 * attempt));
+      return workspace(attempt + 1);
+    }
+  };
+  const [program, regular, bold, code, icons, projects] = await Promise.all([
+    bytes("workbench.wasm"), bytes("ui-regular.otf"), bytes("ui-bold.otf"), bytes("code.ttf"),
+    bytes("icons.png").then((data) => pixels(new Blob([data], { type: "image/png" }))), workspace(),
   ]);
-  wasm = module;
+  wasm = await createWorkbench({ host, wasmBinary: program });
   const { width, height, ratio } = geometry();
   canvas.width = width;
   canvas.height = height;
@@ -407,6 +439,12 @@ async function start() {
   ime.focus({ preventScroll: true });
   $("loading").remove();
   follow();
+  // The rest of the Chinese characters, for logs and names.
+  bytes("ui-full.otf").then((data) => {
+    font(data, [["full", 0, 1]]);
+    wasm._nl_fonts_changed();
+    wake();
+  }, console.error);
 }
 start().catch((error) => {
   $("loading").textContent = "加载失败：" + error.message;

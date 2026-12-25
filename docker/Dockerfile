@@ -29,7 +29,9 @@ FROM python:3.13-slim-trixie AS fonts
 RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-mono
 RUN pip install --no-cache-dir fonttools==4.69.1
 COPY src/host/web/fonts.py /
-RUN python /fonts.py /fonts
+COPY src/host/gui /text/gui
+COPY src/host/web /text/web
+RUN python /fonts.py /fonts --text /text
 
 FROM tailscale/tailscale:stable AS tailscale
 # A new volume takes its owner from these directories.

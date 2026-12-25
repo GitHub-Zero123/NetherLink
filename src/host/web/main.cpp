@@ -308,6 +308,11 @@ EMSCRIPTEN_KEEPALIVE int nl_font(const Rml::byte* data, int size, const char* fa
         bold ? FontWeight::Bold : FontWeight::Normal, fallback != 0
     );
 }
+// A font arrived after the page was laid out.
+EMSCRIPTEN_KEEPALIVE void nl_fonts_changed() {
+    Rml::ReleaseFontResources();
+    app.dirty = true;
+}
 EMSCRIPTEN_KEEPALIVE void nl_icons(const std::uint8_t* pixels, int width, int height) {
     app.renderer->icons = premultiply(pixels, width, height);
 }
