@@ -235,13 +235,18 @@ namespace apk {
                     if (goal == "world") return stage == Stage::hide;
                     return stage == Stage::done;
                 };
-                for (unsigned i = 0; i < target + 128 && ticks < target && !reached(); ++i) {
+                auto advance = [&] {
                     auto last   = now;
                     auto frames = graphics->swaps;
                     resume();
                     if (graphics->swaps > frames) now = std::max<Addr>(now, last + 16666666);
-                }
+                };
+                for (unsigned i = 0; i < target + 128 && ticks < target && !reached(); ++i) advance();
                 if (!reached()) throw std::runtime_error("tick budget: " + report());
+                if (goal == "live") {
+                    std::cout << "HUD ready. Close the window to exit." << std::endl;
+                    for (;;) advance();
+                }
                 if (!goal.empty()) std::cout << report() << std::endl;
                 std::cout << "ticks=" << ticks << " assets=" << assetCount << " valid_signatures=" << verified
                           << " swaps=" << graphics->swaps << " draws=" << graphics->draws << std::endl;

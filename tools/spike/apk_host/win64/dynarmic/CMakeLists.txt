@@ -71,11 +71,11 @@ target_compile_options(apk_files PRIVATE /W4 /EHsc)
 target_link_libraries(apk_files PRIVATE apk_inflate)
 
 add_executable(nl_apk_host host/main.cpp host/elf.cpp host/runtime.cpp host/jni.cpp
-    host/storage.cpp host/libc.cpp host/platform.cpp host/graphics.cpp)
+    host/storage.cpp host/libc.cpp host/platform.cpp host/graphics.cpp host/window.cpp)
 target_compile_features(nl_apk_host PRIVATE cxx_std_20)
 target_compile_options(nl_apk_host PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(nl_apk_host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(nl_apk_host PRIVATE nl_guest_dynarmic apk_files bcrypt crypt32 ws2_32)
+target_link_libraries(nl_apk_host PRIVATE nl_guest_dynarmic apk_files bcrypt crypt32 ws2_32 user32 advapi32 dwmapi)
 target_link_options(nl_apk_host PRIVATE /OPT:REF /OPT:ICF)
 target_include_directories(nl_apk_host SYSTEM PRIVATE "${REPO}/third_party/SDL/src/video/khronos")
 set(launcher "${REPO}/android/app/src/main/resources/netherlink/nl_start_world.py")
@@ -87,9 +87,10 @@ target_include_directories(nl_apk_host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(nl_apk_host SYSTEM PRIVATE "${REPO}/external/MCDevLink/third_party/nlohmann/include")
 
 enable_testing()
-add_executable(nl_apk_host_tests host/test.cpp)
+add_executable(nl_apk_host_tests host/test.cpp host/window.cpp)
+target_compile_definitions(nl_apk_host_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(nl_apk_host_tests PRIVATE /W4 /EHsc)
-target_link_libraries(nl_apk_host_tests PRIVATE apk_files)
+target_link_libraries(nl_apk_host_tests PRIVATE apk_files user32 advapi32 dwmapi)
 add_test(NAME apk_files COMMAND nl_apk_host_tests)
 add_executable(nl_cpu_tests host/cpu_test.cpp)
 target_compile_features(nl_cpu_tests PRIVATE cxx_std_20)
@@ -105,13 +106,15 @@ get_target_property(host_sources nl_apk_host SOURCES)
 set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/graphics.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")
 set_property(SOURCE ${host_sources} host/apk.cpp host/memory.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/storage.hpp")
-set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp")
+set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp")
 set_property(SOURCE ${host_sources} cpu.cpp host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../guest_ops.hpp")
 set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")

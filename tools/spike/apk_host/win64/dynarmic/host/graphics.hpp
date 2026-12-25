@@ -6,12 +6,19 @@
 
 namespace apk {
     class Host;
+    struct WindowClosed {};
     class Graphics {
         struct Driver;
         std::unique_ptr<Driver> driver;
 
     public:
-        explicit Graphics(const std::filesystem::path&, bool capture = false, unsigned samples = 0);
+        explicit Graphics(
+            const std::filesystem::path&,
+            bool     capture  = false,
+            unsigned samples  = 0,
+            bool     windowed = false,
+            int      interval = -1
+        );
         // Only scalar, pointer-free calls are valid while the CPU is still in Run().
         enum class Scalar : uint32_t { texture = 256, buffer, parameter, uniform, active, program, enable, disable };
         void                                scalar(Scalar op, const uint64_t* args);
@@ -24,6 +31,7 @@ namespace apk {
         unsigned                            warmSwap{}, finishSwap{}, firstDraw{}, measuredDraws{};
         void                                beginHud();
         void                                report() const;
+        void                                checkWindow() const;
         ~Graphics();
         unsigned swaps{}, draws{};
         Bytes    rgba;

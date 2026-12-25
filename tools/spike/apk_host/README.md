@@ -1,6 +1,7 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**Windows x64 上用 Dynarmic 已进入本地游戏 APK 的离线测试世界，看到地形和 HUD，并通过虚拟 Esc 打开暂停菜单、返回游戏**。仍是离屏实验，不是实时桌面客户端。
+独立实验，不接入发布包或 `nlk`。Windows x64 上的 C++ 宿主可用 Dynarmic 进入本地 APK 的离线测试世界，
+支持 Win32 窗口和离屏两种渲染。旧版离屏实验验证了虚拟 Esc；当前原生窗口还没有接入游戏键鼠输入。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
@@ -24,8 +25,8 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
 & $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --until-hud --bench-frames 600
 ```
 
-- 核心运行目录只放 `nl_apk_host.exe` 和 `nl_guest_dynarmic.dll`。离屏渲染再提供
-  `libEGL.dll` 和 `libGLESv2.dll`。实测约 6.08 MiB / 18.44 MiB，四文件 ZIP 约 6.82 MiB；
+- 核心运行目录只放 `nl_apk_host.exe` 和 `nl_guest_dynarmic.dll`。窗口和离屏渲染都需提供
+  `libEGL.dll` 和 `libGLESv2.dll`。实测约 6.11 MiB / 18.46 MiB，四文件 ZIP 约 6.83 MiB；
   不含游戏 APK、可选 JIT 缓存、调试文件和许可证材料。这里测的是本机依赖，不是可公开分发的安装包。
 - `smoke APK` 验证无 DEX 软件绘制；`engine APK --activity` 验证引擎版本、JNI 注册和工作线程。
   图形模式的 `--ticks N`、`--until-rpc`、`--until-world`、`--until-hud` 互斥。后者依次要求真实回调、
@@ -37,6 +38,28 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
   [Storage](win64/dynarmic/host/storage.hpp)，由业务实现目录、文件替换、可用空间、懒加载与 `File::flush`。
   默认写入内存，退出丢弃，不访问真实存档。只用可信 APK 和私有的本机缓存目录。
 
+### 直接打开 Win32 窗口
+
+```powershell
+# 沿用上面的 $exe、$apk、$angle、$work。启动到 HUD 后继续运行，关闭窗口即可退出。
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --window
+
+# 性能对照：串行运行，同一 APK 和分辨率，同样向 EGL 请求间隔 0。
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --swap-interval 0 --until-hud --bench-frames 600 --window
+& $exe engine $apk --angle $angle --jit-cache "$work/native-cache" --swap-interval 0 --until-hud --bench-frames 600
+
+# 可选：不需要 APK 的窗口生命周期测试，需交互式 Windows 桌面。
+& "$work/host/nl_apk_host_tests.exe" --window
+```
+
+`--window` 直接把真实 HWND 交给 ANGLE 的 `eglCreateWindowSurface`，不是把离屏像素复制到窗口。
+不加该参数时仍使用 EGL pbuffer。客户区固定 1280×720，独立线程处理系统消息和关闭请求。
+标题栏跟随 Windows 应用主题，运行中响应主题切换，高对比度和不支持深色标题栏的系统沿用系统默认样式。
+标题栏显示近一秒的换帧速率（包含加载停顿），不代表整段基准成绩。
+单用 `--window` 时会进入离线测试世界，直到关闭窗口或遇到尚未支持的客端调用。
+加 `--ticks`、`--until-*` 或 `--bench-frames` 时到达目标自动退出，提前关闭视作测试中断。
+截图需指定有限目标和未占用的 `--frame` 文件名。基准计时期间请不要最小化窗口。
+
 ### 帧率测量与优化
 
 `--bench-frames N`（1–2400）仅用于 `--until-hud`。收到有效关卡和 HUD 回调后先预热 90 次真实换帧，
@@ -44,7 +67,10 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
 `fps` 是总帧数除以总时间，`p50_ms` / `p95_ms` / `p99_ms` / `worst_ms` 是帧间隔。
 `jit_ms` 是每帧进入 CPU 运行函数的累计时间（含在 JIT 内完成的短调用）；`exits_per_frame`
 统计 CPU 返回宿主的次数，包含调度与导入。计时区间不含启动、存档加载和结束后的截图。
-未要求截图时不再额外读回像素。保留游戏自身的像素读回和所有绘制；无插帧、无窗口呈现。
+未要求截图时不再额外读回像素。保留游戏自身的像素读回和所有绘制，无插帧。
+`surface` 区分窗口和 pbuffer，`swap_ms` 是每帧 CPU 在 `eglSwapBuffers` 内的平均耗时，不包括其余图形调用。
+`--swap-interval 0|1` 覆盖游戏的间隔请求，省略则沿用游戏设置。`interval` 是请求值；
+显示驱动和桌面合成器也会影响呈现，换帧率不等于屏幕实际显示的不同帧数。
 
 - 互斥锁无争用路径、线程查询、常规堆分配和若干标量 GLES 调用不再整套保存/恢复寄存器。
   锁争用、唤醒 UI 和堆扩容仍由协作调度器或原分配器处理。未改变 guest tick 时间片。
@@ -62,7 +88,26 @@ $angle = "$env:ANDROID_HOME/emulator/lib64/gles_angle" # 指向可信的 ANGLE D
   从 256 增至 512 MiB，私有代码缓存从 128 增至 192 MiB。这是运行内存预算，不是分发体积。
   在混合架构 CPU 上，主执行线程优先选择高性能核心，不更改系统电源计划。
 
-### 600 帧实测（开发版 3.10.100.301421，1280×720）
+### 窗口与离屏对照（开发版 3.10.100.301421，1280×720）
+
+同一版宿主、同一 APK 和世界，分别用相同起始缓存副本请求换帧间隔 0。两次独立运行都没有恢复缓存块。
+HUD 后预热 90 帧，各测 600 帧，窗口 15.37 FPS、pbuffer 30.72 FPS。但 CPU 运行函数也从
+55.99 ms/帧变到 28.94 ms/帧，单靠这两个数字不能判定差异来自呈现方式。
+
+为控制负载差异，另用临时诊断版，在同一进程、同一个 EGL 上下文按“窗口 / 离屏 / 离屏 / 窗口”
+轮换。每段 30 帧，段末等待 GPU，切换本身不计时。完成 7 轮、每种 420 帧，未剔除卡顿：
+
+| 表面 | 平均 FPS | CPU 运行函数 ms/帧 | eglSwapBuffers ms/帧 |
+| --- | ---: | ---: | ---: |
+| 窗口 | 15.35 | 54.52 | 0.216 |
+| pbuffer | 17.29 | 51.29 | 0.015 |
+
+逐轮配对的帧时间差中位数为窗口多 1.94 ms。两种模式都在真实绘制，不是同一帧的重复回放。
+数据不支持“改为窗口能大幅提速”；CPU 运行时间已经超过 60 FPS 的整帧预算。
+延长交替测试时在第 1,893 tick 遇到缺少的客端 `dl_iterate_phdr`。这次没有完成每种 600 帧的交替测试，
+也不能保证持续运行稳定。交替逻辑不属于分发版，正常的窗口模式始终呈现到 HWND。
+
+### 先前的离屏 600 帧实测（开发版 3.10.100.301421，1280×720）
 
 启用计数分支合并和 NDK 短调用后，单实例热缓存运行 `win64_test` 静止视角（预热 90 帧后
 连续测 600 帧）为 **20.17 FPS**。帧间隔中位数 42.92 ms，P95 69.26 ms，P99 88.21 ms，

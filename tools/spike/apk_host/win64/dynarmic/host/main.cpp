@@ -71,21 +71,31 @@ namespace {
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
-        std::cerr << "usage: nl_apk_host engine APK [--activity | --angle DIR [--ticks N | --until-rpc | --until-world "
+        std::cerr << "usage: nl_apk_host engine APK [--activity | --angle DIR [--window] [--swap-interval 0|1] "
+                     "[--ticks N | --until-rpc | --until-world "
                      "| --until-hud [--bench-frames N]]] [--jit-cache DIR] [--frame FILE.bmp] | smoke APK [--frame "
                      "FILE.bmp]\n";
         return 2;
     }
+    bool live = false;
     try {
         const std::wstring_view profile  = argv[1];
         bool                    activity = false, hasTicks = false;
         std::filesystem::path   angle, frame;
+        bool                    windowed = false;
+        int                     interval = -1;
         unsigned                ticks = 32, samples = 0;
         std::string             goal;
         const wchar_t*          cache = nullptr;
         for (int i = 3; i < argc; i++) {
             std::wstring_view arg = argv[i];
-            if (arg == L"--activity") activity = true;
+            if (arg == L"--window") windowed = true;
+            else if (arg == L"--swap-interval" && i + 1 < argc) {
+                std::wstring_view value = argv[++i];
+                if (interval != -1 || (value != L"0" && value != L"1"))
+                    throw std::runtime_error("expected --swap-interval 0 or 1");
+                interval = value == L"0" ? 0 : 1;
+            } else if (arg == L"--activity") activity = true;
             else if (arg == L"--jit-cache" && i + 1 < argc) cache = argv[++i];
             else if (arg == L"--until-rpc" || arg == L"--until-world" || arg == L"--until-hud") {
                 if (!goal.empty()) throw std::runtime_error("specify only one --until option");
@@ -109,18 +119,27 @@ int wmain(int argc, wchar_t** argv) {
         if (profile != L"engine" && profile != L"smoke") throw std::runtime_error("unknown profile");
         if (profile == L"smoke" && (activity || !angle.empty()))
             throw std::runtime_error("smoke uses its own software surface");
-        if (angle.empty() && (hasTicks || !goal.empty() || (profile == L"engine" && !frame.empty())))
+        if (angle.empty()
+            && (windowed || interval >= 0 || hasTicks || !goal.empty() || (profile == L"engine" && !frame.empty())))
             throw std::runtime_error("rendering requires --angle DIR");
         if ((activity && !angle.empty()) || (hasTicks && !goal.empty()))
             throw std::runtime_error("conflicting run targets");
+        if (windowed && !hasTicks && goal.empty()) {
+            live = !samples;
+            goal = live ? "live" : "hud";
+        }
+        if (live && !frame.empty()) throw std::runtime_error("use --until-hud or --ticks N for a window screenshot");
         if (samples && goal != "hud") throw std::runtime_error("--bench-frames requires --until-hud");
         if (!goal.empty()) ticks = 4096;
         if (!ticks || ticks > 4096) throw std::runtime_error("bad tick limit");
+        if (windowed) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if (cache) std::filesystem::create_directories(cache);
         auto         start = std::chrono::steady_clock::now();
         apk::Archive archive(argv[2]);
         apk::Host    host(archive, cache);
-        auto graphics = angle.empty() ? nullptr : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples);
+        auto         graphics = angle.empty()
+                                  ? nullptr
+                                  : std::make_unique<apk::Graphics>(angle, !frame.empty(), samples, windowed, interval);
         if (graphics) preferPerformanceCores();
         if (profile == L"engine") host.engine(activity, graphics.get(), ticks, goal);
         else {
@@ -141,6 +160,9 @@ int wmain(int argc, wchar_t** argv) {
                   << " seconds=" << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
                   << '\n';
         return 0;
+    } catch (const apk::WindowClosed&) {
+        std::cout << (live ? "window closed" : "run interrupted by window close") << std::endl;
+        return live ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "blocked: " << e.what() << "\n";
         return 1;

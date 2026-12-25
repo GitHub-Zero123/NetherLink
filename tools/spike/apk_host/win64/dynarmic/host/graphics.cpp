@@ -1,5 +1,6 @@
 #include "graphics.hpp"
 #include "runtime.hpp"
+#include "window.hpp"
 #include <windows.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -31,7 +32,7 @@ namespace apk {
                 return std::bit_cast<T>(fn);
             }
         };
-        std::vector<EGLint> attributes(Host& host, Addr p, bool pbuffer = false) {
+        std::vector<EGLint> attributes(Host& host, Addr p, int surfaceType = 0) {
             std::map<int, int> values;
             if (p)
                 for (int i = 0;; ++i) {
@@ -40,7 +41,7 @@ namespace apk {
                     if (key == EGL_NONE) break;
                     values[key] = host.get<int>(p + i * 8 + 4);
                 }
-            if (pbuffer) values[EGL_SURFACE_TYPE] = EGL_PBUFFER_BIT;
+            if (surfaceType) values[EGL_SURFACE_TYPE] = surfaceType;
             std::vector<int> list;
             for (auto& [k, v] : values) {
                 list.push_back(k);
@@ -53,10 +54,15 @@ namespace apk {
     } // namespace
 
     struct Graphics::Driver {
-        Module                gl, egl;
-        std::map<Addr, void*> handles{{0, nullptr}};
-        EGLDisplay            display{};
-        Symbols               strings;
+        Module                        gl, egl;
+        std::unique_ptr<Window>       window;
+        int                           forcedInterval = -1, requestedInterval = 1;
+        FrameMeter::Clock::time_point lastTitle{};
+        unsigned                      lastSwap{};
+        FrameMeter::Clock::duration   swapTime{};
+        std::map<Addr, void*>         handles{{0, nullptr}};
+        EGLDisplay                    display{};
+        Symbols                       strings;
         struct ClientArray {
             GLuint buffer;
             Addr   source;
@@ -75,10 +81,16 @@ namespace apk {
         }
     };
 
-    Graphics::Graphics(const std::filesystem::path& path, bool save, unsigned samples)
+    Graphics::Graphics(const std::filesystem::path& path, bool save, unsigned samples, bool windowed, int interval)
     : driver(std::make_unique<Driver>(path)),
       meter(samples),
-      capture(save) {}
+      capture(save) {
+        driver->forcedInterval = interval;
+        if (windowed) driver->window = std::make_unique<Window>();
+    }
+    void Graphics::checkWindow() const {
+        if (driver->window && driver->window->closed()) throw WindowClosed{};
+    }
     void Graphics::beginHud() {
         warmSwap = swaps + 90;
         // A requested screenshot must not charge a synchronous readback to the measured window.
@@ -88,7 +100,8 @@ namespace apk {
         auto summary = meter.summary();
         std::cout << std::format(
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
-            "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f}\n",
+            "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
+            "swap_ms={:.3f} surface={} interval={}\n",
             meter.target(),
             summary.fps,
             summary.p50,
@@ -101,7 +114,10 @@ namespace apk {
             measuredCounters[1],
             measuredCounters[2],
             measuredCounters[3],
-            std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target()
+            std::chrono::duration<double, std::milli>(cpuTime).count() / meter.target(),
+            std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
+            driver->window ? "window" : "pbuffer",
+            driver->forcedInterval >= 0 ? driver->forcedInterval : driver->requestedInterval
         );
     }
     Graphics::~Graphics() = default;
@@ -183,7 +199,7 @@ namespace apk {
         }
         if (n == "eglQueryString") return str(EGL(eglQueryString)(handles.at(a), B));
         if (n == "eglChooseConfig") {
-            auto      list  = attributes(h, b, true);
+            auto      list  = attributes(h, b, driver->window ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT);
             int       count = 0;
             EGLConfig configs[256]{};
             auto      length = c ? std::min(D, 256u) : 0;
@@ -196,8 +212,20 @@ namespace apk {
             return ok;
         }
         if (n == "eglCreateWindowSurface") {
-            const int attrs[] = {EGL_WIDTH, 1280, EGL_HEIGHT, 720, EGL_NONE};
-            return handle(EGL(eglCreatePbufferSurface)(handles.at(a), handles.at(b), attrs));
+            const int  attrs[] = {EGL_WIDTH, 1280, EGL_HEIGHT, 720, EGL_NONE};
+            const auto display = handles.at(a);
+            auto surface = driver->window
+                             ? EGL(eglCreateWindowSurface)(display, handles.at(b), driver->window->handle(), nullptr)
+                             : EGL(eglCreatePbufferSurface)(display, handles.at(b), attrs);
+            if (!surface)
+                throw std::runtime_error(std::format("EGL surface creation failed: {:#x}", EGL(eglGetError)()));
+            EGLint width = 0, height = 0;
+            if (!EGL(eglQuerySurface)(display, surface, EGL_WIDTH, &width)
+                || !EGL(eglQuerySurface)(display, surface, EGL_HEIGHT, &height) || width != 1280 || height != 720)
+                throw std::runtime_error(std::format("unexpected EGL surface size {}x{}", width, height));
+            std::cout << "surface=" << (driver->window ? "window" : "pbuffer") << " size=" << width << "x" << height
+                      << std::endl;
+            return handle(surface);
         }
         if (n == "eglGetConfigAttrib" || n == "eglQueryContext" || n == "eglQuerySurface") {
             int  value = 0;
@@ -210,11 +238,20 @@ namespace apk {
         }
         if (n == "eglCreateContext")
             return handle(EGL(eglCreateContext)(handles.at(a), handles.at(b), handles.at(c), attributes(h, d).data()));
-        if (n == "eglMakeCurrent")
-            return EGL(eglMakeCurrent)(handles.at(a), handles.at(b), handles.at(c), handles.at(d));
+        if (n == "eglMakeCurrent") {
+            auto ok = EGL(eglMakeCurrent)(handles.at(a), handles.at(b), handles.at(c), handles.at(d));
+            if (ok && b && driver->forcedInterval >= 0 && !EGL(eglSwapInterval)(handles.at(a), driver->forcedInterval))
+                throw std::runtime_error("cannot set swap interval");
+            return ok;
+        }
         if (n == "eglDestroyContext") return EGL(eglDestroyContext)(handles.at(a), handles.at(b));
         if (n == "eglDestroySurface") return EGL(eglDestroySurface)(handles.at(a), handles.at(b));
-        if (n == "eglSwapInterval") return EGL(eglSwapInterval)(handles.at(a), B);
+        if (n == "eglSwapInterval") {
+            auto ok =
+                EGL(eglSwapInterval)(handles.at(a), driver->forcedInterval >= 0 ? driver->forcedInterval : int(B));
+            if (ok) driver->requestedInterval = int(B);
+            return ok;
+        }
         if (n == "eglReleaseThread") return EGL(eglReleaseThread)();
         if (n == "eglWaitClient") return EGL(eglWaitClient)();
         if (n == "eglGetError") return EGL(eglGetError)();
@@ -235,30 +272,45 @@ namespace apk {
                 if (buffer) GL(glBindBuffer)(GL_PIXEL_PACK_BUFFER, buffer);
                 if (GL(glGetError)()) throw std::runtime_error("host GL readback failed");
             }
-            auto ok = EGL(eglSwapBuffers)(handles.at(a), handles.at(b));
-            if (ok) {
-                ++swaps;
-                if (meter.target() && warmSwap && swaps >= warmSwap && swaps <= warmSwap + meter.target()) {
-                    // Drain the GPU at both boundaries, not on every game frame.
-                    if (swaps == warmSwap || swaps == warmSwap + meter.target()) GL(glFinish)();
-                    auto stamp = FrameMeter::Clock::now();
-                    if (swaps == warmSwap) {
-                        nl_dyn_counters(h.cpu.get(), firstCounters.data());
-                        firstRuns = h.runs;
-                        firstDraw = draws;
-                        measuring = true;
-                        meter.start(stamp);
-                    } else {
-                        meter.sample(stamp);
-                        if (swaps == warmSwap + meter.target()) {
-                            measuring = false;
-                            nl_dyn_counters(h.cpu.get(), measuredCounters.data());
-                            for (size_t i = 0; i < measuredCounters.size(); ++i)
-                                measuredCounters[i] -= firstCounters[i];
-                        }
-                        measuredRuns  = h.runs - firstRuns;
-                        measuredDraws = draws - firstDraw;
+            auto before = measuring ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
+            auto ok     = EGL(eglSwapBuffers)(handles.at(a), handles.at(b));
+            if (measuring) driver->swapTime += FrameMeter::Clock::now() - before;
+            if (!ok) throw std::runtime_error(std::format("eglSwapBuffers failed: {:#x}", EGL(eglGetError)()));
+            ++swaps;
+            if (driver->window) {
+                auto now = FrameMeter::Clock::now();
+                if (swaps == 1) {
+                    driver->lastTitle = now;
+                    driver->lastSwap  = swaps;
+                }
+                double seconds = std::chrono::duration<double>(now - driver->lastTitle).count();
+                if (seconds >= 1) {
+                    driver->window->update(swaps, unsigned((swaps - driver->lastSwap) * 10 / seconds + 0.5));
+                    driver->lastSwap  = swaps;
+                    driver->lastTitle = now;
+                }
+                if (measuring && IsIconic(driver->window->handle()))
+                    throw std::runtime_error("window minimized during benchmark");
+            }
+            if (meter.target() && warmSwap && swaps >= warmSwap && swaps <= warmSwap + meter.target()) {
+                // Drain the GPU at both boundaries, not on every game frame.
+                if (swaps == warmSwap || swaps == warmSwap + meter.target()) GL(glFinish)();
+                auto stamp = FrameMeter::Clock::now();
+                if (swaps == warmSwap) {
+                    nl_dyn_counters(h.cpu.get(), firstCounters.data());
+                    firstRuns = h.runs;
+                    firstDraw = draws;
+                    measuring = true;
+                    meter.start(stamp);
+                } else {
+                    meter.sample(stamp);
+                    if (swaps == warmSwap + meter.target()) {
+                        measuring = false;
+                        nl_dyn_counters(h.cpu.get(), measuredCounters.data());
+                        for (size_t i = 0; i < measuredCounters.size(); ++i) measuredCounters[i] -= firstCounters[i];
                     }
+                    measuredRuns  = h.runs - firstRuns;
+                    measuredDraws = draws - firstDraw;
                 }
             }
             return ok;

@@ -404,6 +404,7 @@ namespace apk {
     void Host::run() {
         paused = false;
         for (unsigned slice = 0; slice < 32768; ++slice) {
+            if (graphics) graphics->checkWindow();
             uint64_t budget  = current > 1 && ticks >= 180 ? 8000000 : 500000;
             now             += 500000;
             yield            = false;

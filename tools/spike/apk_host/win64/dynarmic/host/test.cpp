@@ -1,11 +1,64 @@
 #include "storage.hpp"
 #include "mappings.hpp"
+#include "window.hpp"
+#include <dwmapi.h>
 #include <array>
 #include <iostream>
 
 namespace {
     void check(bool valid) {
         if (!valid) throw std::runtime_error("native APK host regression");
+    }
+
+    // Requires an interactive desktop. Only run on explicit --window.
+    void windowLifecycle() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        HWND handle;
+        {
+            apk::Window window;
+            handle = window.handle();
+            RECT client{};
+            check(IsWindowVisible(handle) && GetClientRect(handle, &client));
+            check(client.right == 1280 && client.bottom == 720);
+            // Exercise live changes without writing to the user's registry.
+            BOOL initial = FALSE;
+            if (SUCCEEDED(DwmGetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &initial, sizeof(initial)))) {
+                for (UINT msg : {WM_SETTINGCHANGE, WM_THEMECHANGED}) {
+                    const BOOL opposite = !initial;
+                    check(SUCCEEDED(
+                        DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &opposite, sizeof(opposite))
+                    ));
+                    BOOL changed = initial;
+                    check(
+                        SUCCEEDED(
+                            DwmGetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &changed, sizeof(changed))
+                        )
+                        && bool(changed) == bool(opposite)
+                    );
+                    check(SendMessageTimeoutW(handle, msg, 0, 0, SMTO_ABORTIFHUNG, 2000, nullptr) != 0);
+                    BOOL restored = opposite;
+                    check(
+                        SUCCEEDED(
+                            DwmGetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &restored, sizeof(restored))
+                        )
+                        && bool(restored) == bool(initial)
+                    );
+                }
+                std::cout << "caption=" << (initial ? "dark" : "light") << " theme notifications passed\n";
+            } else std::cout << "DWM theme query unavailable; skipped caption checks\n";
+            window.update(123, 245);
+            wchar_t caption[128]{};
+            for (unsigned attempt = 0; attempt < 100; attempt++) {
+                GetWindowTextW(handle, caption, 128);
+                if (std::wstring_view(caption).ends_with(L"24.5 FPS  |  frame 123")) break;
+                Sleep(10);
+            }
+            check(std::wstring_view(caption).ends_with(L"24.5 FPS  |  frame 123"));
+            check(SendMessageTimeoutW(handle, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 2000, nullptr) != 0);
+            // The rendering thread still owns the EGL surface at this point.
+            check(window.closed() && !IsWindowVisible(handle) && IsWindow(handle));
+        }
+        check(!IsWindow(handle));
     }
 
     template <class F>
@@ -58,9 +111,14 @@ namespace {
     }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace apk;
     try {
+        if (argc == 2 && string_view(argv[1]) == "--window") {
+            windowLifecycle();
+            return 0;
+        }
+        check(argc == 1);
         // Large PROT_NONE reservations cost no backing memory. Splitting one with
         // MAP_FIXED must not free the adjacent reservations or lose protected data.
         Mappings mappings;
