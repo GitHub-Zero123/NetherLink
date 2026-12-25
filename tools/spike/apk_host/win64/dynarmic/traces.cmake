@@ -11,6 +11,30 @@ function(nl_hook needle replacement)
     set(code "${code}" PARENT_SCOPE)
 endfunction()
 
+# The emitter is private to the pinned backend. Overlay both headers on
+# every translation unit which sees them, without editing the dependency.
+set(overlay "${CMAKE_CURRENT_BINARY_DIR}/nl_headers")
+set(x64_path "dynarmic/backend/x64")
+foreach(unit IN ITEMS a64_emit_x64 emit_x64_memory)
+    set(src "${x64_path}/${unit}.h")
+    set(input "${DYNARMIC_DIR}/src/${src}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(READ "${input}" code)
+    if(unit STREQUAL "a64_emit_x64")
+        nl_hook("u64 shared_block_origin = 0;" "u64 shared_block_origin = 0;\n    size_t terminal_charge = 0;")
+    else()
+        # Unsigned compare against the 35-bit upper bound retains the high
+        # address fallback without allocating and shifting a second GPR.
+        nl_hook("if (ctx.conf.fastmem_address_space_bits < 32) {" [=[
+        if (ctx.conf.fastmem_address_space_bits == 35) {
+            code.cmp(vaddr, code.Const(qword, u64{1} << 35));
+            code.jae(abort, code.T_NEAR);
+            require_abort_handling = true;
+        } else if (ctx.conf.fastmem_address_space_bits < 32) {]=])
+    endif()
+    file(CONFIGURE OUTPUT "${overlay}/${src}" CONTENT "${code}" @ONLY)
+endforeach()
+
 get_target_property(sources dynarmic SOURCES)
 foreach(src IN ITEMS frontend/A64/translate/a64_translate frontend/A64/translate/impl/a64_exception_generating
                      backend/x64/a64_shared_code_cache backend/x64/a64_emit_x64 backend/x64/block_of_code)
@@ -63,20 +87,37 @@ foreach(src IN ITEMS frontend/A64/translate/a64_translate frontend/A64/translate
         nl_hook("conf.fastmem_address_space_bits != 64 || conf.page_table ||"
                 "conf.fastmem_address_space_bits != 35 || conf.page_table ||")
         nl_hook("|| displacement == 0)" "|| displacement == 0 || displacement < -32768 || displacement > 32767)")
-        # Let the upstream selector fuse CMP+B.cond and CBZ/TBZ. At the
-        # terminal all SSA values are dead (loop-carried GPRs exclude RAX).
-        # Account the block without clobbering the live x64 flags with SUB.
+        # Consume native flags before charging the chosen direct edge.
+        # The SUB then supplies the budget check without a second load.
         nl_hook("if (!shared_optimized || conf.enable_cycle_counting || conf.very_verbose_debugging_output)"
                 "if (!shared_optimized || conf.very_verbose_debugging_output)")
         nl_hook("        EmitAddCycles(block.CycleCount());" [=[
-        if (shared_branch_flags || shared_check_bit_producer) {
-            const auto budget = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)];
-            code.mov(rax, budget);
-            code.lea(rax, ptr[rax - static_cast<s32>(block.CycleCount())]);
-            code.mov(budget, rax);
-        } else {
-            EmitAddCycles(block.CycleCount());
-        }]=])
+        const auto terminal = block.GetTerminal();
+        const bool direct = boost::get<IR::Term::LinkBlock>(&terminal) ||
+                            boost::get<IR::Term::LinkBlockFast>(&terminal);
+        terminal_charge = shared_optimized && (direct || shared_branch_flags || shared_check_bit_producer)
+            ? block.CycleCount() : 0;
+        if (!terminal_charge)
+            EmitAddCycles(block.CycleCount());]=])
+        nl_hook([=[    if (!is_single_step && (self_edge || cell)) {]=] [=[
+    const bool charged = state == SharedLinkState::EagerGuard || terminal_charge != 0;
+    if (state == SharedLinkState::Terminal && terminal_charge)
+        EmitAddCycles(terminal_charge);
+    if (!is_single_step && (self_edge || cell)) {]=])
+        nl_hook([=[        code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
+        code.jne(fallback, code.T_NEAR);
+        if (conf.enable_cycle_counting) {
+            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+            code.jle(fallback, code.T_NEAR);
+        }
+        if (self_edge) {]=] [=[        if (conf.enable_cycle_counting) {
+            if (!charged)
+                code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+            code.jle(fallback, code.T_SHORT);
+        }
+        code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
+        code.jne(fallback, code.T_SHORT);
+        if (self_edge) {]=])
         nl_hook("ASSERT(shared_optimized && !conf.enable_cycle_counting);"
                 [=[ASSERT(shared_optimized);
     // Consume one entry even if an immediate guard emits no branch.
@@ -93,3 +134,12 @@ foreach(src IN ITEMS frontend/A64/translate/a64_translate frontend/A64/translate
     list(APPEND sources "${output}")
 endforeach()
 set_property(TARGET dynarmic PROPERTY SOURCES "${sources}")
+get_target_property(dyn_source_dir dynarmic SOURCE_DIR)
+foreach(src IN LISTS sources)
+    if(src MATCHES "(^|/)(nl_)?a64_(interface|shared_code_cache|emit_x64|emit_x64_memory)[.]cpp$")
+        get_filename_component(src "${src}" ABSOLUTE BASE_DIR "${dyn_source_dir}")
+        set_property(SOURCE "${src}" TARGET_DIRECTORY dynarmic APPEND PROPERTY INCLUDE_DIRECTORIES "${overlay}")
+        set_property(SOURCE "${src}" TARGET_DIRECTORY dynarmic APPEND PROPERTY OBJECT_DEPENDS
+            "${overlay}/${x64_path}/a64_emit_x64.h" "${overlay}/${x64_path}/emit_x64_memory.h")
+    endif()
+endforeach()

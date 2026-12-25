@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <thread>
 #include <format>
 
@@ -59,6 +60,9 @@ namespace apk {
             timeOfDay,
             broadcast,
             signal,
+            caret,
+            timeSeconds,
+            findChar,
         };
         const std::unordered_map<string, Native> nativeImports{
             {"gettid", Native::self},
@@ -73,6 +77,9 @@ namespace apk {
             {"jni:15", Native::jniZero},
             {"jni:19", Native::jniZero},
             {"jni:20", Native::jniIdentity},
+            {"jni:50", Native::caret},
+            {"time", Native::timeSeconds},
+            {"strchr", Native::findChar},
             {"sem_wait", Native::semWait},
             {"sem_trywait", Native::semWait},
             {"ndk:try_lock", Native::ndkTryLock},
@@ -186,15 +193,17 @@ namespace apk {
         if (n > 2560ull << 20) throw std::runtime_error("oversized allocation");
         auto  cap  = capacity(n);
         auto& pool = freeLists[cap];
-        Addr  ptr;
         if (!pool.empty() && align <= 16) {
-            ptr = pool.back();
-            pool.pop_back();
+            auto&      record = pool.back();
+            const auto ptr    = record.key();
             if (clear) write(ptr, Bytes(n).data(), n);
-        } else {
-            ptr = alloc(cap, std::max<size_t>(align, 16));
-            starts.push_back(ptr);
+            record.mapped() = n;
+            if (!sizes.insert(std::move(record)).inserted) throw std::runtime_error("duplicate allocation");
+            pool.pop_back();
+            return ptr;
         }
+        auto ptr = alloc(cap, std::max<size_t>(align, 16));
+        starts.push_back(ptr);
         sizes.emplace(ptr, n);
         return ptr;
     }
@@ -202,8 +211,8 @@ namespace apk {
         if (!p) return;
         auto found = sizes.find(p);
         if (found == sizes.end()) throw std::runtime_error("invalid guest free");
-        freeLists[capacity(found->second)].push_back(p);
-        sizes.erase(found);
+        auto& pool = freeLists.at(capacity(found->second));
+        pool.push_back(sizes.extract(found));
     }
     Addr Host::cstring(const string& s) {
         auto ref = alloc(s.size() + 1);
@@ -214,7 +223,7 @@ namespace apk {
     // argument registers, and defer anything that may modify executable maps.
     nldyn::FastResult Host::fastImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         auto& host = *static_cast<Host*>(context);
-        return host.invokeFast(host.pairedThread ? 1 : host.current, code, args, out);
+        return host.invokeFast(host.current, code, args, out);
     }
     nldyn::FastResult Host::workerImport(void* context, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         // No EGL context is current on this thread. Dispatch such calls at
@@ -233,6 +242,19 @@ namespace apk {
         // Thread IDs, TLS keys, errno slots and clock anchors cannot change
         // during a paired slice. These reads need no callback serialization.
         switch (Native(code)) {
+        case Native::caret: {
+            // Only the read-only GameActivity query can bypass general JNI.
+            auto i = ids.find(args[2]);
+            if (args[0] != env || args[1] != activity || i == ids.end() || i->second.type != activityClass
+                || i->second.name != "getCaretPosition" || i->second.signature != "()I")
+                return nldyn::FastResult::defer;
+            *out = editor.caret();
+            break;
+        }
+        case Native::timeSeconds:
+            if (args[0]) return nldyn::FastResult::defer;
+            *out = (gameTime.read() + epoch) / 1000000000;
+            break;
         case Native::self:
             *out = tid + 1;
             break;
@@ -248,48 +270,61 @@ namespace apk {
         case Native::systemClock:
             *out = (gameTime.read() + epoch) / 1000;
             break;
-        default: {
-            if (!pairedThread) return invokeShared(code, args, out);
-            std::lock_guard lock(callbackMutex);
-            auto            saved  = std::exchange(current, tid);
-            auto            result = invokeShared(code, args, out);
-            current                = saved;
-            return result;
-        }
+        default:
+            return invokeShared(tid, code, args, out);
         }
         return nldyn::FastResult::handled;
     }
-    nldyn::FastResult Host::invokeShared(uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+    nldyn::FastResult Host::invokeShared(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         using Result    = nldyn::FastResult;
         auto&      host = *this;
         const Addr a    = args[0];
         try {
             if (code >= uint32_t(GLScalar::texture)) {
                 if (!host.graphics) return Result::defer;
-                if (code >= Graphics::streamBase)
-                    *out = host.graphics->stream(host, host.names.at(code - Graphics::streamBase), args);
-                else host.graphics->scalar(GLScalar(code), args);
+                // EGL is foreground-only. Vertex setup needs the allocation
+                // index; other draws use only this lane's registers and TLB.
+                if (code >= Graphics::streamBase) {
+                    const auto&      name = host.names.at(code - Graphics::streamBase);
+                    std::unique_lock lock(callbackMutex, std::defer_lock);
+                    if (pairedThread && name == "glVertexAttribPointer") lock.lock();
+                    *out = host.graphics->stream(host, name, args);
+                } else host.graphics->scalar(GLScalar(code), args);
                 return Result::handled;
             }
+            std::unique_lock lock(callbackMutex, std::defer_lock);
+            if (pairedThread) lock.lock();
             const auto op = Native(code);
             switch (op) {
             case Native::lock:
             case Native::tryLock:
-                if (!host.lock(a)) {
+                if (!locks.acquire(a, unsigned(tid))) {
                     if (op == Native::lock) return Result::defer;
                     *out = 16;
                 }
                 break;
             case Native::ndkTryLock:
-                *out = host.lock(a); // libc++ returns bool, not pthread's errno.
+                *out = locks.acquire(a, unsigned(tid)); // libc++ returns bool, not pthread's errno.
                 break;
+            case Native::findChar:
             case Native::duplicateString: {
                 // Heap expansion belongs to the scheduler, not the JIT callback.
                 // For long strings the regular ABI adapter handles the entire copy.
-                auto value = host.text(a, 256);
-                if (value.size() == 256 || capacity(value.size() + 1) + 16 > host.end - host.top) return Result::defer;
-                *out = host.allocate(value.size() + 1);
-                host.write(*out, value.c_str(), value.size() + 1);
+                char       value[256];
+                const auto count = std::min<size_t>(sizeof(value), page - a % page);
+                host.read(a, value, count);
+                auto endOfText = static_cast<const char*>(std::memchr(value, 0, count));
+                if (!endOfText) return Result::defer;
+                if (op == Native::findChar) {
+                    const auto* at =
+                        static_cast<const char*>(std::memchr(value, int(args[1] & 255), size_t(endOfText - value) + 1));
+                    *out = at ? a + (at - value) : 0;
+                    break;
+                }
+                const auto bytes = size_t(endOfText - value) + 1;
+                if (capacity(bytes) + 16 > host.end - host.top) return Result::defer;
+                *out = host.allocate(bytes);
+                host.write(*out, value, bytes);
                 break;
             }
             case Native::semPost:
@@ -311,7 +346,7 @@ namespace apk {
                 break;
             }
             case Native::unlock:
-                host.unlock(a);
+                host.unlock(a, tid);
                 if (host.yield) return Result::reschedule;
                 break;
             case Native::allocate:
@@ -349,6 +384,7 @@ namespace apk {
             }
             return Result::handled;
         } catch (...) {
+            std::lock_guard lock(callbackMutex);
             host.fastError = std::current_exception();
             return Result::failed;
         }
@@ -368,7 +404,7 @@ namespace apk {
         // Constant offline profiler results fit in a MOVZ + RET. Leave the
         // pointer on the callback path if it ever needs a second immediate.
         uint32_t first = 0xd4000001; // SVC #0
-        if (name == "___tracy_connected") first = 0xd2800000;
+        if (name == "___tracy_connected" || name == "pthread_mutex_destroy") first = 0xd2800000;
         if (name == "_ZN5tracy11GetProfilerEv" && !(profiler & ~0xffff0000ull))
             first = 0xd2a00000 | (uint32_t(profiler >> 16) << 5);
         put<uint64_t>(addr, 0xd65f03c000000000ull | first);
@@ -412,8 +448,8 @@ namespace apk {
     }
 
     bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
-    void Host::unlock(Addr id) {
-        if (auto wake = locks.release(id, unsigned(current))) {
+    void Host::unlock(Addr id, size_t owner) {
+        if (auto wake = locks.release(id, unsigned(owner))) {
             threads[*wake].wait = Thread::ready;
             if (!*wake) yield = true;
         }
@@ -530,9 +566,23 @@ namespace apk {
         pairedThread          = other;
         ++runs;
         worker->start(bg.state, workerBudget, switched);
-        // Only fast callbacks may touch host state before both lanes stop.
-        const auto                  begin   = FrameMeter::Clock::now();
-        int                         event   = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        // Only register-only GL calls may continue while the peer runs.
+        // Never enter general host dispatch or mutate mappings until it stops.
+        const auto begin = FrameMeter::Clock::now();
+        int        event = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        try {
+            while (event == 1 && budget && worker->busy() && foreground.pc >= traps + 4 && foreground.pc <= stop) {
+                const auto& name = names.at((foreground.pc - traps - 4) / 8);
+                if (!graphics->registerCommand(name, foreground)) break;
+                foreground.x[0] = 0;
+                ++runs;
+                event = nl_dyn_run(cpu.get(), &foreground, &budget, false);
+            }
+        } catch (...) {
+            // Publish the exception, but still join before unwinding the host.
+            std::lock_guard lock(callbackMutex);
+            fastError = std::current_exception();
+        }
         const auto                  mainEnd = FrameMeter::Clock::now();
         FrameMeter::Clock::duration overlap{};
         int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap);
@@ -567,7 +617,7 @@ namespace apk {
             // A long simulation burst can stall the foreground at the next
             // rendezvous. Limit only paired turns; a worker whose foreground
             // is waiting still receives its full standalone time slice.
-            uint64_t workerBudget = 180000;
+            uint64_t workerBudget = 90000;
             uint64_t budget       = current > 1 && ticks >= 180 ? 8000000 : 500000;
             gameTime.slice();
             yield         = false;
@@ -684,7 +734,7 @@ namespace apk {
             return 0;
         }
         if (name == "pthread_mutex_unlock") {
-            unlock(a);
+            unlock(a, current);
             return 0;
         }
         if (name == "pthread_detach" || name == "pthread_condattr_init" || name == "pthread_condattr_destroy"
@@ -696,7 +746,7 @@ namespace apk {
                 Addr target       = tm[0] * 1000000000 + tm[1];
                 thread().deadline = std::max<Addr>(1, target > epoch ? target - epoch : target);
             }
-            unlock(b);
+            unlock(b, current);
             thread().wait   = Thread::condition;
             thread().key    = a;
             thread().relock = b;

@@ -5,6 +5,9 @@
 #include <memory>
 #include <array>
 
+namespace nldyn {
+    struct State;
+}
 namespace apk {
     class Host;
     class Window;
@@ -25,6 +28,7 @@ namespace apk {
         // Operations that change guest memory or need FP registers stay on dispatch().
         static constexpr uint32_t streamBase = 512;
         static bool               isStream(string_view name);
+        bool                      registerCommand(string_view, const nldyn::State&);
         Addr                      stream(Host&, const string& name, const uint64_t* args);
         enum class Scalar : uint32_t { texture = 256, buffer, parameter, uniform, active, program, enable, disable };
         void                                scalar(Scalar op, const uint64_t* args);

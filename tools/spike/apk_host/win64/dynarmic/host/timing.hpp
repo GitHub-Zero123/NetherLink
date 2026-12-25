@@ -11,7 +11,7 @@ namespace apk {
     public:
         using Clock = std::chrono::steady_clock;
         struct Summary {
-            double fps, p50, p95, p99, worst, onBudgetPercent;
+            double fps, p50, p95, p99, worst, onBudgetPercent, within80Percent;
         };
         explicit FrameMeter(unsigned count = 0) : count(count) { intervals.reserve(count); }
         unsigned target() const { return count; }
@@ -29,13 +29,17 @@ namespace apk {
             std::vector<double> sorted(intervals.begin() + skip, intervals.end());
             std::sort(sorted.begin(), sorted.end());
             auto percentile = [&](unsigned n) { return sorted[(n * nFrames + 99) / 100 - 1]; };
+            auto within     = [&](double hz) {
+                return 100.0 * (std::upper_bound(sorted.begin(), sorted.end(), 1000.0 / hz) - sorted.begin()) / nFrames;
+            };
             return {
                 1000.0 * nFrames / std::accumulate(sorted.begin(), sorted.end(), 0.0),
                 percentile(50),
                 percentile(95),
                 percentile(99),
                 sorted.back(),
-                100.0 * (std::upper_bound(sorted.begin(), sorted.end(), 1000.0 / 60) - sorted.begin()) / nFrames
+                within(60),
+                within(80)
             };
         }
 

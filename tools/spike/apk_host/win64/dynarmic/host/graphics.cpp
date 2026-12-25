@@ -132,8 +132,8 @@ namespace apk {
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
             "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
             "pairs_per_frame={:.1f} worker_insns_per_frame={} overlap_ms={:.2f} "
-            "swap_ms={:.3f} within_60hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
-            "guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
+            "swap_ms={:.3f} within_60hz_pct={:.1f} within_80hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
+            "last_half_80hz_pct={:.1f} guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
             meter.target(),
             summary.fps,
             summary.p50,
@@ -152,8 +152,10 @@ namespace apk {
             std::chrono::duration<double, std::milli>(overlapTime).count() / meter.target(),
             std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
             summary.onBudgetPercent,
+            summary.within80Percent,
             tail.fps,
             tail.p95,
+            tail.within80Percent,
             measuredGuestNs / 1e6,
             1000.0 * meter.target() / summary.fps,
             driver->window ? "window" : "pbuffer",
@@ -195,14 +197,26 @@ namespace apk {
             break;
         }
     }
+    bool Graphics::registerCommand(string_view n, const nldyn::State& s) {
+        auto f = [&](int i) { return std::bit_cast<float>(uint32_t(s.v[i][0])); };
+        if (n == "glClearColor") GL(glClearColor)(f(0), f(1), f(2), f(3));
+        else if (n == "glClearDepthf") GL(glClearDepthf)(f(0));
+        else if (n == "glDepthRangef") GL(glDepthRangef)(f(0), f(1));
+        else if (n == "glPolygonOffset") GL(glPolygonOffset)(f(0), f(1));
+        else if (n == "glBlendColor") GL(glBlendColor)(f(0), f(1), f(2), f(3));
+        else if (n == "glLineWidth") GL(glLineWidth)(f(0));
+        else if (n == "glBlendFunc") GL(glBlendFunc)(GLuint(s.x[0]), GLuint(s.x[1]));
+        else return false;
+        return true;
+    }
     Addr Graphics::dispatch(Host& h, const string& n) {
         auto& s = h.state();
         auto& x = s.x;
         Addr  a = x[0], b = x[1], c = x[2], d = x[3];
         auto  A = GLuint(a), B = GLuint(b), C = GLuint(c), D = GLuint(d);
-        auto  floatArg = [&](int i) { return std::bit_cast<float>(uint32_t(s.v[i][0])); };
-        auto& handles  = driver->handles;
-        auto  handle   = [&](void* ptr) -> Addr {
+        if (registerCommand(n, s)) return 0;
+        auto& handles = driver->handles;
+        auto  handle  = [&](void* ptr) -> Addr {
             if (!ptr) return 0;
             auto ref     = h.alloc(8);
             handles[ref] = ptr;
@@ -360,14 +374,15 @@ namespace apk {
                     if (auto stats = driver->gameplay.record(now, layout.width, layout.height, playing))
                         std::cout << std::format(
                             "hud_frames=600 size={}x{} fps={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} "
-                            "within_60hz_pct={:.1f}",
+                            "within_60hz_pct={:.1f} within_80hz_pct={:.1f}",
                             layout.width,
                             layout.height,
                             stats->fps,
                             stats->p95,
                             stats->p99,
                             stats->worst,
-                            stats->onBudgetPercent
+                            stats->onBudgetPercent,
+                            stats->within80Percent
                         ) << std::endl;
                 }
                 if (measuring && IsIconic(driver->window->handle()))
@@ -463,7 +478,6 @@ namespace apk {
         INVOKE(glBindRenderbuffer, A, B)
         INVOKE(glFramebufferRenderbuffer, A, B, C, D)
         INVOKE(glReadBuffer, A)
-        INVOKE(glBlendFunc, A, B)
         INVOKE(glBlendEquationSeparate, A, B)
         INVOKE(glPixelStorei, A, B)
         INVOKE(glCompileShader, A)
@@ -475,12 +489,6 @@ namespace apk {
         INVOKE(glBindVertexArray, A)
         INVOKE(glEnableVertexAttribArray, A)
         INVOKE(glDisableVertexAttribArray, A)
-        INVOKE(glClearColor, floatArg(0), floatArg(1), floatArg(2), floatArg(3))
-        INVOKE(glClearDepthf, floatArg(0))
-        INVOKE(glDepthRangef, floatArg(0), floatArg(1))
-        INVOKE(glPolygonOffset, floatArg(0), floatArg(1))
-        INVOKE(glBlendColor, floatArg(0), floatArg(1), floatArg(2), floatArg(3))
-        INVOKE(glLineWidth, floatArg(0))
         INVOKE(glFramebufferTexture2D, A, B, C, D, int(x[4]))
 #undef INVOKE
         using Gen = void(GL_APIENTRY*)(GLsizei, GLuint*);

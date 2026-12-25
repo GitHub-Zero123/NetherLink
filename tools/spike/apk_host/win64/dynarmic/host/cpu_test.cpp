@@ -265,6 +265,16 @@ namespace {
             check(stats[0] == i * (2 * n + 1));
         }
         check(stats[3] >= 128);
+        // A hot linked edge must still stop exactly at budget exhaustion,
+        // preserving both the branch decision and the guest flags.
+        if (n > 2) {
+            t.state.pc      = code;
+            t.state.x[0]    = n;
+            uint64_t budget = 4;
+            check(nl_dyn_run(t.cpu.get(), &t.state, &budget, true) == 0 && !budget);
+            check(t.state.pc == code && t.state.x[0] == n - 2);
+            check(t.run() == 2 && t.state.x[0] == 0);
+        }
     }
     void transfers() {
         Test t{svc, 0xd65f03c0, stop};
@@ -396,6 +406,40 @@ namespace {
             check(t.slots[0].calls == expectedCalls);
         }
     }
+    void exclusiveFallbacks() {
+        // Warm the same LDAXR/STLXR pair before switching to a high address
+        // with identical low bits, then revoke write permission on the low page.
+        Test           t{0xc85ffc22, 0x91000442, 0xc803fc22, 0x35ffffa3, stop};
+        auto*          cpu  = t.cpu.get();
+        constexpr Addr high = data + (1ull << 36);
+        check(nl_dyn_peer(cpu) != nullptr);
+        check(!nl_dyn_map(cpu, data, page, 3, 0) && !nl_dyn_map(cpu, high, page, 3, 0));
+        std::array<uint64_t, 4> stats{};
+        auto                    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        t.state.x[1]                     = data;
+        Addr lowCount                    = 0;
+        while (stats[3] < 128) {
+            t.state.pc = code;
+            check(t.run() == 2 && !t.state.x[3]);
+            ++lowCount;
+            if (lowCount % 1024 == 0) check(std::chrono::steady_clock::now() < deadline);
+            nl_dyn_counters(cpu, stats.data());
+        }
+        t.state.pc   = code;
+        t.state.x[1] = high;
+        check(t.run() == 2 && !t.state.x[3]);
+        Addr value{};
+        t.transfer(high, value, false);
+        check(value == 1);
+        t.transfer(data, value, false);
+        check(value == lowCount);
+        check(!nl_dyn_map(cpu, data, page, 1, 2));
+        t.state.pc   = code;
+        t.state.x[1] = data;
+        check(t.run() < 0);
+        t.transfer(data, value, false);
+        check(value == lowCount);
+    }
     void pairedExecution() {
         // ldaxr x2,[x1]; add x2,x2,#1; stlxr w3,x2,[x1]; cbnz w3,retry
         // subs x0,x0,#1; b.ne retry; mrs x4,tpidr_el0; svc #1
@@ -461,6 +505,12 @@ namespace {
         check(!live.record(base + 3s + 15ms, 1920, 1080, true));
         auto batch = live.record(base + 3s + 35ms, 1920, 1080, true);
         check(batch && batch->onBudgetPercent == 50 && batch->worst == 20);
+        apk::FrameMeter eighty(2);
+        eighty.start(base);
+        eighty.sample(base + 12500us);
+        eighty.sample(base + 25001us);
+        auto e = eighty.summary();
+        check(e.within80Percent == 50 && e.onBudgetPercent == 100 && eighty.summary(1).within80Percent == 0);
         apk::FrameMeter m(100);
         auto            stamp = apk::FrameMeter::Clock::time_point{};
         m.start(stamp);
@@ -474,6 +524,7 @@ namespace {
 } // namespace
 int main() {
     try {
+        exclusiveFallbacks();
         pairedExecution();
         pairedCallbacks();
         frames();

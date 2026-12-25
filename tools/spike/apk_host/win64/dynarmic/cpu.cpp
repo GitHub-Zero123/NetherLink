@@ -329,7 +329,7 @@ namespace nldyn {
                 if (cacheDir) {
                     storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                    storage.persistent_directory /= L"trace-v4";
+                    storage.persistent_directory /= L"trace-v5";
 #endif
                     // Hold the restored hot working set plus the newly warmed world
                     // without repeatedly retiring regions during level loading.
@@ -340,7 +340,14 @@ namespace nldyn {
             A64::UserConfig cfg{};
             cfg.processor_id = secondary ? 1 : 0;
             if (auto base = mem.fastBase()) {
-                cfg.fastmem_pointer              = base;
+                cfg.fastmem_pointer = base;
+#if A2E_DYNARMIC_SHARDED_MONITOR
+                // The pinned x64 emitter uses the same shared bucket epochs and
+                // per-lane reservation as the callback path. High addresses
+                // and protection faults must keep their checked callbacks.
+                cfg.fastmem_exclusive_access               = true;
+                cfg.recompile_on_exclusive_fastmem_failure = false;
+#endif
                 cfg.fastmem_address_space_bits   = addressBits;
                 cfg.silently_mirror_fastmem      = false;
                 cfg.recompile_on_fastmem_failure = false;

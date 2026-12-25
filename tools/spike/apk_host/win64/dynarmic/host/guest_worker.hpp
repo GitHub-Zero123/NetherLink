@@ -27,6 +27,8 @@ namespace apk {
     public:
         explicit GuestWorker(nldyn::Cpu* lane);
         ~GuestWorker();
+        bool executingHere() const { return executor.get_id() == std::this_thread::get_id(); }
+        bool busy() const { return phase.load(std::memory_order_acquire) == Phase::run; }
         void start(nldyn::State& regs, uint64_t budget, bool reset);
         int  finish(uint64_t& budget, Clock::time_point mainStart, Clock::time_point mainEnd, Clock::duration& overlap);
     };

@@ -67,29 +67,31 @@ namespace apk {
         void        dispatchTrap();
         size_t      partner() const;
         int         runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched);
-        nldyn::Cpu* activeCpu() const { return pairedThread && current == pairedThread ? worker->cpu : cpu.get(); }
+        nldyn::Cpu* activeCpu() const { return pairedThread && worker->executingHere() ? worker->cpu : cpu.get(); }
         static nldyn::FastResult workerImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         nldyn::FastResult        invokeFast(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
-        nldyn::FastResult        invokeShared(uint32_t, const uint64_t*, uint64_t*) noexcept;
+        nldyn::FastResult        invokeShared(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
         uint64_t                 runs{};
         std::exception_ptr       fastError;
         static nldyn::FastResult fastImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         std::vector<guest::Slot> slots;
         guest::Bridge            bridge;
         std::unique_ptr<nldyn::Cpu, decltype(&nldyn::nl_dyn_destroy)> cpu;
-        std::optional<GuestWorker>                    worker; // joined before its borrowed CPU is destroyed
-        Symbols                                       trapsByName, classes;
-        std::deque<string>                            names;
-        std::map<Addr, string>                        objects, strings;
-        std::map<Addr, Method>                        ids;
-        Addr                                          top = heapBase, end = heapBase;
-        std::unordered_map<Addr, size_t>              sizes;
-        std::unordered_map<size_t, std::vector<Addr>> freeLists;
-        std::deque<Thread>                            threads;
-        GuestMutexes                                  locks;
-        std::unordered_map<int, Bytes>                files;
-        uint32_t                                      nextFd = 10, nextKey = 1;
-        size_t                                        current = 0;
+        std::optional<GuestWorker>       worker; // joined before its borrowed CPU is destroyed
+        Symbols                          trapsByName, classes;
+        std::deque<string>               names;
+        std::map<Addr, string>           objects, strings;
+        std::map<Addr, Method>           ids;
+        Addr                             top = heapBase, end = heapBase;
+        std::unordered_map<Addr, size_t> sizes;
+        // Recycle the allocation record with its address. Only live nodes
+        // belong in sizes: client vertex bounds and double-free checks use it.
+        std::unordered_map<size_t, std::vector<decltype(sizes)::node_type>> freeLists;
+        std::deque<Thread>                                                  threads;
+        GuestMutexes                                                        locks;
+        std::unordered_map<int, Bytes>                                      files;
+        uint32_t                                                            nextFd = 10, nextKey = 1;
+        size_t                                                              current = 0;
         struct Registration {
             Addr loop, ident, events, callback, userdata;
         };
@@ -180,7 +182,7 @@ namespace apk {
         void              spawn(Addr pc, Addr arg);
         bool              lock(Addr id, bool queue = false);
         void              notifyCondition(Addr key, bool all);
-        void              unlock(Addr id);
+        void              unlock(Addr id, size_t owner);
         bool              postSemaphore(Addr id);
         void              schedule();
         Thread&           thread() { return threads.at(current); }
