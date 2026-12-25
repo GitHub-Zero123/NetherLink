@@ -46,7 +46,15 @@ if(NL_BASELINE_PAGES)
     include(baseline.cmake)
 endif()
 
+option(NL_COUNTED_TRACES "Fuse forward A64 branches with precise exit budgets" ON)
+if(NL_COUNTED_TRACES)
+    include(traces.cmake)
+endif()
+
 add_library(nl_guest_dynarmic SHARED cpu.cpp)
+if(NL_COUNTED_TRACES)
+    target_compile_definitions(nl_guest_dynarmic PRIVATE NL_COUNTED_TRACES)
+endif()
 target_compile_features(nl_guest_dynarmic PRIVATE cxx_std_20)
 target_link_libraries(nl_guest_dynarmic PRIVATE dynarmic)
 target_compile_options(nl_guest_dynarmic PRIVATE /W4 /EHsc)
@@ -104,5 +112,7 @@ set_property(SOURCE ${host_sources} host/apk.cpp host/memory.cpp host/test.cpp A
     "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/storage.hpp")
 set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp")
+set_property(SOURCE ${host_sources} cpu.cpp host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../guest_ops.hpp")
 set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")
 set_property(SOURCE host/offline.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/launch.hpp")

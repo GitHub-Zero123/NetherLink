@@ -22,6 +22,8 @@ namespace apk {
             {"__memcpy_chk", Operation::checked_copy},
             {"__memmove_chk", Operation::checked_copy},
             {"__memset_chk", Operation::checked_fill},
+            {"fmodf", Operation::remainder_float},
+            {"sincosf", Operation::sincos_float},
             {"ldexpf", Operation::scale_float}
         };
         enum class Native : uint32_t {
@@ -30,6 +32,11 @@ namespace apk {
             lock,
             unlock,
             tryLock,
+            ndkTryLock,
+            duplicateString,
+            semWait,
+            steadyClock,
+            systemClock,
             allocate,
             release,
             profiler,
@@ -44,6 +51,12 @@ namespace apk {
             {"pthread_mutex_lock", Native::lock},
             {"pthread_mutex_unlock", Native::unlock},
             {"pthread_mutex_trylock", Native::tryLock},
+            {"strdup", Native::duplicateString},
+            {"sem_wait", Native::semWait},
+            {"sem_trywait", Native::semWait},
+            {"ndk:try_lock", Native::ndkTryLock},
+            {"ndk:steady_clock", Native::steadyClock},
+            {"ndk:system_clock", Native::systemClock},
             {"malloc", Native::allocate},
             {"free", Native::release},
             {"__errno", Native::errLocation},
@@ -203,6 +216,30 @@ namespace apk {
                     *out = 16;
                 }
                 break;
+            case Native::ndkTryLock:
+                *out = host.lock(a); // libc++ returns bool, not pthread's errno.
+                break;
+            case Native::steadyClock:
+                *out = host.now;
+                break;
+            case Native::systemClock:
+                *out = (host.now + host.epoch) / 1000;
+                break;
+            case Native::duplicateString: {
+                // Heap expansion belongs to the scheduler, not the JIT callback.
+                // For long strings the regular ABI adapter handles the entire copy.
+                auto value = host.text(a, 256);
+                if (value.size() == 256 || capacity(value.size() + 1) + 16 > host.end - host.top) return Result::defer;
+                *out = host.allocate(value.size() + 1);
+                host.write(*out, value.c_str(), value.size() + 1);
+                break;
+            }
+            case Native::semWait: {
+                auto it = host.semaphores.find(a);
+                if (it == host.semaphores.end() || it->second == 0) return Result::defer;
+                --it->second;
+                break;
+            }
             case Native::unlock:
                 host.unlock(a);
                 if (host.yield) return Result::reschedule;
@@ -251,7 +288,13 @@ namespace apk {
             slots[names.size()].reserved = uint32_t(gl->second);
         names.push_back(name);
         trapsByName.emplace(name, addr);
-        put<uint64_t>(addr, 0xd65f03c0d4000001ull);
+        // Constant offline profiler results fit in a MOVZ + RET. Leave the
+        // pointer on the callback path if it ever needs a second immediate.
+        uint32_t first = 0xd4000001; // SVC #0
+        if (name == "___tracy_connected") first = 0xd2800000;
+        if (name == "_ZN5tracy11GetProfilerEv" && !(profiler & ~0xffff0000ull))
+            first = 0xd2a00000 | (uint32_t(profiler >> 16) << 5);
+        put<uint64_t>(addr, 0xd65f03c000000000ull | first);
         return addr;
     }
 

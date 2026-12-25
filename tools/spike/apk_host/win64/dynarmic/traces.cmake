@@ -1,0 +1,46 @@
+# The pinned A64 compiler supports forward-branch guards only with cycle
+# accounting disabled. The host needs instruction budgets for thread scheduling.
+# Use one guard per trace and charge the prefix on its taken exit. The normal
+# fallthrough still charges the full trace once. Keep upstream sources clean.
+function(nl_hook needle replacement)
+    string(FIND "${code}" "${needle}" found)
+    if(found EQUAL -1)
+        message(FATAL_ERROR "Dynarmic trace hook missing in ${src}: ${needle}")
+    endif()
+    string(REPLACE "${needle}" "${replacement}" code "${code}")
+    set(code "${code}" PARENT_SCOPE)
+endfunction()
+
+get_target_property(sources dynarmic SOURCES)
+foreach(src IN ITEMS frontend/A64/translate/a64_translate backend/x64/a64_shared_code_cache backend/x64/a64_emit_x64)
+    get_filename_component(unit "${src}" NAME)
+    set(input "${DYNARMIC_DIR}/src/dynarmic/${src}.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(READ "${input}" code)
+    if(unit STREQUAL "a64_translate")
+        # A64 has no A32-style predicated block. Its IR already has a slot for
+        # the length of a failed condition; keep that metadata with the block.
+        nl_hook("guard_count == 4" "guard_count == 1")
+        nl_hook("++guard_count;" "block.ConditionFailedCycleCount() = block.CycleCount();\n                        ++guard_count;")
+        # A feature probe often jumps over an instruction the translator
+        # cannot decode (e.g. an optional LSE atomic). Reject just the merge,
+        # not the whole frequently executed prefix.
+        nl_hook("if (revisits(revisits, block.GetTerminal()))"
+                "const auto end = block.GetTerminal();\n        if (boost::get<IR::Term::Interpret>(&end) || revisits(revisits, end))")
+    elseif(unit STREQUAL "a64_shared_code_cache")
+        nl_hook("conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.enable_cycle_counting);"
+                "conf.HasOptimization(OptimizationFlag::GetSetElimination));")
+    else()
+        nl_hook("ASSERT(shared_optimized && !conf.enable_cycle_counting);"
+                "ASSERT(shared_optimized);")
+        nl_hook("this, exit, target, initial = ctx.Location(), single_step = ctx.IsSingleStep()"
+                "this, exit, target, initial = ctx.Location(), single_step = ctx.IsSingleStep(), prefix = ctx.block.ConditionFailedCycleCount()")
+        nl_hook("EmitSharedLink(target, initial, single_step, SharedLinkState::EagerGuard);"
+                "if (conf.enable_cycle_counting) EmitAddCycles(prefix);\n        EmitSharedLink(target, initial, single_step, SharedLinkState::EagerGuard);")
+    endif()
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/nl_${unit}.cpp")
+    file(CONFIGURE OUTPUT "${output}" CONTENT "${code}" @ONLY)
+    list(FILTER sources EXCLUDE REGEX "(^|/)${src}[.]cpp$")
+    list(APPEND sources "${output}")
+endforeach()
+set_property(TARGET dynarmic PROPERTY SOURCES "${sources}")

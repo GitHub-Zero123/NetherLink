@@ -171,6 +171,9 @@ namespace nldyn {
             A64::SharedCodeCacheConfig storage;
             if (cacheDir) {
                 storage.persistent_directory = cacheDir;
+#ifdef NL_COUNTED_TRACES
+                storage.persistent_directory /= L"trace-v1";
+#endif
                 // Hold the restored hot working set plus the newly warmed world
                 // without repeatedly retiring regions during level loading.
                 storage.capacity_bytes = 512ull << 20;
@@ -278,6 +281,16 @@ namespace nldyn {
                 }
             } else if (op >= Operation::allocate && op <= Operation::unlock && bridge.unary) {
                 result = bridge.unary(static_cast<uint32_t>(op), x[0]);
+            } else if (op == Operation::sincos_float) {
+                const auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
+                store(x[0], std::sin(value));
+                if (event < 0) return;
+                store(x[1], std::cos(value));
+                if (event < 0) return;
+            } else if (op == Operation::remainder_float) {
+                const auto a = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
+                const auto b = std::bit_cast<float>(uint32_t(jit->GetVector(1)[0]));
+                jit->SetVector(0, {std::bit_cast<uint32_t>(std::fmod(a, b)), 0});
             } else if (op == Operation::scale_float) {
                 auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 value      = std::ldexp(value, int32_t(x[0]));

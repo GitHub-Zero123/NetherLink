@@ -193,6 +193,27 @@ namespace apk {
         libraryCount    = all.size();
         Symbols exports = dataSymbols;
         for (auto& lib : all) exports.insert(lib->exports.begin(), lib->exports.end());
+        // The Android libc++ mutex wrappers just call pthread on the first
+        // field. Rebind only imports that resolved to that library, never a
+        // definition supplied by the game or another DSO. Timed/shared mutexes
+        // have additional state and must continue running the guest wrapper.
+        if (isProbe()) {
+            for (const auto& lib : all)
+                if (lib->name == "libc++_shared.so") {
+                    auto bind = [&](const string& symbol, const char* adapter) {
+                        auto it = lib->exports.find(symbol);
+                        if (it != lib->exports.end() && exports.at(symbol) == it->second)
+                            exports.at(symbol) = trap(adapter);
+                    };
+                    for (string type : {"_ZNSt6__ndk15mutex", "_ZNSt6__ndk115recursive_mutex"}) {
+                        bind(type + "4lockEv", "pthread_mutex_lock");
+                        bind(type + "6unlockEv", "pthread_mutex_unlock");
+                        bind(type + "8try_lockEv", "ndk:try_lock");
+                    }
+                    bind("_ZNSt6__ndk16chrono12steady_clock3nowEv", "ndk:steady_clock");
+                    bind("_ZNSt6__ndk16chrono12system_clock3nowEv", "ndk:system_clock");
+                }
+        }
         if (exports.contains("Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed"))
             httpFailure = exports.at("Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed");
         for (auto* lib : order) lib->link(*this, exports);

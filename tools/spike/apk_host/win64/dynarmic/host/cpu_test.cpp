@@ -1,6 +1,7 @@
 #include "../cpu_api.hpp"
 #include "timing.hpp"
 #include <iostream>
+#include <bit>
 #include <memory>
 #include <source_location>
 
@@ -106,6 +107,68 @@ namespace {
         t.state.pc = code;
         check(t.run() == 1 && t.state.x[0] == 13);
     }
+    void nativeFloats() {
+        // SVC slot 0; MOV X0,X2; SVC slot 1; stop. The second call must see V0
+        // produced by the first even though we never returned to the host.
+        Test t{svc, 0xaa0203e0, svc, stop};
+        check(!nl_dyn_map(t.cpu.get(), data, page, 3, 0));
+        t.slots[0].op   = guest::Operation::remainder_float;
+        t.slots[1].op   = guest::Operation::sincos_float;
+        t.state.x[2]    = data;
+        t.state.x[1]    = data + 4;
+        t.state.v[0][0] = std::bit_cast<uint32_t>(-7.25f);
+        t.state.v[1][0] = std::bit_cast<uint32_t>(2.0f);
+        check(t.run() == 2 && t.slots[0].calls == 1 && t.slots[1].calls == 1);
+        check(t.state.v[0][0] == std::bit_cast<uint32_t>(-1.25f));
+        std::array<float, 2> pair{};
+        t.transfer(data, pair, false);
+        check(pair[0] < -0.948f && pair[0] > -0.950f && pair[1] > 0.315f && pair[1] < 0.316f);
+    }
+    void branchBudget(uint32_t branch) {
+        // cmp x0,#0; <branch> taken; add x3,x3,#1; b done; taken: add x4,x4,#1; done: svc #1
+        Test                    t{0xf100001f, branch, 0x91000463, 0x14000002, 0x91000484, stop};
+        std::array<uint64_t, 4> before{}, after{};
+        unsigned                hot[2]{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; hot[0] < 32 || hot[1] < 32; i++) {
+            if (i % 1024 == 0 && std::chrono::steady_clock::now() > timeout) break;
+            auto bit     = i % 2;
+            t.state.pc   = code;
+            t.state.x[0] = bit;
+            t.state.x[3] = t.state.x[4] = 0;
+            nl_dyn_counters(t.cpu.get(), before.data());
+            check(t.run() == 2);
+            nl_dyn_counters(t.cpu.get(), after.data());
+            check(t.state.x[3] == bit && t.state.x[4] == 1 - bit);
+            check(after[0] - before[0] == 4 + bit);
+            if (after[3] > before[3]) ++hot[bit];
+        }
+        // Require both paths to run after the asynchronous tier has kicked in.
+        if (!hot[0] || !hot[1])
+            std::cerr << "branch=" << branch << " hot=" << hot[0] << "," << hot[1] << " samples=" << after[2]
+                      << " hits=" << after[3] << "\n";
+        check(hot[0] && hot[1]);
+    }
+    void guardedUnsupported() {
+        // A feature check skips CAS (not decoded by this pinned backend).
+        // The skipped instruction must not prevent the branch from getting hot.
+        Test                    t{0xb4000040, 0x88a07c41, stop};
+        std::array<uint64_t, 4> s{};
+        auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        unsigned                hits    = 0;
+        for (unsigned i = 0; hits < 128; i++) {
+            if (i % 1024 == 0 && std::chrono::steady_clock::now() > timeout) break;
+            t.state.pc    = code;
+            t.state.x[0]  = 0;
+            auto previous = s;
+            check(t.run() == 2);
+            nl_dyn_counters(t.cpu.get(), s.data());
+            check(s[0] - previous[0] == 2);
+            if (s[3] > previous[3]) ++hits;
+            else hits = 0;
+        }
+        check(hits == 128);
+    }
     void frames() {
         apk::FrameMeter m(100);
         auto            stamp = apk::FrameMeter::Clock::time_point{};
@@ -122,6 +185,11 @@ int main() {
         callback();
         pageAccess();
         remap();
+        nativeFloats();
+        guardedUnsupported();
+        branchBudget(0xb4000060); // cbz x0,+12
+        branchBudget(0x36000060); // tbz w0,#0,+12
+        branchBudget(0x54000060); // b.eq +12
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

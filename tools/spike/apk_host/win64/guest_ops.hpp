@@ -20,7 +20,9 @@ namespace guest {
         checked_length,
         checked_copy,
         checked_fill,
-        scale_float
+        scale_float,
+        remainder_float,
+        sincos_float
     };
 
     struct Slot {
