@@ -20,7 +20,7 @@ from .offline import (
     OfflineLaunch,
     mount_world_config,
 )
-from .run import Progress, run
+from .run import Progress, probe_pause, run, settle
 from .runtime import Host
 from .vfs import OpenMode
 
@@ -270,6 +270,84 @@ class OfflineTests(unittest.TestCase):
         )
         self.assertEqual(sum(m[3]["func_name"] == "execfile" for m in h.sent), 1)
 
+    def test_settle_counts_only_swaps(self):
+        from unittest.mock import patch
+
+        h = self.hud_trial()
+
+        def slow_frame(host):
+            host.jni.ticks += 1
+            if host.jni.ticks % 2 == 0:
+                host.angle.info["swaps"] += 1
+
+        with patch("tools.spike.apk_host.run.advance", side_effect=slow_frame) as advance:
+            result = settle(h, 4)
+            self.assertEqual(result["frames"], 4)
+            self.assertGreater(advance.call_count, 4)
+        with (
+            patch("tools.spike.apk_host.run.advance"),
+            self.assertRaisesRegex(RuntimeError, "not enough rendered"),
+        ):
+            settle(h, 2)
+        with self.assertRaisesRegex(ValueError, "settle-frames"):
+            run("not-used", "engine", until_world=True, angle="unused", settle_frames=3)
+
+    def test_keyboard_needs_an_actual_pause_frame(self):
+        from unittest.mock import patch
+
+        from .jni import GAME_ACTIVITY, KEY_EVENT
+
+        h = self.hud_trial()
+        h.reply(["123", "hud_screen"])
+        h.angle.info.update(swaps=8, draws=1, uniform=False)
+        h.angle.frame = b"game"
+        h.tick()
+        h.jni.top_screen = "hud_screen"
+        for event in ("onKeyDownNative", "onKeyUpNative"):
+            h.jni.natives[GAME_ACTIVITY, event, "(JLandroid/view/KeyEvent;)Z"] = h.trap(event)
+        actions = []
+
+        def key_handler(name, entry, env, activity, ptr, key):
+            self.assertEqual((entry, env, activity, ptr), (h.trap(name), h.jni.env, h.jni.activity, 789))
+            self.assertEqual(h.jni.objects[key], KEY_EVENT)
+
+            def query(method, slot=50):
+                sig = b"()I" if slot == 50 else b"()J"
+                ident = h.jni.dispatch(
+                    "jni:33", env, h.jni.clazz(KEY_EVENT), h.blob(method + b"\0"), h.blob(sig + b"\0")
+                )
+                return h.jni.invoke(slot, key, ident, 0)
+
+            self.assertEqual(query(b"getKeyCode"), 111)
+            self.assertEqual(query(b"getSource"), 0x101)
+            actions.append((query(b"getAction"), query(b"getDownTime", 53), query(b"getEventTime", 53)))
+            return 1
+
+        def frame(host):
+            host.scheduler.now += 16_000_000
+            host.angle.info["swaps"] += 1
+
+        def paused(host):
+            frame(host)
+            host.jni.top_screen = "pause_screen"
+            host.angle.frame = b"paused"
+
+        h.call = key_handler
+        with (
+            patch("tools.spike.apk_host.run.advance", frame),
+            self.assertRaisesRegex(RuntimeError, "not confirmed"),
+        ):
+            probe_pause(h, 789, {})
+        self.assertEqual([k[0] for k in actions], [0, 1])
+        self.assertEqual(actions[0][1], actions[1][1])
+        self.assertEqual(actions[1][2] - actions[0][2], 16)
+        self.assertIsNone(h.jni.key_event)
+        self.assertNotIn(KEY_EVENT, h.jni.objects.values())
+        report = {}
+        with patch("tools.spike.apk_host.run.advance", paused):
+            probe_pause(h, 789, report)
+        self.assertEqual(report["screen"], "pause_screen")
+
     def test_hud_rejects_stale_screen_after_exit(self):
         h = self.hud_trial()
         with self.assertRaisesRegex(RuntimeError, "left world"):
@@ -380,6 +458,7 @@ class OfflineTests(unittest.TestCase):
         for flags in (
             {"until_python": True},
             {"until_hud": True},
+            {"until_pause": True},
             {"until_hud": True, "until_world": True, "angle": "x"},
             {"until_interpreter": True, "until_world": True, "angle": "x"},
             {"until_python": True, "until_ready": True, "angle": "x"},

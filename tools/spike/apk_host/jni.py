@@ -12,6 +12,8 @@ from .offline import CALLBACK
 from .package_info import package_hash
 
 MAIN = "com/mojang/minecraftpe/MainActivity"
+KEY_EVENT = "android/view/KeyEvent"
+GAME_ACTIVITY = "com/google/androidgamesdk/GameActivity"
 HTTP_REQUEST = "com/xbox/httpclient/HttpClientRequest"
 HTTP_FAILED = "Java_com_xbox_httpclient_HttpClientRequest_OnRequestFailed"
 HARDWARE = "com/mojang/minecraftpe/HardwareInformation"
@@ -63,12 +65,15 @@ MAIN_INTS = {
     "getScreenWidth": 1280,
     "getScreenHeight": 720,
     "getPlatformDpi": 160,
+    "getOrientation": 0,  # Display.getOrientation(): unrotated landscape surface
     "getDensityDpi": 160,
 }
 CPU_INTS = {"getCPUBits": 64, "getNumCores": 1, "getPerformanceCoreCount": 1, "getNumClusters": 1}
 
 
 class Jni:
+    key_event = None
+
     def __init__(self, host):
         self.host = host
         self.loader = host.alloc(8)
@@ -126,6 +131,37 @@ class Jni:
                 return name
         raise RuntimeError(f"unknown jclass {handle:#x}")
 
+    def escape_event(self, activity, down_ms, *, release):
+        """Send just one virtual keyboard event through GameActivity's registered JNI entry."""
+        host = self.host
+        if host.thread != 1 or host.scheduler.current.wait != ("host", 0) or self.key_event:
+            raise RuntimeError("key dispatch requires an idle guest UI thread")
+        method = "onKeyUpNative" if release else "onKeyDownNative"
+        entry = self.natives[GAME_ACTIVITY, method, "(JLandroid/view/KeyEvent;)Z"]
+        handle = host.alloc(8)
+        self.objects[handle] = KEY_EVENT
+        self.key_event = (
+            handle,
+            {
+                "getAction": int(release),
+                "getKeyCode": 111,  # AKEYCODE_ESCAPE
+                "getScanCode": 1,  # Linux KEY_ESC
+                "getDeviceId": 1,
+                "getSource": 0x101,  # AINPUT_SOURCE_KEYBOARD
+                "getFlags": 8,
+                "getMetaState": 0,
+                "getRepeatCount": 0,
+                "getUnicodeChar": 0,
+                "getDownTime": down_ms,
+                "getEventTime": host.scheduler.now // 1_000_000,
+            },
+        )
+        try:
+            return bool(host.call(method, entry, self.env, self.activity, activity, handle) & 0xFF)
+        finally:
+            del self.objects[handle]
+            self.key_event = None
+
     def pause_probe(self):
         if self.host.scheduler.threads[1].wait == ("host", 0):
             self.host.scheduler.pause = True
@@ -158,6 +194,10 @@ class Jni:
         if static != (slot in (115, 130, 142)) or (static and receiver != self.clazz(owner)):
             raise RuntimeError(f"invalid static dispatch for {method}")
         self.invoked.append(method)
+        if owner == KEY_EVENT and self.key_event and receiver == self.key_event[0]:
+            expected = (53, "()J") if name in ("getDownTime", "getEventTime") else (50, "()I")
+            if (slot, sig) == expected and name in self.key_event[1]:
+                return self.key_event[1][name]
         if owner == CALLBACK and slot == 62 and self.launch is not None:
             self.launch.complete(self, receiver, name, sig, self.host.varargs(args))
             return 0
@@ -476,9 +516,23 @@ class Jni:
                 return 0
             if slot == 62 and (name, sig) == ("releaseMulticast", "()V"):
                 return 0  # No Wi-Fi multicast lock in the offline host.
-            if slot == 35 and (name, sig) == ("reviewNickname", "([B)Ljava/lang/String;"):
+            if slot == 35 and (name, sig) in (
+                ("reviewNickname", "([B)Ljava/lang/String;"),
+                ("reviewWords", "(Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;"),
+            ):
                 # EnvManager's unavailable/error response; never claim SDK approval.
                 return self.string(json.dumps({"code": 100, "message": "offline", "regularId": "-1"}))
+            if slot == 62 and (name, sig) == ("checkFullScreen", "()V"):
+                return 0  # No Android system bars on the offscreen surface.
+            if slot == 62 and (name, sig) == ("changeOrientation", "(I)V"):
+                # MainActivity maps 2 to SENSOR_LANDSCAPE. Our window is fixed landscape.
+                if self.host.first_vararg(args) & 0xFFFFFFFF == 2:
+                    return 0
+                raise RuntimeError("unsupported orientation for fixed landscape surface")
+            if slot == 62 and sig == "()V" and name in ("lockCursor", "unlockCursor"):
+                # Offscreen guest capture state only; never lock the Windows desktop cursor.
+                self.cursor_locked = name == "lockCursor"
+                return 0
             if slot == 50 and sig == "()I" and name in MAIN_INTS:
                 return MAIN_INTS[name]
             if slot == 53 and sig == "()J":

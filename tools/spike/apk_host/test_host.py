@@ -479,6 +479,86 @@ class HostTest(unittest.TestCase):
             gl.dispatch(h, "glTexImage2D", 0xDE1, 0, 0x1908, 2)
         self.assertEqual(gl.gl.glTexImage2D.call_count, 2)
 
+    def test_world_render_target(self):
+        from unittest.mock import Mock
+
+        from .angle import Angle
+        from .arm64 import UC_ARM64_REG_X0
+
+        host = Host()
+        graphics = Angle.__new__(Angle)
+        graphics.gl, graphics.egl, graphics.handles = Mock(), None, {}
+        host.uc.reg_write(UC_ARM64_REG_X0 + 4, 2)
+        graphics.dispatch(host, "glFramebufferTexture2D", 0x8D40, 0x8CE0, 0xDE1, 86)
+        args = graphics.gl.glFramebufferTexture2D.call_args.args
+        self.assertEqual([arg.value for arg in args], [0x8D40, 0x8CE0, 0xDE1, 86, 2])
+        with self.assertRaisesRegex(RuntimeError, "renderbuffer"):
+            graphics.dispatch(host, "glRenderbufferStorage", 0x8D41, 0x8058, 8192, 8192)
+
+    def test_guest_errors_survive_capture_and_pbo_uses_guest_memory(self):
+        import ctypes as ct
+        from unittest.mock import Mock, call
+
+        from .angle import Angle
+        from .arm64 import UC_ARM64_REG_X0
+
+        h = Host()
+        g = Angle.__new__(Angle)
+        g.gl, g.egl, g.handles = Mock(), Mock(), {1: 11, 2: 22}
+        g.current_context, g.pending_errors, g.pack_buffers = 1, {}, {}
+        g.info, g.capture = {"swaps": 0}, True
+        g.integer = lambda key: {0x88ED: 42, 0x8CAA: 7}[key]
+        g.gl.glGetError.side_effect = [0x501, 0, 0]
+        g.dispatch(h, "eglSwapBuffers", 1, 2, 0, 0)
+        self.assertEqual(g.gl.glBindBuffer.call_args_list, [call(0x88EB, 0), call(0x88EB, 42)])
+        self.assertEqual(g.gl.glBindFramebuffer.call_args_list, [call(0x8CA8, 0), call(0x8CA8, 7)])
+        self.assertEqual(g.dispatch(h, "glGetError", 0, 0, 0, 0), 0x501)
+        g.gl.glGetError.side_effect = [0, 0x502]
+        with self.assertRaisesRegex(RuntimeError, "readback"):
+            g.dispatch(h, "eglSwapBuffers", 1, 2, 0, 0)
+        for i, value in enumerate((0x1908, 0x1401, 0), 4):
+            h.uc.reg_write(UC_ARM64_REG_X0 + i, value)
+        g.dispatch(h, "glReadPixels", 0, 0, 6, 6)
+        self.assertIsNone(g.gl.glReadPixels.call_args.args[-1])
+        pixels = ct.create_string_buffer(b"data")
+        g.gl.glMapBufferRange.return_value = ct.addressof(pixels)
+        ref = g.dispatch(h, "glMapBufferRange", 0x88EB, 0, 4, 1)
+        self.assertNotEqual(ref, ct.addressof(pixels))
+        self.assertEqual(h.read(ref, 4), b"data")
+        h.uc.reg_write(UC_ARM64_REG_X0 + 6, 0x1000)
+        with self.assertRaisesRegex(RuntimeError, "pixel readback"):
+            g.dispatch(h, "glReadPixels", 0, 0, 6, 6)
+
+    def test_guest_unwinder_sees_only_guest_images(self):
+        seen = []
+
+        class Callback(Host):
+            def dispatch(self, name, a, b, c, d):
+                if name == "visit":
+                    base, label, headers, count = struct.unpack("<QQQH", self.read(a, 26))
+                    seen.append((base, self.text(label), headers, count, b, c))
+                    return 7
+                return super().dispatch(name, a, b, c, d)
+
+        h = Callback()
+        hdr = bytearray(64)
+        hdr[:4] = b"\x7fELF"
+        struct.pack_into("<Q", hdr, 32, 64)
+        struct.pack_into("<HH", hdr, 54, 56, 1)
+        image = h.blob(bytes(hdr) + bytes(56))
+        h.images = [(image, "one.so"), (image, "two.so")]
+        self.assertEqual(h.call("walk", h.trap("dl_iterate_phdr"), h.trap("visit"), 123), 7)
+        self.assertEqual(seen, [(image, "one.so", image + 64, 1, 64, 123)])
+        self.assertFalse(h.phdr_iters)
+        p = h.alloc(4)
+        local = h.blob(struct.pack("<QQ", p, 4))
+        remote = h.blob(struct.pack("<QQ", image, 4))
+        self.assertEqual(h.call("copy", h.trap("syscall"), 270, 1, local, 1, remote, 1, 0), 4)
+        self.assertEqual(h.read(p, 4), b"\x7fELF")
+        self.assertEqual(
+            h.call("copy", h.trap("syscall"), 270, 2, local, 1, remote, 1, 0), (1 << 64) - 1
+        )
+
     def test_checked_guest_strings(self):
         h = Host()
         dest = h.alloc(4)
@@ -553,6 +633,33 @@ class HostTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "heap exhausted"):
             h.heap.malloc(1 << 32)
         self.assertEqual(h.heap.top, top)
+
+    def test_offline_loader_can_finish_a_long_tick_but_idle_worker_still_stops(self):
+        from unittest.mock import patch
+
+        from .offline import OfflineLaunch
+
+        host = Host()
+        host.call("park", host.trap("gettid"))
+        scheduler = host.scheduler
+        tid = scheduler.spawn(host.trap("gettid"), 0)
+        host.jni.launch = OfflineLaunch(1, world=True)
+
+        def loading(*args, **kwargs):
+            if scheduler.current.slices % 256 == 0:
+                host.asset_reads.append(("texture", 1))
+            if scheduler.current.slices == 8300:
+                scheduler.pause = True
+
+        with patch.object(host.uc, "emu_start", loading):
+            host.resume_worker()
+        self.assertEqual(scheduler.threads[tid].slices, 8300)
+        with (
+            patch.object(host.uc, "emu_start", lambda *args, **kwargs: None),
+            self.assertRaisesRegex(RuntimeError, "scheduling budget"),
+        ):
+            host.resume_worker()
+        self.assertEqual(scheduler.threads[tid].slices, 8300 + 1024)
 
     def test_loading_progress_covers_work_after_reading(self):
         h = Host()

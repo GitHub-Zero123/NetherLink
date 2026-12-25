@@ -1,6 +1,6 @@
 # Win64 上直接跑 ARM64 APK 原生代码
 
-独立实验，不接入发布包或 `nlk`。**Windows 上已从本地游戏 APK 收到 CPython 2.7.13 的计算结果，离线启动脚本已在虚拟存储中生成测试存档**。
+独立实验，不接入发布包或 `nlk`。**Windows x64 上用 Dynarmic 已进入本地游戏 APK 的离线测试世界，看到地形和 HUD，并通过虚拟 Esc 打开暂停菜单、返回游戏**。仍是离屏实验，不是实时桌面客户端。
 只传入可信的本地 APK。宿主不转发 Android 系统调用，不启动 AVD、ADB、JVM 或 ART，
 不修改源 APK，不向其他进程注入代码。它不是针对恶意 APK 的安全沙箱。
 
@@ -56,7 +56,7 @@ python -B -m unittest tools.spike.apk_host.test_dynarmic -v
   160 tick（145 次换帧、2,584 次绘制）Unicorn 快速模式约 54.4 秒，Dynarmic 两次约 35.4 / 35.1 秒。
   第二次恢复 16,225 个优化块，但仍编译约 53 万个基础块，缓存本身的收益有限。
   进程内 25 → 32 tick 恢复加重测约 2.1 秒。数据来自单机短窗口，不外推完整启动或游戏帧率。
-  下文关于 Python 回调和建档的长测记录来自 Unicorn，尚未用 Dynarmic 验证。
+  Dynarmic 的长测结果与限制见下文，和较早的 Unicorn 记录分开。
 
 ### 从零构建一个无 DEX 的 APK，验证 ARM64 软件绘制
 
@@ -222,7 +222,7 @@ $r = Get-Content -Raw "$work/ready.json" | ConvertFrom-Json
 $r | Format-List engine_ready,ready_at_tick,top_screen,paused,blocked,heap
 ```
 
-停止条件 `--ticks`、`--until-ready`、`--until-interpreter`、`--until-python`、`--until-world`、`--until-hud` 互斥。`--until-*` 在第 180 次 tick 后给资源线程更长的 CPU 时间片，
+停止条件 `--ticks`、`--until-ready`、`--until-interpreter`、`--until-python`、`--until-world`、`--until-hud`、`--until-pause` 互斥。`--until-*` 在第 180 次 tick 后给资源线程更长的 CPU 时间片，
 最多轮询 4,096 次。只在收到 `MainActivity.setRuntimeMsg` 的 JSON 字段
 `native_call_rn == "event:engineIsReady()"` 时置 `engine_ready`。这是 Android 版
 [OfflineLauncher](../../../android/app/src/main/java/dev/netherlink/game/OfflineLauncher.java)
@@ -245,6 +245,7 @@ stdout 仍是最终 JSON。ANGLE 也可能向 stderr 写入编译器警告。
 | `--until-python` | 游戏自己算出 6 × 7，通过 `nativeJsCall` 回传答案和解释器版本 |
 | `--until-world` | 上述 RPC 验证通过，启动脚本返回成功且 `clientlevel` 确认存在有效关卡 |
 | `--until-hud` | 仍在关卡中，游戏报告玩法界面，随后出现有绘制调用的非纯色新帧 |
+| `--until-pause` | 在 HUD 之后向客端发送 Esc，确认进入 `pause_screen` 且画面改变 |
 
 ```powershell
 python "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --until-interpreter --progress > "$work/interpreter.json"
@@ -284,7 +285,7 @@ $r.offline | ConvertTo-Json -Depth 5
 
 ```powershell
 $frame = Join-Path $work "hud-$(Get-Date -Format yyyyMMdd-HHmmss).png"
-python -B "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --native-libc $env:NL_NATIVE_LIBC --fast --until-hud --progress --frame $frame > "$work/hud.json"
+python -B "$src/run.py" engine $env:NL_ENGINE_APK --angle $env:NL_ANGLE --dynarmic $env:NL_DYNARMIC --jit-cache $cache --until-hud --settle-frames 120 --progress --frame $frame > "$work/hud.json"
 $r = Get-Content -Raw "$work/hud.json" | ConvertFrom-Json
 $r | Format-List paused,blocked,ticks,top_screen
 $r.offline.hud
@@ -296,7 +297,23 @@ $r.offline.hud
 `paused="hud ready"` 用于定位可见画面，不证明键鼠输入或帧率达标。
 需长测时可设 `$env:NL_HUD_PROBE='1'` 再运行 `python -m unittest tools.spike.apk_host.test_offline.OfflineTests.test_real_hud`。
 
-**实测：Python RPC 已通过。** 3.10.100.301421 + Win64 加速 DLL + `--fast`，一次独立冷启动
+**Dynarmic 长测（3.10.100.301421，1280×720，ANGLE D3D11）**：一次调试会话中，
+第 661 tick 收到 Python 回调，662 启动存档，909 确认关卡。第 979 tick 的回调给出
+`["win64_test", "hud_screen"]`，第 965 次换帧满足 HUD 条件。最初只看到灰色背景和控件，
+继续约 64 帧后可见草方块和天空。`--settle-frames N` 额外等待真实换帧，报告 `settle.frames/seconds/fps`，
+只适用于 `--until-hud` 和 `--until-pause`，不以等待本身判定地形正确。
+
+将上面命令中的 `--until-hud` 换成 `--until-pause`（换一个未使用的 PNG 路径）可测输入：
+通过 GameActivity 注册的 `onKeyDownNative` / `onKeyUpNative` 发送 Esc，不接管 Windows 键盘或光标。
+`keyboard.down/up` 是两个调用的返回值；验收还要求客端报告暂停界面，等待淡入并比较图像。
+实测首次按键后出现暂停菜单，第二次回到 HUD，随后连续 60 次换帧耗时 15.66 秒（约 3.83 FPS）。
+没有完整键鼠支持。本轮调试中使用过接口热重载和调度续跑，不是最终代码的一次无人值守冷启动。
+
+**已知问题**：更晚再次尝试打开暂停菜单时，关卡仍有效，但客端进入 C++ 异常终止流程，
+报告 `std::bad_function_call`。不能据此断言按键是根因。异常诊断只枚举客端 ELF，
+不访问其他进程。未验证长时间稳定性或存档重启后的持久性。
+
+**Unicorn 实测：Python RPC 已通过。** 3.10.100.301421 + Win64 加速 DLL + `--fast`，一次独立冷启动
 耗时 381 秒（同时有其他测试）。第 599 tick 收到引擎事件，第 600、604 tick 收到 `Reject(-1)`，
 第 661 tick 收到成功码 0 和 `{"ret":[42,"2.7.13"]}`，`paused="python ready"`，`import_errors={}`。
 第 655 tick 的调试快照恢复实测约 3–8 秒，不含之后的 Python 初始化时间。
@@ -310,7 +327,7 @@ $r.offline.hud
 `/sdcard/files/minecraftWorlds/win64_test/` 生成 `level.dat` 与 `db/CURRENT`。
 `offline.save_files` 只记录文件的逻辑字节数，不能替代 `in_world`。默认不写入 Windows 存档目录。
 
-调试记录：从第 655 tick 恢复的旧会话在第 694 tick 出现原生内存访问错误。
+Unicorn 历史调试记录：从第 655 tick 恢复的旧会话在第 694 tick 出现原生内存访问错误。
 不经过快照的会话已到 `world_loading_progress_screen - local_world_load`，客端记录了
 `Player connected: NetherLink`。另一次冷启动中，第 908 tick 耗尽了原来的 1,536 MiB 客端堆。
 扩容并续跑后，记录到 67,355 次资源请求、893 次换帧；此时 `uc_emu_start` 返回 Windows
@@ -374,7 +391,7 @@ $files = Join-Path $work 'sample-files'
 & $env:NL_WORLD_STORE $files world.list
 ```
 
-给 `--until-world` 或 `--until-hud` 追加 `--world-config "$files/nl/worlds/win64_test.json"`，将单份配置快照
+给 `--until-world`、`--until-hud` 或 `--until-pause` 追加 `--world-config "$files/nl/worlds/win64_test.json"`，将单份配置快照
 只读挂到 `/data/files/nl/worlds`，世界 ID 取自配置。不会把 Windows 目录暴露给 APK。
 测试验证了 C++ 创建、更新、枚举、客端读取和启动请求参数；没有验证游戏已消费配置。
 这不是双向同步，世界数据和资源包仍需单独挂载。
@@ -393,7 +410,7 @@ $files = Join-Path $work 'sample-files'
   本机冷启动到 25 次 tick 时，已提交 10 帧、发出 19 次绘制调用。可用
   `graphics.uniform`、`graphics.draws` 和 PNG 一起核对。ANGLE 编译 HLSL 时可能在 stderr 输出警告。
 - 不指定 tick 目标的探测按轮询预算暂停。本次收到 39 次 tick，24 次换帧，285 次绘制。
-  进度和换帧次数可能因版本、硬件、时间和调度而异。没有验证菜单、进世界、联网或 `nlk` 上线。
+  进度和换帧次数可能因版本、硬件、时间和调度而异。未验证联网或 `nlk` 上线。
 
 ## 业务定制文件系统
 
@@ -472,4 +489,4 @@ print(worlds.space(), result["filesystem"])
 - 默认使用 [Unicorn](https://www.unicorn-engine.org/)，也可选择上述 Win64 Dynarmic 后端。两者都不是整机虚拟机。
   Python 跳板、有界堆和简化的线程同步只适用于短时探测。不能从这次启动推断可玩帧率。
 
-下一步需要分别验证进入关卡、首个可交互帧和存档持久化，不以加载动画或存档存在作为可玩证据。
+下一步是定位重复暂停时的异常、优化实际帧率，并验证存档持久化。

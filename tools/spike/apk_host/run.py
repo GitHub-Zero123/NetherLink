@@ -74,6 +74,8 @@ def run(
     until_python=False,
     until_world=False,
     until_hud=False,
+    until_pause=False,
+    settle_frames=0,
     world_config=None,
     progress=None,
 ):
@@ -85,18 +87,21 @@ def run(
             ("python", until_python),
             ("world", until_world),
             ("hud", until_hud),
+            ("pause", until_pause),
         )
         if enabled
     ]
     if goals and (len(goals) > 1 or not angle or ticks is not None):
         raise ValueError(
-            "choose one of --until-ready, --until-interpreter, --until-python, --until-world or --until-hud "
+            "choose one of --until-ready, --until-interpreter, --until-python, --until-world, --until-hud or --until-pause "
             "with --angle, without --ticks"
         )
     if ticks is not None and (not angle or not 1 <= ticks <= MAX_TICKS):
         raise ValueError(f"--ticks requires --angle and a target in 1..{MAX_TICKS}")
-    if world_config is not None and not (until_world or until_hud):
-        raise ValueError("--world-config requires --until-world or --until-hud")
+    if settle_frames and (not (until_hud or until_pause) or not 1 <= settle_frames <= MAX_TICKS):
+        raise ValueError(f"--settle-frames requires --until-hud or --until-pause and 1..{MAX_TICKS}")
+    if world_config is not None and not (until_world or until_hud or until_pause):
+        raise ValueError("--world-config requires --until-world, --until-hud or --until-pause")
     if dynarmic and (native_libc or fast):
         raise ValueError("--dynarmic replaces --native-libc and --fast")
     if jit_cache and not dynarmic:
@@ -127,6 +132,7 @@ def run(
                 fast=fast,
                 on_missing=on_missing,
                 goal=goals[0] if goals else None,
+                settle_frames=settle_frames,
                 world_config=world_config,
                 progress=progress,
             )
@@ -157,6 +163,7 @@ def bootstrap(
     fast=False,
     on_missing=None,
     goal=None,
+    settle_frames=0,
     world_config=None,
     progress=None,
 ):
@@ -182,7 +189,9 @@ def bootstrap(
         world_id = (
             mount_world_config(host.fs, world_config) if world_config is not None else DEFAULT_WORLD
         )
-        return _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal, world_id)
+        return _bootstrap(
+            host, apk, profile, activity, probe, graphics, ticks, goal, world_id, settle_frames
+        )
     finally:
         try:
             if host.native_libc:
@@ -200,7 +209,65 @@ def advance(host):
         host.scheduler.finish_frame(previous)
 
 
-def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, world_id=DEFAULT_WORLD):
+def settle(host, count):
+    """Wait for real swaps, not polls: the first HUD can precede the terrain."""
+    start = time.perf_counter()
+    first = host.angle.info["swaps"]
+    for _ in range(count * 2 + 64):
+        advance(host)
+        frames = host.angle.info["swaps"] - first
+        if frames >= count:
+            elapsed = time.perf_counter() - start
+            return {"frames": frames, "seconds": elapsed, "fps": frames / elapsed}
+    raise RuntimeError("not enough rendered frames after HUD")
+
+
+def probe_pause(host, activity, report):
+    """A native key handler accepting the event does not prove the game reacted."""
+    jni = host.jni
+    if not (jni.launch and jni.launch.done and jni.launch.hud and jni.launch.hud["frame"]):
+        raise RuntimeError("keyboard probe requires a rendered HUD")
+    if jni.top_screen == "pause_screen":
+        raise RuntimeError("already paused before keyboard probe")
+    initial = host.angle.frame
+    down = host.scheduler.now // 1_000_000
+    report["key"] = "Escape"
+    report["sent_at"] = jni.ticks
+    report["down"] = jni.escape_event(activity, down, release=False)
+    advance(host)
+    report["up"] = jni.escape_event(activity, down, release=True)
+    # The native screen name changes before the menu finishes fading in.
+    first_pause = None
+    for _ in range(180):
+        advance(host)
+        if jni.top_screen != "pause_screen":
+            first_pause = None
+            continue
+        if first_pause is None:
+            first_pause = host.angle.info["swaps"]
+        if (
+            host.angle.info["swaps"] >= first_pause + 24
+            and host.angle.info.get("uniform") is False
+            and host.angle.frame != initial
+        ):
+            report["screen"] = jni.top_screen
+            report["frame"] = host.angle.info["swaps"]
+            return
+    raise RuntimeError("pause screen not confirmed after Escape")
+
+
+def _bootstrap(
+    host,
+    apk,
+    profile,
+    activity,
+    probe,
+    graphics,
+    ticks,
+    goal=None,
+    world_id=DEFAULT_WORLD,
+    settle_frames=0,
+):
     host.angle = graphics
     jni = host.jni
     name, owner, methods = PROFILES[profile]
@@ -208,9 +275,9 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
     lib = libraries[-1]
     host.rpc_entry = lib.exports.get(ENTRY)
     jni.http_failed = next((s.exports[HTTP_FAILED] for s in libraries if HTTP_FAILED in s.exports), None)
-    if goal in ("python", "world", "hud"):
+    if goal in ("python", "world", "hud", "pause"):
         jni.launch = OfflineLaunch(lib.exports[ENTRY], world=goal != "python", world_id=world_id)
-        if goal == "hud":
+        if goal in ("hud", "pause"):
             jni.launch.enable_hud()
     result = {
         "libraries": [s.name for s in libraries],
@@ -262,7 +329,7 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
             )
             if copy_assets:
                 host.call("nativeCopyInnerAsset", copy_assets, jni.env, jni.activity)
-            if goal in ("interpreter", "python", "world", "hud"):
+            if goal in ("interpreter", "python", "world", "hud", "pause"):
                 OfflineLaunch.check_assets(host.fs)
             for event, signature, params in [
                 ("onStartNative", "(J)V", ()),
@@ -287,9 +354,15 @@ def _bootstrap(host, apk, profile, activity, probe, graphics, ticks, goal=None, 
                 if jni.launch is not None and jni.launch.done:
                     if host.scheduler.progress:
                         host.scheduler.progress(host)
+                    if settle_frames:
+                        result["settle"] = settle(host, settle_frames)
+                    if goal == "pause":
+                        result["keyboard"] = {}
+                        probe_pause(host, result["activity"], result["keyboard"])
                     result["paused"] = {
                         "world": "in world",
                         "hud": "hud ready",
+                        "pause": "pause screen",
                         "python": "python ready",
                     }[goal]
                     break
@@ -454,9 +527,20 @@ if __name__ == "__main__":
         help="wait for a confirmed level, gameplay UI and a subsequent frame",
     )
     parser.add_argument(
+        "--until-pause",
+        action="store_true",
+        help="after the HUD, send Escape and wait for the game to display the pause menu",
+    )
+    parser.add_argument(
+        "--settle-frames",
+        type=int,
+        default=0,
+        help="capture extra swaps after HUD before pausing or saving a frame",
+    )
+    parser.add_argument(
         "--world-config",
         type=Path,
-        help="mount one native agent_core world JSON read-only (requires --until-world or --until-hud)",
+        help="mount one native agent_core world JSON read-only (requires --until-world, --until-hud or --until-pause)",
     )
     args = parser.parse_args()
     try:
@@ -478,6 +562,8 @@ if __name__ == "__main__":
             until_python=args.until_python,
             until_world=args.until_world,
             until_hud=args.until_hud,
+            until_pause=args.until_pause,
+            settle_frames=args.settle_frames,
             world_config=args.world_config,
             progress=Progress(lambda item: print(json.dumps(item), file=sys.stderr, flush=True))
             if args.progress

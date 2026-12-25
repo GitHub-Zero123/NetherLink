@@ -139,6 +139,7 @@ def load(host, apk, name):
             exports.setdefault(symbol, address)
     for lib in ordered:
         lib.link(host, exports)
+    host.images = [(lib.base, lib.name) for lib in libraries.values()]
     for lib in ordered:
         for i, address in enumerate(lib.constructors):
             host.call(f"{lib.name} init[{i}]", address)

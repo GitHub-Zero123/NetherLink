@@ -139,6 +139,9 @@ class Host:
         self.file_api = FileAPI(self)
         self.sorts = {}
         self.jumps = {}
+        self.images = []
+        self.phdrs = []
+        self.phdr_iters = {}
         self.asset_provider = assets
         self.asset_copies = []
         self.space_queries = []
@@ -484,6 +487,8 @@ class Host:
             return 0
         if name in (
             "modf",
+            "floor",
+            "ceil",
             "pow",
             "log",
             "log2",
@@ -504,6 +509,8 @@ class Host:
         ):
             regs = self.uc.reg_read(UC_ARM64_REG_D0), self.uc.reg_read(UC_ARM64_REG_D0 + 1)
             xy = struct.unpack("<dd", struct.pack("<QQ", *regs))
+            if name in ("floor", "ceil") and (not math.isfinite(xy[0]) or xy[0] == 0):
+                return 0  # preserve NaN, infinities and signed zero in D0
             if name == "ldexp":
                 value = math.ldexp(xy[0], struct.unpack("<i", struct.pack("<I", a & 0xFFFFFFFF))[0])
             else:
@@ -687,6 +694,17 @@ class Host:
                 raise RuntimeError("checked string: guest buffer too small")
             write(a + used, data + b"\0")
             return a
+        if name == "vfprintf" and a in (
+            self.data_symbols["__sF"] + 152,
+            self.data_symbols["__sF"] + 304,
+        ):
+            output = self.format_args(self.cstr(b), self.varargs(c))
+            stream = "stderr" if a == self.data_symbols["__sF"] + 304 else "stdout"
+            if stream == "stderr" and output.startswith(b"terminating due to uncaught exception"):
+                failure = "std::bad_function_call" if b"::bad_function_call:" in output else "other"
+                raise RuntimeError(f"uncaught guest C++ exception: {failure}")
+            self.logs.append((stream, output[:512].decode("utf8", "replace")))
+            return len(output)
         if name == "printf":
             output = self.format_args(
                 self.cstr(a), (self.uc.reg_read(UC_ARM64_REG_X0 + i) for i in range(1, 8))
@@ -746,6 +764,34 @@ class Host:
             return 0
         if name == "getauxval":
             return {6: PAGE, 16: 3, 26: 0}.get(a, 0)
+        if name == "syscall" and a == 270:
+            # The offline unwinder probes its own guest memory. Support one
+            # bounded iovec pair only; no OS process or syscall is accessed.
+            if b != 1:
+                return self.io.error(3)
+            source, count, flags = (self.uc.reg_read(UC_ARM64_REG_X0 + i) for i in (4, 5, 6))
+            if d != 1 or count != 1 or flags:
+                return self.io.error(22)
+            try:
+                dest, capacity = struct.unpack("<QQ", self.read(c, 16))
+                src, length = struct.unpack("<QQ", self.read(source, 16))
+                n = min(length, capacity)
+                if n > 1 << 20:
+                    return self.io.error(22)
+                if n:
+                    regions = list(self.uc.mem_regions())
+                    if not any(
+                        lo <= src and src + n <= hi + 1 and mode & UC_PROT_READ
+                        for lo, hi, mode in regions
+                    ) or not any(
+                        lo <= dest and dest + n <= hi + 1 and mode & UC_PROT_WRITE
+                        for lo, hi, mode in regions
+                    ):
+                        return self.io.error(14)
+                    write(dest, self.read(src, n))
+                return n
+            except arm64.errors:
+                return self.io.error(14)
         if name == "syscall":
             raise RuntimeError(f"unhandled syscall {a}")
         if name == "__system_property_get":
@@ -888,6 +934,8 @@ class Host:
             if b:
                 write(a, output[: b - 1] + b"\0")
             return len(output)
+        if name in ("dl_iterate_phdr", "phdr_next"):
+            return self.iterate_phdr(name, a, b)
         if name in ("qsort", "qsort_next"):
             if name == "qsort":
                 if b <= 1:
@@ -1162,6 +1210,39 @@ class Host:
             self.fds.pop(a, None)
             return 0
         return self.file_api.dispatch(name, a, b, c, d)
+
+    def iterate_phdr(self, name, a, b):
+        # bionic link.h: report only mapped guest DSOs, never host libraries.
+        if name == "dl_iterate_phdr":
+            if not self.phdrs:
+                entries = []
+                for base, soname in self.images:
+                    header = self.read(base, 64)
+                    offset = struct.unpack_from("<Q", header, 32)[0]
+                    stride, count = struct.unpack_from("<HH", header, 54)
+                    if header[:4] != b"\x7fELF" or stride != 56 or offset + count * stride > 1 << 20:
+                        raise RuntimeError("unsupported guest program headers")
+                    label = self.blob(soname.encode() + b"\0")
+                    entries.append(
+                        self.blob(
+                            struct.pack(
+                                "<QQQH6x4Q", base, label, base + offset, count, len(self.images), 0, 0, 0
+                            )
+                        )
+                    )
+                self.phdrs = entries
+            if self.thread in self.phdr_iters:
+                raise RuntimeError("nested dl_iterate_phdr")
+            index, callback, opaque, link = 0, a, b, self.uc.reg_read(UC_ARM64_REG_LR)
+            a = 0
+        else:
+            index, callback, opaque, link = self.phdr_iters.pop(self.thread)
+        if a & 0xFFFFFFFF or index >= len(self.phdrs):
+            self.uc.reg_write(UC_ARM64_REG_LR, link)
+            return a
+        self.phdr_iters[self.thread] = index + 1, callback, opaque, link
+        self.uc.reg_write(UC_ARM64_REG_LR, self.trap("phdr_next"))
+        return self.tail_call(callback, self.phdrs[index], 64, opaque)
 
     def sort_steps(self, base, count, size):
         # Binary insertion sort. Run the guest comparator on its own thread,

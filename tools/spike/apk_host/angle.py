@@ -52,6 +52,10 @@ class Angle:
         self.handles = {0: None}
         self.display = None
         self.capture = True
+        self.current_context = 0
+        self.pending_errors = {}
+        self.syncs = {}
+        self.pack_buffers = {}
         self.frame = None
         self.client_arrays = {}
         self.info = {"swaps": 0}
@@ -105,6 +109,19 @@ class Angle:
         self.gl.glGetIntegerv(I(key), ct.byref(value))
         return value.value
 
+    def preserve_errors(self):
+        pending = self.pending_errors.setdefault(self.current_context, [])
+        for _ in range(16):
+            error = self.gl.glGetError()
+            if not error:
+                return
+            if error not in (0x500, 0x501, 0x502, 0x506):
+                raise RuntimeError(f"GL error before readback: {error:#x}")
+            if error not in pending:
+                pending.append(error)
+            self.info["guest_gl_errors"] = self.info.get("guest_gl_errors", 0) + 1
+        raise RuntimeError("GL error state did not clear")
+
     def dispatch(self, h, name, a, b, c, d):
         egl = self.egl
         obj = self.handles
@@ -148,6 +165,8 @@ class Angle:
             return self.handle(h, egl.eglCreatePbufferSurface(obj[a], obj[b], attrs), fresh=True)
         if name == "eglMakeCurrent":
             ok = egl.eglMakeCurrent(obj[a], obj[b], obj[c], obj[d])
+            if ok:
+                self.current_context = d
             if ok and d:
                 for key, enum in (("renderer", 0x1F01), ("gles", 0x1F02)):
                     self.info[key] = self.gl.glGetString(enum).decode(errors="replace")
@@ -157,19 +176,33 @@ class Angle:
         if name == "eglSwapInterval":
             return egl.eglSwapInterval(obj[a], b)
         if name in ("eglDestroySurface", "eglDestroyContext", "eglSwapBuffers"):
-            if name == "eglSwapBuffers" and not self.capture:
-                error = self.gl.glGetError()
-                if error:
-                    raise RuntimeError(f"GL error at replay: {error:#x}")
-                return egl.eglSwapBuffers(obj[a], obj[b])
             if name == "eglSwapBuffers":
+                # glReadPixels is a host operation. Preserve any errors already
+                # set by the guest for its own next glGetError call.
+                self.preserve_errors()
+                if not self.capture:
+                    return egl.eglSwapBuffers(obj[a], obj[b])
                 pixels = (ct.c_ubyte * (WIDTH * HEIGHT * 4))()
                 # The fixed-size capture requires tightly packed client memory.
-                self.gl.glReadPixels(0, 0, WIDTH, HEIGHT, 0x1908, 0x1401, pixels)
+                pack = self.integer(0x88ED)
+                read_fbo = self.integer(0x8CAA)
+                try:
+                    if pack:
+                        self.gl.glBindBuffer(0x88EB, 0)
+                    if read_fbo:
+                        self.gl.glBindFramebuffer(0x8CA8, 0)
+                    self.gl.glReadPixels(0, 0, WIDTH, HEIGHT, 0x1908, 0x1401, pixels)
+                finally:
+                    if read_fbo:
+                        self.gl.glBindFramebuffer(0x8CA8, read_fbo)
+                    if pack:
+                        self.gl.glBindBuffer(0x88EB, pack)
                 error = self.gl.glGetError()
                 if error:
                     raise RuntimeError(f"GL error at readback: {error:#x}")
             ok = getattr(egl, name)(obj[a], obj[b])
+            if ok and name == "eglDestroyContext":
+                self.pending_errors.pop(b, None)
             if ok and name == "eglSwapBuffers":
                 self.info["swaps"] += 1
                 data = bytes(pixels)
@@ -228,7 +261,8 @@ class Angle:
                 write(b, bytes(values)[: size * 4])
             return 0
         if name == "glGetError":
-            return self.gl.glGetError()
+            pending = self.pending_errors.get(self.current_context)
+            return pending.pop(0) if pending else self.gl.glGetError()
         floats = {
             "glClearColor": 4,
             "glClearDepthf": 1,
@@ -265,9 +299,12 @@ class Angle:
             "glFrontFace": 1,
             "glCullFace": 1,
             "glBindTexture": 2,
+            "glGenerateMipmap": 1,
             "glActiveTexture": 1,
             "glBindFramebuffer": 2,
             "glBindRenderbuffer": 2,
+            "glFramebufferRenderbuffer": 4,
+            "glReadBuffer": 1,
             "glBindBuffer": 2,
             "glBlendFunc": 2,
             "glBlendFuncSeparate": 4,
@@ -288,8 +325,6 @@ class Angle:
         }
         if name == "glPixelStorei" and (a & 0xFFFFFFFF) in (0xD02, 0xD03, 0xD04) and b:
             raise RuntimeError("non-contiguous GL pixel pack not supported")
-        if name == "glBindBuffer" and (a & 0xFFFFFFFF) == 0x88EB and b:
-            raise RuntimeError("GL pixel pack buffers not supported")
         if name in state:
             getattr(self.gl, name)(*(I(x) for x in (a, b, c, d)[: state[name]]))
             return 0
@@ -310,6 +345,72 @@ class Angle:
             value = I()
             self.gl.glGetTexParameteriv(I(a), I(b), ct.byref(value))
             write(c, struct.pack("<i", value.value))
+            return 0
+        if name == "glFenceSync":
+            self.gl.glFenceSync.restype = P
+            sync = self.gl.glFenceSync(I(a), I(b))
+            if not sync:
+                return 0
+            ref = h.alloc(8)
+            self.syncs[ref] = sync
+            return ref
+        if name == "glClientWaitSync":
+            return self.gl.glClientWaitSync(P(self.syncs[a]), I(b), ct.c_uint64(min(c, 100_000_000)))
+        if name == "glDeleteSync":
+            if a:
+                self.gl.glDeleteSync(P(self.syncs.pop(a)))
+            return 0
+        if name == "glIsSync":
+            return int(a in self.syncs)
+        if name == "glMapBufferRange" and a == 0x88EB and d == 1:
+            # The guest maps a small read-only pixel buffer. Mirror the
+            # driver bytes, never its pointer. Reuse storage across frames.
+            buffer = self.integer(0x88ED)
+            if not buffer or b + c > 64 << 20 or not c:
+                raise RuntimeError("invalid guest pixel buffer range")
+            self.gl.glMapBufferRange.restype = P
+            mapped = self.gl.glMapBufferRange(I(a), ct.c_ssize_t(b), ct.c_ssize_t(c), I(d))
+            if not mapped:
+                return 0
+            ref, size = self.pack_buffers.get(buffer, (0, 0))
+            if c > size:
+                ref = h.alloc(c)
+                self.pack_buffers[buffer] = (ref, c)
+            write(ref, ct.string_at(mapped, c))
+            return ref
+        if name == "glUnmapBuffer" and a == 0x88EB:
+            return self.gl.glUnmapBuffer(I(a)) & 255
+        if name == "glReadPixels":
+            fmt, kind, offset = (h.uc.reg_read(UC_ARM64_REG_X0 + i) for i in (4, 5, 6))
+            # Only the PBO path: last argument is a byte offset, never a host pointer.
+            if (
+                not self.integer(0x88ED)
+                or (fmt, kind) != (0x1908, 0x1401)
+                or offset != 0
+                or c * d > 16 << 20
+            ):
+                raise RuntimeError("unsupported guest pixel readback")
+            self.gl.glReadPixels(I(a), I(b), I(c), I(d), I(fmt), I(kind), None)
+            return 0
+        if name == "glBlitFramebuffer":
+            # The last two GL integers occupy separate eight-byte AAPCS64 stack slots.
+            dst = [h.uc.reg_read(UC_ARM64_REG_X0 + i) for i in range(4, 8)]
+            mask, filtering = struct.unpack("<I4xI", h.read(h.uc.reg_read(UC_ARM64_REG_SP), 12))
+            self.gl.glBlitFramebuffer(*(I(x) for x in (a, b, c, d, *dst, mask, filtering)))
+            return 0
+        if name == "glFramebufferTexture2D":
+            level = h.uc.reg_read(UC_ARM64_REG_X0 + 4)
+            self.gl.glFramebufferTexture2D(I(a), I(b), I(c), I(d), I(level))
+            return 0
+        if name == "glCheckFramebufferStatus":
+            return self.gl.glCheckFramebufferStatus(I(a))
+        if name == "glDrawBuffers" and a <= 16:
+            self.gl.glDrawBuffers(I(a), S(h.read(b, 4 * a)))
+            return 0
+        if name == "glRenderbufferStorage":
+            if c > 8192 or d > 8192 or c * d > 16 << 20:
+                raise RuntimeError("guest renderbuffer storage limit")
+            self.gl.glRenderbufferStorage(I(a), I(b), I(c), I(d))
             return 0
         if name == "glTexStorage2D":
             height = h.uc.reg_read(UC_ARM64_REG_X0 + 4) & 0xFFFFFFFF
@@ -347,7 +448,13 @@ class Angle:
             return 0
         if (
             name
-            in ("glDeleteBuffers", "glDeleteTextures", "glDeleteVertexArrays", "glDeleteFramebuffers")
+            in (
+                "glDeleteBuffers",
+                "glDeleteTextures",
+                "glDeleteVertexArrays",
+                "glDeleteFramebuffers",
+                "glDeleteRenderbuffers",
+            )
             and a <= 4096
         ):
             getattr(self.gl, name)(I(a), S(h.read(b, a * 4)))

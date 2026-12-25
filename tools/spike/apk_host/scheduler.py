@@ -221,14 +221,18 @@ class Scheduler:
         # spins on a child thread's atomic startup flag.
         # Parsing the vanilla UI can take several billion instructions in a
         # single tick. Both asset reads and heap activity can indicate progress.
-        limit = 512
+        # World generation can load tens of thousands of assets without
+        # yielding a single frame. Keep both a progress check and a hard cap.
+        launch = self.host.jni.launch
+        loading = address is None and launch and launch.world and not launch.done
+        window, budget = (1024, 32768) if loading else (512, 8192)
         activity = self.activity()
-        for step in range(8192):
-            if step == limit:
-                if address is not None or self.activity() == activity:
+        for step in range(budget):
+            if step and step % window == 0:
+                current = self.activity()
+                if address is not None or current == activity:
                     break
-                activity = self.activity()
-                limit += 512
+                activity = current
             t = self.current
             if self.progress:
                 self.progress(self.host)
@@ -278,7 +282,9 @@ class Scheduler:
                 self.activate(self.threads[1])
                 return
             self.activate(self.choose())
-        raise RuntimeError("guest scheduling budget reached")
+        raise RuntimeError(
+            f"guest scheduling budget reached after {step + 1} slices at tick {self.host.jni.ticks}"
+        )
 
     def states(self):
         return {
