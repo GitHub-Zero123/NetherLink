@@ -15,6 +15,20 @@ RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNETHERLINK_BUI
     && cmake --build /build --target nlk \
     && strip /build/src/host/cli/nlk
 
+FROM debian:trixie-slim AS docs
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake g++ git ninja-build
+# Its public parts only. No knowledge directory goes into the image: with one, the program would also
+# read absolute paths outside it.
+ARG MCDK_ASSISTANT=54bb39e70c7494dc85d837c0b91a95405f6322e9
+RUN git init -q /src && cd /src \
+    && git fetch -q --depth 1 https://github.com/GitHub-Zero123/mcdk-assistant "$MCDK_ASSISTANT" && git checkout -q FETCH_HEAD \
+    && git submodule update --init --depth 1 libs/cppjieba/deps/limonp
+RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMCDK_BUILD_WEB_SERVER=OFF -DMCDK_ENABLE_PLUGINS=OFF \
+    && cmake --build /build --target mcdk-asst-lite mcdk-index-compiler \
+    && mkdir /mcdk && cp -r /src/dicts /src/LICENSE /build/mcdk-asst-lite /mcdk/ && strip /mcdk/mcdk-asst-lite \
+    && /build/tools/mcdk-index-compiler/mcdk-index-compiler --output-dir /mcdk --dicts-dir /src/dicts --knowledge-dir /src/knowledge \
+    && test -f /mcdk/mcdk_index_cache.bin && test -f /mcdk/mcdk_sapi_index_cache.bin
+
 FROM emscripten/emsdk:7.0.5 AS workbench
 RUN apt-get update && apt-get install -y --no-install-recommends ninja-build
 COPY CMakeLists.txt /src/
@@ -52,6 +66,7 @@ COPY --from=nlk /build/src/host/cli/nlk /usr/local/bin/
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/
 COPY --from=workbench /build/site /opt/netherlink/site
 COPY --from=fonts /fonts /opt/netherlink/site
+COPY --from=docs /mcdk /opt/mcdk
 COPY LICENSE THIRD_PARTY_NOTICES.md /opt/netherlink/
 ENV HOME=/data NLK_HOME=/data PYTHONUNBUFFERED=1
 USER 10001:10001

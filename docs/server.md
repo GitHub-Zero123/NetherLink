@@ -105,13 +105,24 @@ claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/
 
 | 权限 | 内容 | 默认 |
 |---|---|---|
-| `read` | 状态、日志、截图、控件、存档列表 | 开 |
+| `read` | 状态、日志、截图、控件、存档列表，查询 API 文档 | 开 |
 | `control` | 启动、停止、重载、点击和输入 | 开 |
 | `exec` | 在游戏里执行任意 Python、运行测试 | 关 |
 | `sync` | 把 Mod 推送到手机。推送整个 Mod 会**替换**该存档启用的包 | 开 |
 | `worlds` | 新建、删除存档，清空存档数据 | 关 |
 
 拿到令牌的人就有这里开放的全部权限，怀疑泄露时立即换令牌。Agent 看不到配对码，配对只能在后台完成。
+
+### 查询 API 文档
+
+镜像里带有 [mcdk-assistant](https://github.com/GitHub-Zero123/mcdk-assistant) 的资料库，Agent 可以直接查，手机不在线也能用：
+
+- `minecraft_docs`：网易 ModSDK 的接口、事件、枚举，网易教程，Bedrock Wiki，JSON 格式，ShaderSDK，QuModLibs，以及原版资源名。
+- `minecraft_sapi`：国际版 Script API（`@minecraft/server`）的符号和签名。
+
+没有开放它的 `minecraft_py`（项目分析与代码审查）：它读取本机目录，而容器里没有项目。需要时在自己电脑上单独运行 mcdk-assistant。
+
+资料随镜像固定在一个版本，由 `docker/Dockerfile` 里的 `MCDK_ASSISTANT`（提交号）决定；更新资料就改它再重新构建。
 
 ### Agent 怎样推送 Mod
 

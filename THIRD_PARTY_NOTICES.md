@@ -16,6 +16,7 @@
 | --- | --- | --- |
 | Noto Sans CJK SC（只保留常用字） | SIL OFL 1.1 | 网页后台的界面字体 |
 | DejaVu Sans Mono（只保留部分字符） | Bitstream Vera / DejaVu 许可证 | 网页后台的等宽字体 |
+| mcdk-assistant（含分词词典与资料索引） | BSD-3-Clause（镜像内 `/opt/mcdk/LICENSE`）；所收录的资料归各自作者 | `minecraft_docs`、`minecraft_sapi` 文档查询 |
 | Emscripten 运行库 | MIT / NCSA | 网页后台的 WebAssembly 运行环境 |
 | Tailscale | BSD-3-Clause | 网络与 HTTPS 入口、`nlkctl tailscale` |
 | MCP Python SDK、Starlette、Uvicorn 等 | 见 `server/requirements.txt` 中各包 | MCP 与网页后台服务 |

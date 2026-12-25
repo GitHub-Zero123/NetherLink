@@ -1,7 +1,7 @@
 import json
 
 import httpx
-from conftest import TOKEN
+from conftest import HERE, TOKEN
 
 READ = {"status", "logs", "screenshot", "observe", "ui_tree", "ui_find", "ui_wait", "world_list", "job"}
 CONTROL = {"launch", "stop", "reload", "ui_click", "game_input"}
@@ -105,5 +105,24 @@ def test_an_agent_never_sees_the_pairing_code(start, use_tools):
             result = await client.call_tool(name, arguments)
             assert "123456" not in result.content[0].text and "abcdef" not in result.content[0].text
             assert json.loads(result.content[0].text)["error"]["needs_user_action"]
+
+    use_tools(server, body)
+
+
+def test_documentation(start, use_tools):
+    server = start(allow="read", DOCS_BIN=str(HERE / "fake_mcdk.py"))
+    assert names(server, use_tools) == READ | {"minecraft_docs", "minecraft_sapi"}
+
+    async def body(client):
+        async def ask(tool, command):
+            result = await client.call_tool(tool, {"command": command})
+            return result.is_error, result.content[0].text
+
+        assert await ask("minecraft_docs", 'event "破坏\n方块"') == (False, 'minecraft_docs: event "破坏\n方块"')
+        assert await ask("minecraft_sapi", "symbol Player") == (False, "minecraft_sapi: symbol Player")
+        failed, text = await ask("minecraft_docs", "api nothing")
+        assert not failed and "没有找到" in text
+        failed, text = await ask("minecraft_docs", "read missing")
+        assert failed and "file not found: missing" in text
 
     use_tools(server, body)

@@ -34,6 +34,7 @@ class Config:
     console_port: int = 8081
     console_insecure: bool = False
     site: Path = Path("/opt/netherlink/site")
+    docs: Path = Path("/opt/mcdk/mcdk-asst-lite")  # optional: without it there are no documentation tools
 
     @property
     def phone_port(self) -> str:
@@ -93,6 +94,7 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
             console_port=int(text("CONSOLE_PORT", "8081")),
             console_insecure=_flag(env, "CONSOLE_INSECURE", False),
             site=Path(text("CONSOLE_SITE", "/opt/netherlink/site")),
+            docs=Path(text("DOCS_BIN", "/opt/mcdk/mcdk-asst-lite")),
         )
     except ValueError as error:
         raise ConfigError(str(error)) from error

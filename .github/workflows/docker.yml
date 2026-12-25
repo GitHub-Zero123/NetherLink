@@ -73,6 +73,7 @@ jobs:
           for _ in $(seq 30); do curl -fs http://127.0.0.1:25571/healthz && break; sleep 1; done
           docker exec test netherlink-server healthcheck || { docker logs test; exit 1; }
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:25571/mcp)" = 401
+          docker exec test python -c 'import asyncio, pathlib; from netherlink_server.docs import ask; print(asyncio.run(ask(pathlib.Path("/opt/mcdk/mcdk-asst-lite"), "minecraft_docs", "event StartDestroyBlockServerEvent --top 1")))' | grep -q playerId
           docker rm -f test
 
       - name: Run it where the platform emulates the image's user
@@ -86,6 +87,7 @@ jobs:
           change() { docker exec test /proot/proot -r / -i 10001:10001 nlkctl tailscale set --hostname=test; }
           for _ in $(seq 30); do change 2> /dev/null && break; sleep 1; done
           change || { docker logs test; exit 1; }
+          docker exec test /proot/proot -r / -i 10001:10001 python -c 'import asyncio, pathlib; from netherlink_server.docs import ask; print(asyncio.run(ask(pathlib.Path("/opt/mcdk/mcdk-asst-lite"), "minecraft_docs", "event StartDestroyBlockServerEvent --top 1")))' | grep -q playerId
           docker rm -f test
 
       - uses: docker/login-action@v4
