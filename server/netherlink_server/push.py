@@ -30,8 +30,6 @@ log = logging.getLogger("netherlink.push")
 
 TICKET_SECONDS = 600
 STALL_SECONDS = 60
-MAX_FILES = 20_000
-MAX_TOTAL = 2 * 1024**3
 MAX_MANIFEST = 1024 * 1024
 BATCH_BYTES = 8 * 1024 * 1024
 BATCH_FILES = 500
@@ -229,7 +227,6 @@ class Content:
 def entries(source: Incoming, limit: int) -> Iterator[tuple[str, int, Content]]:
     """The plain files of a tar stream, compressed or not, without those nlk leaves out."""
     seen: set[str] = set()
-    total = 0
     with reading():
         with tarfile.open(fileobj=source, mode="r|*") as archive:  # type: ignore[call-overload]
             for entry in archive:
@@ -241,11 +238,8 @@ def entries(source: Incoming, limit: int) -> Iterator[tuple[str, int, Content]]:
                 if name in seen:
                     raise Refused(f"文件重复：{name}")
                 seen.add(name)
-                total += entry.size
                 if entry.size > limit:
                     raise Refused(f"{name} 超过单个文件上限 {limit // 1024 // 1024} MB")
-                if len(seen) > MAX_FILES or total > MAX_TOTAL:
-                    raise Refused(f"内容太多，最多 {MAX_FILES} 个文件、{MAX_TOTAL // 1024**3} GB")
                 data = archive.extractfile(entry)
                 assert data is not None
                 yield name, entry.size, Content(data)
