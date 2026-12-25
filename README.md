@@ -12,6 +12,7 @@
   <a href="#第一次调试">第一次调试</a> ·
   <a href="#同步与热重载">同步与热重载</a> ·
   <a href="#自动化测试">自动化测试</a> ·
+  <a href="#远程调试mcp-与网页后台">远程调试</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
@@ -164,6 +165,41 @@ nlk test .\check_players.py --repeat 3 --json
 
 调试结束后，运行 `nlk stop` 关闭游戏。下次用 `nlk launch --world mymod --reuse` 回到这个存档。
 
+## 远程调试：MCP 与网页后台
+
+除了在自己电脑上用 `nlk`，也可以把它放进 Docker 容器，跑在服务器或托管平台上。Claude 网页版、手机版这类不能运行终端命令的 Agent，也能直接操作你手机里的游戏。
+
+```
+Agent ── HTTPS + 令牌 ──> 容器（MCP 服务 + nlk） <── Tailscale ── 手机
+浏览器 ── Tailscale ────> 容器（网页后台）
+```
+
+| 功能 | 说明 |
+| --- | --- |
+| **MCP 服务** | Agent 可以启动游戏、看日志和截图、查找和点击控件、模拟触屏和移动。截图直接作为图片返回 |
+| **推送 Mod** | Agent 把文件流式写进手机，只传有变化的部分，容器不保存项目。推送整个 Mod 前先预览改动 |
+| **查 API 文档** | 内置 [MCDK Assistant](https://github.com/GitHub-Zero123/mcdk-assistant) 的资料库，可查网易 ModAPI、事件、枚举、Bedrock Wiki 和 Script API，手机不在线也能用 |
+| **网页后台** | 用浏览器打开桌面工作台的界面，看日志、截图，配对手机。需要用户名和密码，只在 Tailscale 网络内开放 |
+| **Tailscale** | 手机和服务器不必在同一局域网，连接由 Tailscale 加密。在后台或命令行打开登录链接即可接入 |
+| **权限控制** | 工具按 `read`、`control`、`sync`、`exec`、`worlds` 分组开放；执行任意 Python 和增删存档默认关闭 |
+
+容器不需要 root 或特权。装好 Git 和 Docker 后，在仓库目录运行：
+
+```bash
+git submodule update --init --recursive
+cd docker
+docker compose up -d --build
+docker compose exec netherlink nlkctl show
+```
+
+最后一条命令显示 MCP 令牌和后台的登录信息。在这台机器上打开 `http://localhost:8081/` 登录，连接 Tailscale，再配对手机、接入 Agent。`nlkctl` 还可以更换令牌和密码、调整权限，立即生效。
+
+> [!WARNING]
+> 拿到 MCP 令牌的人就能操作你手机里的游戏、替换测试存档启用的 Mod。不要分享令牌，怀疑泄露时立即运行 `nlkctl mcp token` 更换。
+
+- [完整部署说明](docs/server.md)：连接手机和 Claude、权限、推送 Mod、常见问题
+- [在 Altare 等单容器平台上运行](docs/altare.md)：使用 GitHub Actions 自动构建的一体化镜像
+
 ## 常见问题
 
 **没有安卓手机也能用吗？**
@@ -174,6 +210,10 @@ nlk test .\check_players.py --repeat 3 --json
 
 确认两端在同一局域网，电脑防火墙允许 `nlk` 接收入站连接。也可以在「输入配对码」下手填配对窗口或终端显示的电脑地址。配对码过期后重新运行 `nlk pair`。
 
+**手机和电脑不在同一局域网怎么办？**
+
+用 [Docker 部署](#远程调试mcp-与网页后台)，让手机和容器加入同一个 Tailscale 网络，然后在「输入配对码」下手填容器的 Tailscale 地址（`100.x.x.x:47100`）。不要把 47100 端口直接开放到公网。
+
 **手机主页的「开发者调试」和 `nlk launch` 有什么区别？**
 
 `nlk launch` 启动离线测试世界，适合从电脑同步本地 Mod。手机上的「开发者调试 → 启动 dev 版」打开原版测试应用，供开发者登录后用悬浮控制台调试已发布的 Mod。切换前先用 `nlk stop` 结束电脑启动的游戏。原版应用登录后的控制台连接仍待验证。
@@ -181,7 +221,7 @@ nlk test .\check_players.py --repeat 3 --json
 ## 更多文档
 
 - [AI Agent 使用说明](docs/agents.md) · 也可运行 `nlk guide`；用 `nlk schema --json` 查看当前版本可用的命令
-- [用 Docker 运行：MCP 与网页后台](docs/server.md) · 让 Claude 等 Agent 经公网 MCP 调试，自己在浏览器里用工作台
+- [用 Docker 运行：MCP 与网页后台](docs/server.md) · [在 Altare 上运行](docs/altare.md) · 远程调试的部署、权限和排错
 - [构建与测试](docs/build.md) · 编译 Windows / macOS 工具和 Android APK
 - [验证记录](docs/spike-results.md) · 早期原型的测试环境与结果
 - [设计文档](docs/design.md) · 架构、实现细节与开发计划
