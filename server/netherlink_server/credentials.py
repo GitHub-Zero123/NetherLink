@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import tempfile
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -86,6 +87,15 @@ class Store:
             changed = replace(self.get(), **values).check()
             self._write(changed)
             return changed
+
+    def preset(self, env: Mapping[str, str]) -> None:
+        """Values the deployment fixes win over the file at every start."""
+        names = {"mcp_token": "MCP_TOKEN", "console_user": "CONSOLE_USER", "console_password": "CONSOLE_PASSWORD"}
+        values: dict[str, object] = {field: env[name] for field, name in names.items() if env.get(name)}
+        if env.get("MCP_ALLOW"):
+            values["mcp_allow"] = tuple(filter(None, re.split(r"[\s,]+", env["MCP_ALLOW"])))
+        if values:
+            self.change(**values)
 
     @contextlib.contextmanager
     def _locked(self):

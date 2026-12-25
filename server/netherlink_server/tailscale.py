@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from .config import Config
@@ -58,10 +60,37 @@ def phone_address(config: Config, state: dict[str, Any]) -> str:
 
 def public_url(config: Config, state: dict[str, Any]) -> str:
     """The https address of this machine, without a port; empty if unknown."""
-    if config.public_url:
-        return config.public_url
+    return config.public_url or tailnet_url(state)
+
+
+def tailnet_url(state: dict[str, Any]) -> str:
     name = ((state.get("Self") or {}).get("DNSName") or "").rstrip(".")
     return f"https://{name}" if name and state.get("BackendState") == "Running" else ""
+
+
+async def supervise(config: Config) -> None:
+    """Runs tailscaled in this container, for platforms that allow only one."""
+    socket, state = Path(config.tailscale_socket), config.tailscale_state
+    for directory in (socket.parent, state):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    while True:
+        process = await asyncio.create_subprocess_exec(
+            "tailscaled", "--tun=userspace-networking", f"--statedir={state}", f"--socket={socket}",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            env={"PATH": os.environ.get("PATH", os.defpath), "HOME": str(state)},
+        )  # fmt: skip
+        try:
+            code = await process.wait()
+        except asyncio.CancelledError:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+            raise
+        log.warning("tailscaled exited with code %s, restarting", code)
+        await asyncio.sleep(3)
 
 
 def connect(config: Config, key: str = "") -> str:
@@ -126,6 +155,8 @@ class Publisher:
             ("serve", CONSOLE_HTTPS, self.config.console_port, True),
             ("funnel", 443, self.config.mcp_port, any(key.endswith(":443") for key in served.get("AllowFunnel") or {})),
         ]
+        if self.config.public_url:
+            wanted.pop()  # something else publishes MCP
         problems = []
         for command, port, target, allowed in wanted:
             proxy = f"http://127.0.0.1:{target}"
@@ -145,7 +176,7 @@ class Publisher:
         if not self.config.tailscale_socket:
             return {"available": False}
         state = status(self.config)
-        url = public_url(self.config, state)
+        url, inside = public_url(self.config, state), tailnet_url(state)
         link = re.search(r"https://login\.tailscale\.com/\S+", self.problem)
         enable = link.group() if link else ""
         if not enable and "HTTPS must be enabled" in self.problem:
@@ -156,7 +187,7 @@ class Publisher:
             "login": state.get("AuthURL") or "",
             "phone": phone_address(self.config, state),
             "mcp": f"{url}/mcp" if url else "",
-            "console": f"{url}:{CONSOLE_HTTPS}/" if url else "",
+            "console": f"{inside}:{CONSOLE_HTTPS}/" if inside else "",
             "problem": self.problem,
             "enable": enable,
         }

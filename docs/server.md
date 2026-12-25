@@ -11,6 +11,8 @@ Claude ──公网 HTTPS（令牌）──> Tailscale Funnel ──> MCP ─┐
 - 容器**不保存项目**。Agent 自己持有仓库，把 Mod 文件推送过来；文件只在内存里，闲置 6 小时或容器停止就清除。
 - 公网只能访问 MCP。后台和手机连接只在你的 Tailscale 网络内。
 
+只能运行单个容器的托管平台见 [在 Altare 上运行](altare.md)。
+
 ## 部署
 
 需要 Docker Compose，以及一个 Tailscale 账号。在管理后台的 DNS 页打开 MagicDNS 和 HTTPS Certificates，并在 Access controls 里允许 Funnel：

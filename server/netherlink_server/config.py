@@ -27,6 +27,8 @@ class Config:
     tailscale_key: str = ""
     tailscale_hostname: str = "netherlink"
     tailscale_login_server: str = ""
+    tailscale_state: Path | None = None  # run tailscaled here instead of in its own container
+    typed_commands: bool = False  # take nlkctl commands from standard input
     run_daemon: bool = True
     bind: str = "127.0.0.1"
     mcp_port: int = 8080
@@ -45,7 +47,32 @@ def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
     return default if not value else value in ("1", "true", "yes", "on")
 
 
+def _writable(*paths: str) -> Path:
+    """Hosting platforms choose the user and where the disk is mounted."""
+    for path in filter(None, paths):
+        if os.path.isdir(path) and os.access(path, os.W_OK):
+            return Path(path)
+    raise ConfigError("No writable data directory; set DATA_DIR to where the disk is mounted")
+
+
+def _all_in_one(env: Mapping[str, str]) -> dict[str, str]:
+    """Defaults for one container on a hosting platform, which names the port to listen on."""
+    port = env.get("SERVER_PORT") or env.get("PORT") or "8080"
+    home = _writable(env.get("DATA_DIR", ""), "/home/container", "/data")
+    return {
+        "NLK_HOME": str(home),
+        "BIND": "0.0.0.0",
+        "MCP_PORT": port,
+        "CONSOLE_PORT": "8082" if port == "8081" else "8081",
+        "TAILSCALE_SOCKET": "/tmp/netherlink-tailscale/tailscaled.sock",
+        "TAILSCALE_STATE": str(home / "tailscale"),
+        "UPLOAD_LIMIT_MB": "32",
+    } | {key: value for key, value in env.items() if value}
+
+
 def load(env: Mapping[str, str] = os.environ) -> Config:
+    if _flag(env, "ALL_IN_ONE", False):
+        env = _all_in_one(env)
     text = lambda name, default: env.get(name, "").strip() or default
     try:
         config = Config(
@@ -60,6 +87,8 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
             tailscale_key=text("TS_AUTHKEY", ""),
             tailscale_hostname=text("TS_HOSTNAME", "netherlink"),
             tailscale_login_server=text("TS_LOGIN_SERVER", ""),
+            tailscale_state=Path(state) if (state := text("TAILSCALE_STATE", "")) else None,
+            typed_commands=_flag(env, "ALL_IN_ONE", False),
             run_daemon=_flag(env, "NLK_DAEMON", True),
             bind=text("BIND", "127.0.0.1"),
             mcp_port=int(text("MCP_PORT", "8080")),

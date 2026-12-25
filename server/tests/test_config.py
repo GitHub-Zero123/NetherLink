@@ -30,3 +30,21 @@ def test_addresses():
 def test_refuses_to_start(env):
     with pytest.raises(ConfigError):
         load(env)
+
+
+def test_one_container_on_a_hosting_platform(tmp_path):
+    env = {"ALL_IN_ONE": "1", "DATA_DIR": str(tmp_path), "SERVER_PORT": "25571", "PUBLIC_URL": ""}
+    config = load(env)
+    assert (config.bind, config.mcp_port, config.console_bind, config.console_port) == ("0.0.0.0", 25571, "127.0.0.1", 8081)
+    assert config.home == tmp_path and config.tailscale_state == tmp_path / "tailscale"
+    assert load(env | {"SERVER_PORT": "8081"}).console_port == 8082
+
+
+def test_deployment_presets(tmp_path):
+    store = Store(tmp_path)
+    store.create()
+    store.preset({"CONSOLE_PASSWORD": "a long password", "MCP_ALLOW": "read, sync", "MCP_TOKEN": ""})
+    now = store.get()
+    assert now.console_password == "a long password" and now.mcp_allow == ("read", "sync") and len(now.mcp_token) == 64
+    with pytest.raises(ValueError):
+        store.preset({"CONSOLE_PASSWORD": "short"})

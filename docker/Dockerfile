@@ -56,3 +56,9 @@ USER 10001:10001
 VOLUME /data
 HEALTHCHECK --interval=30s --timeout=6s --start-period=20s CMD ["netherlink-server", "healthcheck"]
 CMD ["netherlink-server"]
+
+# Everything in one container, for hosting platforms such as Altare (docs/altare.md). The platform may
+# run it as any user. Not the default: with compose, Tailscale stays apart from the server.
+FROM server AS all-in-one
+COPY --from=tailscale /usr/local/bin/tailscaled /usr/local/bin/
+ENV ALL_IN_ONE=1 NLK_HOME= HOME=/tmp

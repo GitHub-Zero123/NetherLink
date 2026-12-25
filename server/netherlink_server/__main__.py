@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import shlex
 import signal
 import sys
+import threading
 import urllib.request
 
 import uvicorn
@@ -38,11 +41,38 @@ def http(app, bind: str, port: int) -> Server:
     )  # fmt: skip
 
 
+async def typed_commands() -> None:
+    """Hosting platforms often offer no shell, only a line to the main process: nlkctl works there."""
+    lines: asyncio.Queue[str] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def read() -> None:
+        with contextlib.suppress(RuntimeError, ValueError, OSError):  # shutting down, or no input
+            for line in sys.stdin:
+                loop.call_soon_threadsafe(lines.put_nowait, line)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        line = await lines.get()
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            words = ["?"]
+        if words[:1] == ["nlkctl"]:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "netherlink_server.ctl", *words[1:], stdin=asyncio.subprocess.DEVNULL
+            )
+            await process.wait()
+        elif words:
+            print("Only nlkctl commands work here, for example: nlkctl show", flush=True)
+
+
 async def serve(config: settings.Config) -> None:
     config.home.mkdir(mode=0o700, parents=True, exist_ok=True)
     store = Store(config.home)
     if store.create():
         log.info("created an MCP token and a console login; read them with: nlkctl show")
+    store.preset(os.environ)
     log.info("agents may use: %s", ", ".join(store.get().mcp_allow))
     nlk = Nlk(config)
     await nlk.load_schema()
@@ -54,6 +84,10 @@ async def serve(config: settings.Config) -> None:
         activity = Activity(nlk)
         background.append(asyncio.create_task(activity.follow()))
         publisher = tailscale.Publisher(config)
+        if config.tailscale_state:
+            background.append(asyncio.create_task(tailscale.supervise(config)))
+        if config.typed_commands:
+            background.append(asyncio.create_task(typed_commands()))
         if config.tailscale_socket:
             background.append(asyncio.create_task(publisher.follow()))
         mcp = tools.app(tools.create(config, store, nlk, uploads), store, uploads)
