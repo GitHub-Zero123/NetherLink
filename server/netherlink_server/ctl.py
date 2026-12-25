@@ -3,6 +3,8 @@
   nlkctl show                       MCP address and token, console address and login, Tailscale state
   nlkctl mcp token [TOKEN]          replace the MCP token (a random one without TOKEN)
   nlkctl mcp allow GROUP[,GROUP]    tool groups: read, control, exec, sync, worlds
+  nlkctl mcp clients                agents that signed in with the console login (OAuth)
+  nlkctl mcp revoke ID|all          sign one or all of them out
   nlkctl console user NAME          change the console's user name
   nlkctl console password [PASSWORD | --ask]
                                     change the console's password (random, given, or typed unseen)
@@ -18,9 +20,11 @@ from __future__ import annotations
 import getpass
 import os
 import sys
+import time
 
 from . import credentials, tailscale
 from .config import Config, ConfigError, load
+from .grants import Grants
 
 
 def show(config: Config, store: credentials.Store) -> None:
@@ -30,6 +34,8 @@ def show(config: Config, store: credentials.Store) -> None:
     print("MCP")
     print(f"  URL       {url + '/mcp' if url else '(unknown: connect Tailscale or set PUBLIC_URL)'}")
     print(f"  Header    Authorization: Bearer {now.mcp_token}")
+    signed_in = len(Grants(config.home).list(now.console_key()))
+    print(f"  OAuth     sign in with the console login instead of the header; {signed_in} signed in")
     print(f"  Allowed   {', '.join(now.mcp_allow)}")
     print("Console")
     inside = tailscale.tailnet_url(state)
@@ -67,6 +73,20 @@ def main() -> int:
                     raise ValueError(f"Groups are {', '.join(credentials.GROUPS)}, separated by commas")
                 store.change(mcp_allow=chosen)
                 print(f"Allowed: {', '.join(chosen)}")
+            case ["mcp", "clients"]:
+                found = Grants(config.home).list(store.get().console_key())
+                for key, grant in found.items():
+                    day = lambda seconds: time.strftime("%Y-%m-%d %H:%M", time.gmtime(seconds))
+                    print(f"{key}  {grant['target']}  {grant['name'] or '-'}  since {day(grant['created'])}, used {day(grant['used'])} UTC")
+                if not found:
+                    print("Nobody signed in")
+            case ["mcp", "revoke", "all"]:
+                print(f"Signed out: {Grants(config.home).clear()}")
+            case ["mcp", "revoke", key]:
+                if key not in Grants(config.home).list(store.get().console_key()):
+                    raise ValueError("No such ID; see: nlkctl mcp clients")
+                Grants(config.home).remove(key)
+                print(f"Signed out: {key}")
             case ["console", "user", name]:
                 store.change(console_user=name)
                 print(f"User: {name}")

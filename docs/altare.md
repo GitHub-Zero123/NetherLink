@@ -64,7 +64,7 @@ nlkctl show
 
 - **后台**：在登录了同一个 Tailscale 账号的设备上打开 `nlkctl show` 里的 Console 地址。
 - **手机**：在 NetherLink App 里手动填写 Phone 地址和后台给出的配对码。
-- **Claude**：填写 MCP 地址和请求头，见 [连接 Claude](server.md#连接-claude)。需要在 Tailscale 里允许 HTTPS 和 Funnel。
+- **Claude**：填写 MCP 地址，用后台的用户名和密码登录（OAuth），或填写请求头，见 [连接 Claude](server.md#连接-claude)。需要在 Tailscale 里允许 HTTPS 和 Funnel。
 
 ### 用 Altare 的域名代替 Funnel
 

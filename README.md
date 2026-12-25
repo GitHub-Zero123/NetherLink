@@ -181,6 +181,7 @@ Agent ── HTTPS + 令牌 ──> 容器（MCP 服务 + nlk） <── Tailsca
 | **查 API 文档** | 内置 [MCDK Assistant](https://github.com/GitHub-Zero123/mcdk-assistant) 的资料库，可查网易 ModAPI、事件、枚举、Bedrock Wiki 和 Script API，手机不在线也能用 |
 | **网页后台** | 用浏览器打开桌面工作台的界面，看日志、截图，配对手机。需要用户名和密码，只在 Tailscale 网络内开放 |
 | **Tailscale** | 手机和服务器不必在同一局域网，连接由 Tailscale 加密。在后台或命令行打开登录链接即可接入 |
+| **两种认证** | Claude 可以用 OAuth 登录（输入后台的用户名和密码），也可以填写固定的 MCP 令牌 |
 | **权限控制** | 工具按 `read`、`control`、`sync`、`exec`、`worlds` 分组开放；执行任意 Python 和增删存档默认关闭 |
 
 容器不需要 root 或特权。装好 Git 和 Docker 后，在仓库目录运行：
@@ -195,7 +196,7 @@ docker compose exec netherlink nlkctl show
 最后一条命令显示 MCP 令牌和后台的登录信息。在这台机器上打开 `http://localhost:8081/` 登录，连接 Tailscale，再配对手机、接入 Agent。`nlkctl` 还可以更换令牌和密码、调整权限，立即生效。
 
 > [!WARNING]
-> 拿到 MCP 令牌的人就能操作你手机里的游戏、替换测试存档启用的 Mod。不要分享令牌，怀疑泄露时立即运行 `nlkctl mcp token` 更换。
+> 拿到 MCP 令牌的人就能操作你手机里的游戏、替换测试存档启用的 Mod。用 OAuth 登录的 Agent 也有同样的权限。不要分享令牌，怀疑泄露时立即运行 `nlkctl mcp token` 更换，并用 `nlkctl mcp revoke all` 让已登录的 Agent 全部退出。
 
 - [完整部署说明](docs/server.md)：连接手机和 Claude、权限、推送 Mod、常见问题
 - [在 Altare 等单容器平台上运行](docs/altare.md)：使用 GitHub Actions 自动构建的一体化镜像

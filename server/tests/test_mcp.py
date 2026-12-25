@@ -24,7 +24,7 @@ def test_token_is_required(start):
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     for headers in ({}, {"Authorization": "Bearer x"}, {"Authorization": f"Bearer {TOKEN}x"}, {"Authorization": TOKEN}):
         reply = httpx.post(server.mcp + "/mcp", json=request, headers=headers)
-        assert reply.status_code == 401 and reply.headers["www-authenticate"] == "Bearer"
+        assert reply.status_code == 401 and reply.headers["www-authenticate"].startswith("Bearer resource_metadata=")
     # The console's port does not serve MCP, nor the other way round.
     assert httpx.get(server.mcp + "/", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 404
 

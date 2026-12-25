@@ -24,6 +24,7 @@ from . import docs, tailscale
 from .config import Config
 from .credentials import Store, same
 from .nlk import Nlk, Refused, Reply
+from .oauth import PATHS, SignIn
 from .push import Pusher
 
 log = logging.getLogger("netherlink.mcp")
@@ -356,14 +357,15 @@ def create(config: Config, store: Store, nlk: Nlk, pusher: Pusher) -> Server:
 
 
 class Gate:
-    """Every request needs the token; there is nothing to see without it. The one exception is a
-    push, whose address is itself a one-time secret."""
+    """Every request needs the token, or one from signing in with OAuth. The exceptions are that
+    sign-in itself and a push, whose address is a one-time secret."""
 
     def __init__(self, app: ASGIApp, config: Config, store: Store, pusher: Pusher):
         self.app = app
         self.config = config
         self.store = store
         self.pusher = pusher
+        self.sign_in = SignIn(config, store)
         self.minute, self.count = 0, 0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -375,9 +377,12 @@ class Gate:
             return await PlainTextResponse("ok")(scope, receive, send)
         if path.startswith("/push/"):
             return await (await self.push(request))(scope, receive, send)
+        if path in PATHS or path.startswith("/.well-known/"):
+            answer = await self.sign_in.app() or PlainTextResponse("Not found", 404)
+            return await answer(scope, receive, send)
         scheme, _, given = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not same(given, self.store.get().mcp_token):
-            refused = PlainTextResponse("Unauthorized", 401, {"WWW-Authenticate": "Bearer"})
+        if scheme.lower() != "bearer" or not (same(given, self.store.get().mcp_token) or self.sign_in.accepts(given)):
+            refused = PlainTextResponse("Unauthorized", 401, {"WWW-Authenticate": await self.sign_in.challenge()})
             return await refused(scope, receive, send)
         if (minute := int(time.monotonic() // 60)) != self.minute:
             self.minute, self.count = minute, 0

@@ -9,7 +9,7 @@ Claude ──公网 HTTPS（令牌）──> Tailscale Funnel ──> MCP ─┐
 
 - 所有容器都以 UID 10001 运行：没有 root、没有任何 Linux capability，根文件系统只读。宿主机上只在 `127.0.0.1:8081` 开后台端口，用于首次连接 Tailscale。
 - 容器**不保存 Mod 文件**。Agent 自己持有仓库，文件以流的方式穿过容器直接写进手机，每次只有一小批在内存里，传完即删。
-- 公网只能访问 MCP。后台和手机连接只在你的 Tailscale 网络内。
+- 公网只能访问 MCP 和它的授权页。后台和手机连接只在你的 Tailscale 网络内。
 
 只能运行单个容器的托管平台见 [在 Altare 上运行](altare.md)。
 
@@ -71,6 +71,7 @@ ssh -L 8081:127.0.0.1:8081 用户名@服务器
 | `docker compose exec netherlink nlkctl show` | MCP 地址和令牌、后台地址、用户名和密码、手机要填的地址、Tailscale 状态 |
 | `docker compose exec netherlink nlkctl mcp token` | 换一个随机 MCP 令牌，旧的立即失效；也可以在后面写自己的令牌 |
 | `docker compose exec netherlink nlkctl mcp allow read,control,exec,sync` | 设置 Agent 能用的权限 |
+| `docker compose exec netherlink nlkctl mcp clients` | 查看用 OAuth 登录的 Agent；`nlkctl mcp revoke ID` 或 `all` 让它们退出 |
 | `docker compose exec netherlink nlkctl console user 名字` | 改后台用户名 |
 | `docker compose exec netherlink nlkctl console password` | 换随机密码；加 `--ask` 则手动输入，不会留在命令历史里 |
 | `docker compose exec netherlink nlkctl connect` | 连接 Tailscale，给出登录链接；`nlkctl disconnect` 断开 |
@@ -90,16 +91,26 @@ ssh -L 8081:127.0.0.1:8081 用户名@服务器
 
 ## 连接 Claude
 
-在 Claude 网页版的连接器设置里添加自定义连接器：
+在 Claude 网页版的连接器设置里添加自定义连接器，地址填 `https://<主机名>.<tailnet>.ts.net/mcp`。认证方式二选一：
 
-- 地址：`https://<主机名>.<tailnet>.ts.net/mcp`
-- 认证方式选请求头，名称 `Authorization`，值 `Bearer <令牌>`
+- **OAuth 登录**：不用填令牌。点连接后会打开授权页，确认跳转目标是 `claude.ai`，再输入**后台的用户名和密码**。
+- **请求头**：名称 `Authorization`，值 `Bearer <令牌>`。
 
-添加后手机版也能使用。命令行里的 Claude Code：
+添加后手机版也能使用。命令行里的 Claude Code 用 OAuth 时，添加后运行 `/mcp` 登录：
 
 ```bash
-claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/mcp --header "Authorization: Bearer <令牌>"
+claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/mcp
 ```
+
+用令牌时在后面加上 `--header "Authorization: Bearer <令牌>"`。
+
+### OAuth 登录
+
+- 授权页在公网地址上，知道地址的人都能打开，所以后台密码要够强。连续输错 5 次后要等待，时间逐次加长，最多 5 分钟；这个限制和后台登录分开计算。通过授权页只能得到 MCP 权限，进不了后台。
+- 只有自己刚刚发起连接时才输入密码。别人发来的授权链接不要登录。
+- 授权 90 天不用会失效。修改后台用户名或密码会让所有 OAuth 登录失效，更换 MCP 令牌不会。
+- `nlkctl mcp clients` 查看已登录的 Agent，`nlkctl mcp revoke ID` 或 `nlkctl mcp revoke all` 让它们退出。
+- 需要知道公网地址：连上 Tailscale，或设置 `PUBLIC_URL`。支持动态注册（DCR），不需要填写 Client ID。
 
 ### 权限
 
@@ -111,7 +122,7 @@ claude mcp add --transport http netherlink https://<主机名>.<tailnet>.ts.net/
 | `sync` | 把 Mod 推送到手机。推送整个 Mod 会**替换**该存档启用的包 | 开 |
 | `worlds` | 新建、删除存档，清空存档数据 | 关 |
 
-拿到令牌的人就有这里开放的全部权限，怀疑泄露时立即换令牌。Agent 看不到配对码，配对只能在后台完成。
+令牌和 OAuth 登录都有这里开放的全部权限。怀疑泄露时立即换令牌，并运行 `nlkctl mcp revoke all`。Agent 看不到配对码，配对只能在后台完成。
 
 ### 查询 API 文档
 
