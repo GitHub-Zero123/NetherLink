@@ -1,6 +1,10 @@
 // Win64 only. All guest addresses are translated through this instance's mappings.
 #include "cpu_api.hpp"
 #include <dynarmic/interface/A64/a64.h>
+#ifdef NL_COUNTED_TRACES
+#include <dynarmic/backend/x64/a64_shared_code_cache.h>
+#include <thread>
+#endif
 #include <dynarmic/interface/A64/shared_code_cache.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <array>
@@ -11,6 +15,7 @@
 #include <chrono>
 #include <optional>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -103,7 +108,7 @@ namespace nldyn {
         Arena                      arena;
         std::map<Addr, Region>     regions;
         std::vector<void*>         pages = std::vector<void*>(arena.base() ? 0 : (1ull << (addressBits - 12)));
-        Dynarmic::ExclusiveMonitor monitor{2};
+        Dynarmic::ExclusiveMonitor monitor{maxLanes};
     };
 
     // Mappings are frozen while the lanes run. The direct-mapped host pointer
@@ -221,6 +226,66 @@ namespace nldyn {
         bool transfer(guest::Operation op, const uint64_t* x, uint64_t& result) {
             using enum guest::Operation;
             const auto a = x[0], b = x[1], n = x[2];
+            if (op == strings || op == prefix || op == length || op == checked_length) {
+                // Let the host CRT compare/scan checked pages directly. Only
+                // reach the generic split-page path if the answer is unknown.
+                const bool compareText = op == strings || op == prefix;
+                const auto bound       = op == prefix ? n : op == checked_length ? b : UINT64_MAX;
+                if (!bound) {
+                    result = 0;
+                    return op == prefix;
+                }
+                auto count = std::min(bound, page - a % page);
+                if (compareText) count = std::min(count, page - b % page);
+                auto* left = reinterpret_cast<const char*>(translate(a, count, R));
+                if (!left) return false;
+                if (compareText) {
+                    auto* right = reinterpret_cast<const char*>(translate(b, count, R));
+                    if (!right) return false;
+                    const int diff = std::strncmp(left, right, count);
+                    if (diff || count == bound) {
+                        result = guest::order(diff);
+                        return true;
+                    }
+                }
+                if (auto* end = static_cast<const char*>(std::memchr(left, 0, count))) {
+                    result = compareText ? 0 : end - left;
+                    return true;
+                }
+                if (count == bound) return false;
+            }
+            if (op == string_copy || op == padded_copy || op == last_char) {
+                // Validate both ends before the first store. On a page split
+                // the host must still be able to replay the original call.
+                const bool padded = op == padded_copy;
+                const Addr src    = op == last_char ? a : b;
+                result            = a;
+                if (padded && !n) return true;
+                const size_t limit = page - src % page;
+                const size_t scan  = padded ? std::min<size_t>(n, limit) : limit;
+                const auto*  text  = translate(src, scan, R);
+                if (!text) return false;
+                const auto* end = static_cast<const uint8_t*>(std::memchr(text, 0, scan));
+                if (!end && (!padded || n > scan)) return false;
+                if (op == last_char) {
+                    result = 0;
+                    for (auto* it = end;; --it) {
+                        if (*it == uint8_t(b)) {
+                            result = a + (it - text);
+                            break;
+                        }
+                        if (it == text) break;
+                    }
+                    return true;
+                }
+                const size_t length = end ? size_t(end - text) : scan;
+                const size_t size   = padded ? n : length + 1;
+                auto*        dest   = translate(a, size, W);
+                if (!dest) return false;
+                std::memmove(dest, text, length);
+                if (size > length) std::memset(dest + length, 0, size - length);
+                return true;
+            }
             if (op == checked_copy || op == checked_fill) {
                 if (n > x[3]) return false;
                 op = op == checked_copy ? guest::Operation::copy : fill;
@@ -297,7 +362,11 @@ namespace nldyn {
         std::shared_ptr<AddressSpace> space;
         Memory                        mem;
         bool                          secondary{}, running{}, countImports{true};
-        uint64_t                      tls{}, remaining{}, elapsed{};
+        const unsigned                compilerCount, processorId;
+        LaneTls                       laneTls{};
+        const State*                  boundState{};
+        const ThreadQueries*          boundQueries{};
+        uint64_t                      remaining{}, elapsed{};
         guest::Bridge&                bridge;
         using Clock = std::chrono::steady_clock;
         std::optional<Clock::time_point>      counterStart;
@@ -312,12 +381,31 @@ namespace nldyn {
         std::shared_ptr<A64::SharedCodeCache> cache;
         std::unique_ptr<A64::Jit>             jit;
 
-        std::unique_ptr<Cpu> peer;
+        std::array<std::unique_ptr<Cpu>, maxLanes - 1> peers;
+        bool parallel() const { return secondary || peers.front() != nullptr; }
+        template <class F>
+        void eachPeer(F visit) {
+            for (auto& peer : peers) {
+                if (!peer) break;
+                visit(*peer);
+            }
+        }
+        void invalidateCode(Addr address, size_t size) {
+            jit->InvalidateCacheRange(address, size);
+            eachPeer([&](Cpu& peer) { peer.jit->InvalidateCacheRange(address, size); });
+        }
 
-        Cpu(guest::Bridge& imports, Addr stopPc, const wchar_t* cacheDir, Cpu* parent = nullptr)
+        Cpu(guest::Bridge& imports,
+            Addr           stopPc,
+            const wchar_t* cacheDir,
+            unsigned       workers,
+            Cpu*           parent = nullptr,
+            unsigned       lane   = 0)
         : space(parent ? parent->space : std::make_shared<AddressSpace>()),
           mem(*space),
           secondary(parent != nullptr),
+          compilerCount(workers),
+          processorId(lane),
           bridge(imports),
           stop(stopPc) {
             if (parent) {
@@ -327,10 +415,11 @@ namespace nldyn {
                 counterBase  = parent->counterBase;
             } else {
                 A64::SharedCodeCacheConfig storage;
+                storage.worker_count = workers;
                 if (cacheDir) {
                     storage.persistent_directory = cacheDir;
 #ifdef NL_COUNTED_TRACES
-                    storage.persistent_directory /= L"trace-v6";
+                    storage.persistent_directory /= L"trace-v10";
 #endif
                     // Hold the restored hot working set plus the newly warmed world
                     // without repeatedly retiring regions during level loading.
@@ -339,7 +428,7 @@ namespace nldyn {
                 cache = std::make_shared<A64::SharedCodeCache>(storage);
             }
             A64::UserConfig cfg{};
-            cfg.processor_id = secondary ? 1 : 0;
+            cfg.processor_id = lane;
             if (auto base = mem.fastBase()) {
                 cfg.fastmem_pointer = base;
 #if A2E_DYNARMIC_SHARDED_MONITOR
@@ -353,15 +442,18 @@ namespace nldyn {
                 cfg.silently_mirror_fastmem      = false;
                 cfg.recompile_on_fastmem_failure = false;
             }
-            cfg.code_cache_size                                          = 192u << 20;
-            cfg.callbacks                                                = this;
-            cfg.cntfrq_el0                                               = frequency;
-            cfg.global_monitor                                           = &space->monitor;
-            cfg.shared_code_cache                                        = cache;
-            cfg.tpidr_el0                                                = &tls;
-            cfg.page_table                                               = mem.fastBase() ? nullptr : mem.pages.data();
-            cfg.page_table_address_space_bits                            = addressBits;
-            cfg.silently_mirror_page_table                               = false;
+            // The primary does all cold translation. The optional third
+            // lane needs a smaller private cache for short overlapping jobs.
+            constexpr std::array<unsigned, maxLanes> singleCompiler{192, 192, 96}, multiCompiler{256, 128, 96};
+            cfg.code_cache_size               = (workers == 1 ? singleCompiler : multiCompiler).at(lane) << 20;
+            cfg.callbacks                     = this;
+            cfg.cntfrq_el0                    = frequency;
+            cfg.global_monitor                = &space->monitor;
+            cfg.shared_code_cache             = cache;
+            cfg.tpidr_el0                     = &laneTls.tpidr;
+            cfg.page_table                    = mem.fastBase() ? nullptr : mem.pages.data();
+            cfg.page_table_address_space_bits = addressBits;
+            cfg.silently_mirror_page_table    = false;
             cfg.detect_misaligned_access_via_page_table                  = 16 | 32 | 64 | 128;
             cfg.only_detect_misalignment_via_page_table_on_page_boundary = true;
             // The table holds page deltas. Memory callbacks never modify the
@@ -396,7 +488,7 @@ namespace nldyn {
         // store by the other lane can still race the final comparison.
         template <class T>
         bool exclusive(Addr p, T value, T expected) {
-            if (!secondary && !peer) {
+            if (!parallel()) {
                 if (load<T>(p) != expected || event < 0) return false;
                 store(p, value);
                 return event >= 0;
@@ -445,6 +537,30 @@ namespace nldyn {
             return counterBase + std::chrono::duration_cast<CounterTicks>(Clock::now() - *counterStart).count();
         }
 
+        // Audited Android libc++ ABI: the signed strong count minus one is
+        // stored after the vptr. A failed promotion must never revive -1.
+        bool tryLockWeak(Addr object, Addr& result) noexcept {
+            if (!object || object > UINT64_MAX - 15) return false;
+            const Addr address = object + 8;
+            auto*      dest    = mem.atomicTarget(address, sizeof(uint64_t));
+            if (!dest) return false;
+            std::atomic_ref<uint64_t> owners(*reinterpret_cast<uint64_t*>(dest));
+            auto& monitor = space->monitor;
+            // Share the JIT's reservation protocol, including same-value
+            // writes. Bound contention to one attempt, then tail-call the
+            // original guest loop with the incoming argument and LR intact.
+            monitor.ReadAndMark<uint64_t>(processorId, address, [&] { return owners.load(std::memory_order_acquire); });
+            return monitor.DoExclusiveOperation<uint64_t>(processorId, address, [&](uint64_t expected) {
+                if (expected == UINT64_MAX) {
+                    result = 0;
+                    return true;
+                }
+                if (expected >= INT64_MAX || !owners.compare_exchange_strong(expected, expected + 1)) return false;
+                result = object;
+                return true;
+            });
+        }
+
         void CallSVC(uint32_t imm) override {
             if (event < 0) return;
             using guest::Operation;
@@ -478,8 +594,28 @@ namespace nldyn {
                     event = rescheduleEvent;
                     jit->HaltExecution();
                 }
+            } else if (op == Operation::ndk_weak_lock) {
+                if (!tryLockWeak(x[0], result)) {
+                    event = 1;
+                    jit->HaltExecution();
+                    return;
+                }
             } else if (op >= Operation::allocate && op <= Operation::unlock && bridge.unary) {
                 result = bridge.unary(static_cast<uint32_t>(op), x[0]);
+            } else if (op == Operation::parse_double) {
+                // strtod needs a stable, terminated input even during a parallel slice.
+                char       input[128];
+                const auto count = std::min<size_t>(sizeof input, page - x[0] % page);
+                if (!mem.read(x[0], input, count) || !std::memchr(input, 0, count)) {
+                    event = 1;
+                    jit->HaltExecution();
+                    return;
+                }
+                jit->SetVector(0, {std::bit_cast<uint64_t>(std::strtod(input, nullptr)), 0});
+            } else if (op == Operation::remainder_double) {
+                const auto a = std::bit_cast<double>(jit->GetVector(0)[0]);
+                const auto b = std::bit_cast<double>(jit->GetVector(1)[0]);
+                jit->SetVector(0, {std::bit_cast<uint64_t>(std::fmod(a, b)), 0});
             } else if (op == Operation::sincos_float) {
                 const auto value = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 store(x[0], std::sin(value));
@@ -487,7 +623,7 @@ namespace nldyn {
                 store(x[1], std::cos(value));
                 if (event < 0) return;
             } else if (
-                op == Operation::remainder_float || (op >= Operation::atan2_float && op <= Operation::pow_float)
+                op == Operation::remainder_float || (op >= Operation::atan2_float && op <= Operation::exp2_float)
             ) {
                 const auto a = std::bit_cast<float>(uint32_t(jit->GetVector(0)[0]));
                 const auto b = std::bit_cast<float>(uint32_t(jit->GetVector(1)[0]));
@@ -514,6 +650,12 @@ namespace nldyn {
                 case Operation::atan_float:
                     value = std::atan(a);
                     break;
+                case Operation::exp_float:
+                    value = std::exp(a);
+                    break;
+                case Operation::exp2_float:
+                    value = std::exp2(a);
+                    break;
                 case Operation::pow_float:
                     value = std::pow(a, b);
                     break;
@@ -534,7 +676,7 @@ namespace nldyn {
                 return;
             }
             if (countImports) {
-                if (secondary || peer) std::atomic_ref<uint64_t>(slot.calls).fetch_add(1, std::memory_order_relaxed);
+                if (parallel()) std::atomic_ref<uint64_t>(slot.calls).fetch_add(1, std::memory_order_relaxed);
                 else ++slot.calls;
             }
             jit->SetRegister(0, result);
@@ -545,7 +687,15 @@ namespace nldyn {
             remaining = budget;
             event     = 0;
             if (switched) jit->ClearExclusiveState();
-            tls = s.tls;
+            laneTls.tpidr = s.tls;
+            // Counted runs must still pass through the ordinary callback.
+            laneTls.active = !countImports && fastCall && boundState == &s ? boundQueries : nullptr;
+            // The stub address alone is not authorization: other clients
+            // can use this slot for unrelated calls in the same code cache.
+            constexpr size_t weakSlot = (weakLockPc - queryBase) / 8;
+            laneTls.weakLock = !countImports && bridge.base == queryBase && bridge.count > weakSlot
+                            && bridge.slots[weakSlot].op == guest::Operation::ndk_weak_lock
+                            && !bridge.slots[weakSlot].reserved;
             jit->SetRegisters(s.x);
             jit->SetSP(s.sp);
             jit->SetPC(s.pc);
@@ -562,7 +712,7 @@ namespace nldyn {
             s.x               = jit->GetRegisters();
             s.sp              = jit->GetSP();
             s.pc              = event == 2 ? stop : jit->GetPC();
-            s.tls             = tls;
+            s.tls             = laneTls.tpidr;
             s.v               = jit->GetVectors();
             s.pstate          = jit->GetPstate();
             s.fpcr            = jit->GetFpcr();
@@ -587,40 +737,46 @@ namespace nldyn {
 
 
     Cpu* nl_dyn_create(guest::Bridge* bridge, Addr stop, const wchar_t* cacheDir) noexcept {
+        return nl_dyn_create_with_workers(bridge, stop, cacheDir, 1);
+    }
+    Cpu*
+    nl_dyn_create_with_workers(guest::Bridge* bridge, Addr stop, const wchar_t* cacheDir, unsigned workers) noexcept {
+        if (!bridge || !workers || workers > 4) return nullptr;
         try {
-            return new Cpu(*bridge, stop, cacheDir);
+            return new Cpu(*bridge, stop, cacheDir, workers);
         } catch (...) {
             return nullptr;
         }
     }
-    Cpu* nl_dyn_peer(Cpu* cpu) {
-        if (cpu->secondary || cpu->running) return nullptr;
-        if (checked(
-                cpu,
-                [&] {
-                    if (!cpu->peer) {
-                        cpu->mem.validateParallel();
-                        cpu->peer = std::make_unique<Cpu>(cpu->bridge, cpu->stop, nullptr, cpu);
-                    }
-                    return 0;
-                }
-            )
-            < 0)
-            return nullptr;
-        return cpu->peer.get();
+    Cpu* nl_dyn_peer(Cpu* cpu) { return nl_dyn_peer_at(cpu, 1); }
+    Cpu* nl_dyn_peer_at(Cpu* cpu, unsigned lane) {
+        if (!cpu || cpu->secondary || cpu->running || !lane || lane >= maxLanes) return nullptr;
+        if (lane > 1 && !cpu->peers[lane - 2]) return nullptr;
+        auto& peer = cpu->peers[lane - 1];
+        if (!peer)
+            checked(cpu, [&] {
+                cpu->mem.validateParallel();
+                peer = std::make_unique<Cpu>(cpu->bridge, cpu->stop, nullptr, cpu->compilerCount, cpu, lane);
+                return 0;
+            });
+        return peer.get();
     }
     void nl_dyn_realtime(Cpu* cpu) {
         if (cpu->counterStart) return;
         cpu->counterBase  = cpu->elapsed;
         cpu->counterStart = Cpu::Clock::now();
-        if (cpu->peer) {
-            cpu->peer->counterStart = cpu->counterStart;
-            cpu->peer->counterBase  = cpu->counterBase;
-        }
+        cpu->eachPeer([&](Cpu& peer) {
+            peer.counterStart = cpu->counterStart;
+            peer.counterBase  = cpu->counterBase;
+        });
     }
     void nl_dyn_count_imports(Cpu* cpu, bool enabled) {
         cpu->countImports = enabled;
-        if (cpu->peer) cpu->peer->countImports = enabled;
+        cpu->eachPeer([&](Cpu& peer) { peer.countImports = enabled; });
+    }
+    void nl_dyn_bind_queries(Cpu* cpu, const State* state, const ThreadQueries* queries) {
+        cpu->boundState   = state;
+        cpu->boundQueries = cpu->bridge.base == queryBase && cpu->bridge.count >= queryNames.size() ? queries : nullptr;
     }
     void nl_dyn_set_fast_call(Cpu* cpu, void* context, FastCall call) {
         cpu->fastContext = context;
@@ -640,12 +796,11 @@ namespace nldyn {
     int nl_dyn_map(Cpu* cpu, Addr start, size_t size, unsigned mode, int op) {
         return checked(cpu, [&] {
             if (cpu->secondary || cpu->running) throw std::runtime_error("map outside scheduler");
-            if (cpu->peer && op != 1 && cpu->mem.fastBase()) Memory::checkParallelMode(mode);
-            if ((cpu->started || cpu->peer) && cpu->mem.executable(start, size)) {
-                cpu->jit->InvalidateCacheRange(start, size);
-                if (cpu->peer) cpu->peer->jit->InvalidateCacheRange(start, size);
+            if (cpu->parallel() && op != 1 && cpu->mem.fastBase()) Memory::checkParallelMode(mode);
+            if ((cpu->started || cpu->parallel()) && cpu->mem.executable(start, size)) {
+                cpu->invalidateCode(start, size);
             }
-            if (cpu->peer && op) cpu->peer->mem.invalidate();
+            if (op) cpu->eachPeer([](Cpu& peer) { peer.mem.invalidate(); });
             cpu->mem.change(start, size, mode, op);
             return 0;
         });
@@ -654,15 +809,15 @@ namespace nldyn {
     int    nl_dyn_copy(Cpu* cpu, Addr p, void* data, size_t n, bool write) {
         return checked(cpu, [&] {
             // Debugger/loader writes may initialize read-only ELF segments.
-            if (cpu->running && (cpu->secondary || cpu->peer)) {
+            // Imports must respect guest permissions even in single-lane mode.
+            if (cpu->running) {
                 bool ok = write ? cpu->mem.write(p, data, n) : cpu->mem.read(p, data, n);
-                if (!ok) throw std::runtime_error("invalid parallel transfer");
+                if (!ok) throw std::runtime_error("invalid guest callback transfer");
                 return 0;
             }
-            if (write && (cpu->started || cpu->peer) && cpu->mem.executable(p, n)) {
+            if (write && (cpu->started || cpu->parallel()) && cpu->mem.executable(p, n)) {
                 if (cpu->secondary) throw std::runtime_error("code write outside scheduler");
-                cpu->jit->InvalidateCacheRange(p, n);
-                if (cpu->peer) cpu->peer->jit->InvalidateCacheRange(p, n);
+                cpu->invalidateCode(p, n);
             }
             bool ok = write ? cpu->mem.copy<true>(p, data, n, 0) : cpu->mem.copy<false>(p, data, n, 0);
             if (!ok) throw std::runtime_error("unmapped host transfer");
@@ -675,17 +830,64 @@ namespace nldyn {
             return 0;
         });
     }
-    void nl_dyn_counters(Cpu* cpu, uint64_t* out) {
+    int nl_dyn_prime(Cpu* cpu, const TraceRequest* requests, size_t count, PrimeStats* stats) {
+        return checked(cpu, [&]() -> int {
+#ifdef NL_COUNTED_TRACES
+            if (!stats || !requests || !count || count > 4096 || cpu->secondary || cpu->started || cpu->parallel())
+                throw std::runtime_error("invalid trace warm-up");
+            using Access        = A64::SharedCodeCacheAccess;
+            auto& cache         = *cpu->cache;
+            *stats              = {};
+            const auto before   = cache.GetStatistics();
+            const auto guided   = Access::GuidedCount(cache);
+            const auto deadline = Cpu::Clock::now() + std::chrono::seconds(2);
+            // Keep a small amount of work queued. Never block startup on
+            // rejected regions or force execution of an uncompiled block.
+            auto room = [&](uint64_t cap) {
+                while (Cpu::Clock::now() < deadline) {
+                    if (cache.GetStatistics().pending_jobs <= cap) return true;
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                return false;
+            };
+            for (size_t i = 0; i < count; ++i) {
+                const auto& seed = requests[i];
+                if ((seed.pc & 3) || seed.pc >= (1ull << addressBits) || (seed.fpcr & ~0x07c80000u)
+                    || seed.preferred > 64 || !cpu->mem.imageWord(seed.pc))
+                    throw std::runtime_error("invalid precompile seed");
+                if (!room(Access::precompile_limit - 1)) break;
+                A64::SharedCodeSnapshot job;
+                job.location = seed.pc | (uint64_t(seed.fpcr) << 37);
+                if (Access::RestoreForLocation(cache, job.location)) continue;
+                job.revision = Access::Revision(cache);
+                Access::Capture(job, *cpu);
+                if (seed.preferred) job.preferred_pc = seed.pc + (seed.preferred - 1) * 4;
+                if (Access::Request(cache, std::move(job), true)) ++stats->submitted;
+            }
+            room(0);
+            const auto after = cache.GetStatistics();
+            stats->compiled  = after.compiled_blocks - before.compiled_blocks;
+            stats->restored  = after.restored_blocks - before.restored_blocks;
+            stats->guided    = Access::GuidedCount(cache) - guided;
+            stats->pending   = after.pending_jobs;
+            return 0;
+#else
+            throw std::runtime_error("precompilation requires NL_COUNTED_TRACES");
+#endif
+        });
+    }
+    uint64_t nl_dyn_lane_ticks(const Cpu* cpu) { return cpu->elapsed; }
+    void     nl_dyn_counters(Cpu* cpu, uint64_t* out) {
         auto s = cpu->jit->GetCacheStatistics();
         out[0] = cpu->elapsed;
         out[1] = s.compiled_blocks;
         out[2] = s.hot_samples;
         out[3] = s.shared_cache_hits;
-        if (cpu->peer) {
+        cpu->eachPeer([&](Cpu& peer) {
             uint64_t other[4];
-            nl_dyn_counters(cpu->peer.get(), other);
+            nl_dyn_counters(&peer, other);
             for (size_t i = 0; i < 4; ++i) out[i] += other[i];
-        }
+        });
     }
     int nl_dyn_stats(Cpu* cpu, uint64_t* out) {
         return checked(cpu, [&] {
@@ -697,10 +899,10 @@ namespace nldyn {
             out[3] = s.persisted_regions;
             out[4] = s.persistence_failures;
             out[5] = cpu->elapsed;
-            if (cpu->peer) {
-                out[0] += cpu->peer->jit->GetCacheStatistics().compiled_blocks;
-                out[5] += cpu->peer->elapsed;
-            }
+            cpu->eachPeer([&](Cpu& peer) {
+                out[0] += peer.jit->GetCacheStatistics().compiled_blocks;
+                out[5] += peer.elapsed;
+            });
             return 0;
         });
     }

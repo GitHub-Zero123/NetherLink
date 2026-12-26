@@ -43,6 +43,9 @@ namespace apk {
             if (!end) throw std::runtime_error("unterminated ELF string");
             return {s, end};
         }
+        const string weakLockSymbol = "_ZNSt6__ndk119__shared_weak_count4lockEv";
+        constexpr string_view weakLockProvider = "453c9ee212113de6ecf41f6d046b4bed72d7bbbba608e8197df195caea4a2b8a";
+
         struct Library {
             string               name;
             Addr                 base;
@@ -116,7 +119,7 @@ namespace apk {
             }
             Addr address(Symbol s) const { return s.section == 0xfff1 ? s.value : base + s.value; }
 
-            void link(Host& host, const Symbols& global) {
+            void link(Host& host, const Symbols& global, Addr weakAdapter) {
                 Bytes image(size);
                 for (auto& s : segments) {
                     auto contents = slice(bytes, s.off, s.filesz);
@@ -142,7 +145,11 @@ namespace apk {
                             else if (sym.section) value = address(sym);
                             else {
                                 auto it = global.find(label);
-                                if (it != global.end()) value = it->second;
+                                // Only imported calls, never local definitions, data
+                                // relocations or pointers used for symbol identity.
+                                if (weakAdapter && kind == 1026 && !rel.addend && label == weakLockSymbol)
+                                    value = weakAdapter;
+                                else if (it != global.end()) value = it->second;
                                 else value = (sym.info >> 4) == 2 ? 0 : host.trap(label);
                             }
                         }
@@ -195,7 +202,7 @@ namespace apk {
         return phdrs[task->next++];
     }
 
-    Symbols Host::load(const string& library) {
+    Symbols Host::load(const string& library, bool nativeReaders) {
         const string                          prefix = "lib/arm64-v8a/";
         std::vector<std::unique_ptr<Library>> all;
         std::vector<Library*>                 order;
@@ -216,20 +223,36 @@ namespace apk {
         for (auto& lib : all) exports.insert(lib->exports.begin(), lib->exports.end());
         // The Android libc++ mutex wrappers just call pthread on the first
         // field. Rebind only imports that resolved to that library, never a
-        // definition supplied by the game or another DSO. Timed/shared mutexes
-        // have additional state and must continue running the guest wrapper.
+        // definition supplied by the game or another DSO. Reader operations
+        // additionally require a known layout and a matched lock/unlock pair.
         if (isProbe()) {
             for (const auto& lib : all)
                 if (lib->name == "libc++_shared.so") {
-                    auto bind = [&](const string& symbol, const char* adapter) {
+                    auto resolvesHere = [&](const string& symbol) {
                         auto it = lib->exports.find(symbol);
-                        if (it != lib->exports.end() && exports.at(symbol) == it->second)
-                            exports.at(symbol) = trap(adapter);
+                        return it != lib->exports.end() && it->second == exports.at(symbol);
+                    };
+                    auto bind = [&](const string& symbol, const char* adapter) {
+                        if (resolvesHere(symbol)) exports.at(symbol) = trap(adapter);
                     };
                     for (string type : {"_ZNSt6__ndk15mutex", "_ZNSt6__ndk115recursive_mutex"}) {
                         bind(type + "4lockEv", "pthread_mutex_lock");
                         bind(type + "6unlockEv", "pthread_mutex_unlock");
                         bind(type + "8try_lockEv", "ndk:try_lock");
+                    }
+                    const string readLock   = "_ZNSt6__ndk118shared_timed_mutex11lock_sharedEv";
+                    const string readUnlock = "_ZNSt6__ndk118shared_timed_mutex13unlock_sharedEv";
+                    // A guest-supplied pthread implementation would not use
+                    // our mutex slots, so it cannot share our reader fast path.
+                    const bool nativeMutex =
+                        !exports.contains("pthread_mutex_lock") && !exports.contains("pthread_mutex_unlock")
+                        && !exports.contains("pthread_mutex_trylock") && !exports.contains("pthread_cond_wait")
+                        && !exports.contains("pthread_cond_timedwait");
+                    if (nativeReaders && nativeMutex && resolvesHere(readLock) && resolvesHere(readUnlock)
+                        && imageDigest(lib->bytes) == NdkReaders::imageId) {
+                        readers = {exports.at(readLock), exports.at(readUnlock)};
+                        bind(readLock, "ndk:read_lock");
+                        bind(readUnlock, "ndk:read_unlock");
                     }
                     bind("_ZNSt6__ndk16chrono12steady_clock3nowEv", "ndk:steady_clock");
                     bind("_ZNSt6__ndk16chrono12system_clock3nowEv", "ndk:system_clock");
@@ -259,7 +282,23 @@ namespace apk {
             write(ref, info.data(), sizeof info);
             phdrs.push_back(ref);
         }
-        for (auto* lib : order) lib->link(*this, exports);
+        // This APK resolves the libc++ weak promotion to a copy exported
+        // by PlayFab, not libc++_shared. Check the actual winning definition.
+        Addr weakAdapter = 0;
+        if (isProbe() && nativeWeakLock) {
+            for (const auto& lib : all) {
+                if (lib->name != "libPlayFabMultiplayer.so") continue;
+                auto it = lib->exports.find(weakLockSymbol);
+                if (it == lib->exports.end() || exports.at(weakLockSymbol) != it->second
+                    || imageDigest(lib->bytes) != weakLockProvider)
+                    continue;
+                guestWeakLock = it->second;
+                weakAdapter   = trap("ndk:weak_lock");
+                slots[(weakAdapter - traps) / 8].op = guest::Operation::ndk_weak_lock;
+            }
+        }
+        for (auto* lib : order) lib->link(*this, exports, weakAdapter);
+        if (pgo) prepareTraces();
         for (auto* lib : order) {
             for (auto fn : lib->ctors) {
                 try {

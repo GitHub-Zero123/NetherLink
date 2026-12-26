@@ -193,10 +193,12 @@ namespace apk {
         throw std::runtime_error("unsupported JNI call");
     }
 
-    void Host::engine(bool initActivity, Graphics* gl, unsigned target, string goal) {
+    void Host::engine(bool initActivity, Graphics* gl, unsigned target, string goal, bool nativeReaders) {
         graphics     = gl;
         probing      = gl != nullptr;
-        auto exports = load("libminecraftpe.so");
+        auto exports = load("libminecraftpe.so", nativeReaders);
+        if (nativeReaders) std::cout << "native_readers=" << (readers.lock ? "enabled" : "guest") << std::endl;
+        if (nativeWeakLock) std::cout << "native_weak_lock=" << (guestWeakLock ? "enabled" : "guest") << std::endl;
         auto version = call(exports.at("JNI_OnLoad"), {vm, 0});
         if (version != 0x10004 && version != 0x10006) throw std::runtime_error("JNI_OnLoad rejected");
         std::cout << std::format(

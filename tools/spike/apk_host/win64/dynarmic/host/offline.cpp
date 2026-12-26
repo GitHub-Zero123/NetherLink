@@ -138,9 +138,12 @@ namespace apk {
             setGameplay(true);
             gameTime.startRealtime();
             nl_dyn_realtime(cpu.get());
-            if (dualRequested) enableWorker();
+            if (laneLimit > 1) enableWorkers();
             graphics->beginHud();
-            stage = Stage::frame;
+            stage              = Stage::frame;
+            const auto elapsed = std::chrono::steady_clock::now() - launchTime;
+            std::cout << "hud_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                      << std::endl;
         } else throw std::runtime_error("unexpected callback stage");
         std::cout << report() << std::endl;
         rpcCallback = 0;

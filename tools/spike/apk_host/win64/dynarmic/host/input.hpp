@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <map>
 #include <utility>
 
@@ -60,5 +61,27 @@ namespace apk {
         Input                current{};
         unsigned             buttons{}, meta{}, action{}, source{};
         bool                 active{}, inGame{};
+
+        // The first inventory request needs the serial scheduler *before*
+        // top_screen changes. Bound the hold if a key is remapped or ignored.
+        void beginKey(int key, unsigned swap) {
+            if (!inGame) return;
+            switch (key) {
+            case 33:  // E
+            case 48:  // T
+            case 76:  // slash
+            case 111: // Escape
+                uiRequest = swap;
+                break;
+            }
+        }
+        void gameplay(bool active) {
+            inGame = active;
+            if (!active) uiRequest.reset();
+        }
+        bool canPair(unsigned swap) const { return inGame && (!uiRequest || swap - *uiRequest >= 120); }
+
+    private:
+        std::optional<unsigned> uiRequest;
     };
 } // namespace apk

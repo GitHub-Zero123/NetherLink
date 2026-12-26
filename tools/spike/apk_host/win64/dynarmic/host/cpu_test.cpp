@@ -1,12 +1,18 @@
 #include "../cpu_api.hpp"
+#include "../atomic_add.hpp"
+#include "../atomic_cas.hpp"
 #include "timing.hpp"
+#include "hotspots.hpp"
+#include "trace_profile.hpp"
 #include "game_clock.hpp"
 #include "guest_mutex.hpp"
+#include "ndk_mutex.hpp"
 #include "guest_worker.hpp"
 #include <thread>
 #include <iostream>
 #include <bit>
 #include <memory>
+#include <optional>
 #include <source_location>
 
 namespace {
@@ -23,8 +29,10 @@ namespace {
         guest::Bridge                                   bridge{code, slots.size(), slots.data(), nullptr, nullptr};
         std::unique_ptr<Cpu, decltype(&nl_dyn_destroy)> cpu;
         State                                           state{};
-        Test(std::initializer_list<uint32_t> program)
-        : cpu(nl_dyn_create(&bridge, code + 4 * (program.size() - 1), nullptr), nl_dyn_destroy) {
+        Test(std::initializer_list<uint32_t> program, unsigned workers = 1)
+        : cpu(workers == 1 ? nl_dyn_create(&bridge, code + 4 * (program.size() - 1), nullptr)
+                           : nl_dyn_create_with_workers(&bridge, code + 4 * (program.size() - 1), nullptr, workers),
+              nl_dyn_destroy) {
             check(cpu && nl_dyn_map(cpu.get(), code, page, 5, 0) == 0);
             check(nl_dyn_copy(cpu.get(), code, const_cast<uint32_t*>(program.begin()), program.size() * 4, true) == 0);
             state.pc = code;
@@ -67,6 +75,25 @@ namespace {
         check(!nl_dyn_map(t.cpu.get(), data + 2 * page, page, 1, 2));
         t.state.pc = code;
         check(t.run() < 0 && std::string_view(nl_dyn_error(t.cpu.get())).starts_with("write"));
+    }
+    void scalarWidths() {
+        // LDR[B/H] W0,[X1]; STR[B/H] W0,[X2] and their 32/64-bit forms.
+        for (unsigned size = 0; size < 4; ++size) {
+            const auto width = 1u << size;
+            Test       t{0x39400020u | (size << 30), 0x39000040u | (size << 30), stop};
+            for (unsigned i = 0; i < 4; ++i) check(!nl_dyn_map(t.cpu.get(), data + i * page, page, 3, 0));
+            for (auto offset : {page - width, page - 1}) {
+                Addr value = 0xfedcba98765432ff, out = 0;
+                t.state.pc   = code;
+                t.state.x[1] = data + offset;
+                t.state.x[2] = data + 2 * page + offset;
+                t.transfer(t.state.x[1], value, true);
+                t.transfer(t.state.x[2], out, true);
+                check(t.run() == 2);
+                t.transfer(t.state.x[2], out, false);
+                check(t.state.x[0] == (value & (UINT64_MAX >> (64 - 8 * width))) && out == t.state.x[0]);
+            }
+        }
     }
     void remap() {
         Test t{0xf9400020, stop}; // ldr x0, [x1]; svc #1
@@ -150,9 +177,66 @@ namespace {
         float result = std::bit_cast<float>(uint32_t(t.state.v[0][0]));
         check(result > 0.59999f && result < 0.60001f);
     }
-    void branchBudget(uint32_t branch) {
+    void trainDirection(bool taken) {
+        // cbz x0,+8; nop; br x1
+        Test t{0xb4000040, 0xd503201f, 0xd61f0020, stop};
+        t.state.x[0] = !taken;
+        t.state.x[1] = code;
+        apk::TraceSampler sampler;
+        uint64_t          budget = 5000000;
+        check(!sampler.run(t.cpu.get(), t.state, budget, true) && !budget);
+        apk::TraceProfile profile;
+        profile.images.push_back({code, 16, "fixture"});
+        sampler.collect(profile, [&](Addr pc) {
+            uint32_t word{};
+            t.transfer(pc, word, false);
+            return word;
+        });
+        check(profile.valid());
+        auto hit = std::find_if(profile.seeds.begin(), profile.seeds.end(), [](auto& seed) { return seed.pc == code; });
+        check(hit != profile.seeds.end() && hit->branch == 1 && hit->preferTaken() == taken);
+        check(taken ? hit->taken >= 16 && !hit->fallthrough : hit->fallthrough >= 16 && !hit->taken);
+    }
+#ifdef NL_COUNTED_TRACES
+    void primeBatch() {
+        // Precompile more than one normal worker batch. Steering the first
+        // CBZ must preserve both the hot target and the cold side exit.
+        Test                          t{0xb4000060, 0x91000463, 0x14000002, 0x91000484, stop};
+        auto*                         cpu = t.cpu.get();
+        std::array<uint32_t, 5>       program{0xb4000060, 0x91000463, 0x14000002, 0x91000484, stop};
+        std::array<TraceRequest, 128> requests{};
+        for (unsigned i = 0; i < requests.size(); ++i) {
+            const Addr pc = code + i * 32;
+            t.transfer(pc, program, true);
+            requests[i] = {pc, 0, i % 2 ? 0u : 1u};
+        }
+        PrimeStats result{};
+        check(!nl_dyn_prime(cpu, requests.data(), requests.size(), &result));
+        check(
+            result.submitted == requests.size() && result.compiled == requests.size()
+            && result.guided == requests.size() / 2 && !result.pending
+        );
+        check(t.run() == 2 && t.state.x[4] == 1 && !t.state.x[3]);
+        check(nl_dyn_prime(cpu, requests.data(), requests.size(), &result) < 0);
+        // Only change code past the initial conditional branch.
+        uint32_t increment = 0x91000c84; // add x4,x4,#3
+        t.transfer(code + 12, increment, true);
+        t.state.pc = code;
+        auto event = t.run();
+        if (event == 3) event = t.run();
+        check(event == 2 && t.state.x[4] == 4);
+    }
+#endif
+
+    void branchBudget(uint32_t branch, bool guided = false) {
         // cmp x0,#0; <branch> taken; add x3,x3,#1; b done; taken: add x4,x4,#1; done: svc #1
-        Test                    t{0xf100001f, branch, 0x91000463, 0x14000002, 0x91000484, stop};
+        Test t{0xf100001f, branch, 0x91000463, 0x14000002, 0x91000484, stop};
+        if (guided) {
+            TraceRequest request{code, 0, 2};
+            PrimeStats   prime{};
+            check(!nl_dyn_prime(t.cpu.get(), &request, 1, &prime));
+            check(prime.compiled == 1 && prime.guided == 1 && !prime.pending);
+        }
         std::array<uint64_t, 4> before{}, after{};
         unsigned                hot[2]{};
         auto                    timeout = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -385,11 +469,83 @@ namespace {
         }
         check(!nl_dyn_map(t.cpu.get(), data, page, 1, 2));
         check(call(fill, data, 0, 1, 0, 1) == data);
+        const Addr             tail = data + 2 * page - 4;
+        std::array<uint8_t, 4> text{0x80, 'b', 'c', 0};
+        t.transfer(tail, text, true);
+        t.transfer(data + page - 1, text, true);
+        check(call(length, tail, 0, 0) == 3 && call(length, data + page - 1, 0, 0) == 3);
+        check(call(checked_length, tail, 4, 0) == 3);
+        check(call(checked_length, tail, 3, 0, 0, 1) == tail);
+        check(call(strings, tail, data + page - 1, 0) == 0);
+        check(call(prefix, 0, 0, 0) == 0);
+        text[0] = 0x7f;
+        t.transfer(data + page + 10, text, true);
+        check(call(strings, tail, data + page + 10, 0) == 1);
+        text[0] = 0x80;
+        text[2] = 'd';
+        t.transfer(data + page + 10, text, true);
+        check(call(prefix, tail, data + page + 10, 2) == 0);
+        check(call(prefix, tail, data + page + 10, 3) == UINT64_MAX);
+        check(call(strings, tail, data + page + 10, 0) == UINT64_MAX);
+        text[3] = 'e';
+        t.transfer(tail, text, true);
+        check(call(prefix, tail, tail, 4) == 0);
+        check(call(length, tail, 0, 0, 0, 1) == tail);
+    }
+    void parallelImports() {
+        using enum guest::Operation;
+        Test t{svc, stop};
+        check(!nl_dyn_map(t.cpu.get(), data, 2 * page, 3, 0));
+        constexpr Addr src = data + page - 4, dst = data + page + 8;
+        auto           invoke = [&](guest::Operation op, Addr a, Addr b, Addr n, int expected = 2) {
+            t.state.pc    = code;
+            t.state.x[0]  = a;
+            t.state.x[1]  = b;
+            t.state.x[2]  = n;
+            t.slots[0].op = op;
+            check(t.run() == expected);
+            return t.state.x[0];
+        };
+        std::array<char, 4> text{'a', 'b', 'a', 0};
+        t.transfer(src, text, true);
+        check(invoke(last_char, src, 'a', 0) == src + 2);
+        check(invoke(last_char, src, 'x', 0) == 0);
+        check(invoke(last_char, src, 0, 0) == src + 3);
+        std::array<char, 6> out{};
+        out.fill('?');
+        t.transfer(dst, out, true);
+        check(invoke(string_copy, dst, src, 0) == dst);
+        t.transfer(dst, out, false);
+        check(out == std::array<char, 6>{'a', 'b', 'a', 0, '?', '?'});
+        check(invoke(padded_copy, dst, src, 6) == dst);
+        t.transfer(dst, out, false);
+        check(out == std::array<char, 6>{'a', 'b', 'a', 0, 0, 0});
+        check(invoke(padded_copy, dst, 0, 0) == dst);
+        // A split destination must defer without a partial store.
+        invoke(padded_copy, src + 2, dst, 5, 1);
+        t.transfer(src, text, false);
+        check(text == std::array<char, 4>{'a', 'b', 'a', 0});
+        text = {'-', '2', '.', '5'};
+        t.transfer(src, text, true);
+        invoke(parse_double, src, 0, 0, 1);
+        invoke(string_copy, dst, src, 0, 1);
+        check(invoke(padded_copy, dst, src, 4) == dst);
+        invoke(parse_double, dst, 0, 0);
+        check(std::bit_cast<double>(t.state.v[0][0]) == -2.5);
+        t.state.v[1][0] = std::bit_cast<Addr>(2.0);
+        invoke(remainder_double, 0, 0, 0);
+        check(std::bit_cast<double>(t.state.v[0][0]) == -0.5);
+        t.state.v[0][0] = std::bit_cast<uint32_t>(3.f);
+        invoke(exp2_float, 0, 0, 0);
+        check(t.state.v[0][0] == std::bit_cast<uint32_t>(8.f));
+        t.state.v[0][0] = 0;
+        invoke(exp_float, 0, 0, 0);
+        check(t.state.v[0][0] == std::bit_cast<uint32_t>(1.f));
     }
     void hotMemory() {
         // Force promotion before checking boundaries, permission changes and stale pages.
         // ldr x0,[x1,#8]; str x0,[x2,#8]; b +4; svc #1
-        Test           t{0xf9400420, 0xf9000440, 0x14000001, stop};
+        Test           t({0xf9400420, 0xf9000440, 0x14000001, stop}, 2);
         constexpr Addr limit = 1ull << 35;
         check(!nl_dyn_map(t.cpu.get(), data, 2 * page, 3, 0));
         check(!nl_dyn_map(t.cpu.get(), limit - page, page, 1, 0));
@@ -444,6 +600,194 @@ namespace {
         }
         check(threw);
     }
+    void pairedRelock() {
+        apk::GuestMutexes locks;
+        constexpr Addr    a = 8, b = 4096; // same primary bucket
+        Addr              first = a, second = a, collision = b;
+        check(locks.acquire(a, 3));
+        check(!locks.reacquire(first, 1, false) && first == a);
+        check(locks.reacquire(collision, 2, false) && !collision);
+        check(!locks.release(a, 3)); // speculative miss did not enqueue
+        check(locks.reacquire(first, 1, false) && !first);
+        check(locks.reacquire(first, 1, false)); // no recursive acquisition
+        check(!locks.reacquire(second, 31, true) && second == a);
+        check(locks.release(a, 1) == 31);
+        check(locks.reacquire(second, 31, false) && !second);
+        check(!locks.release(a, 31) && !locks.release(b, 2));
+    }
+    void fastMutexes() {
+        using enum apk::GuestMutexes::Result;
+        apk::GuestMutexes m;
+        constexpr Addr    a = 8, b = 4096;
+        for (bool paired : {false, true}) {
+            check(m.fast(a, 1, false, paired) == success);
+            check(m.fast(a, 1, false, paired) == success);
+            check(m.fast(a, 2, false, paired) == busy && m.fast(a, 2, true, paired) == defer);
+            check(m.fast(b, 3, false, paired) == defer && m.acquire(b, 3));
+            check(!m.whileIdle(a, paired, []() noexcept { return true; }));
+            check(!m.acquire(a, 2, true));
+            check(m.fast(a, 1, true, paired) == success);
+            check(m.fast(a, 1, true, paired) == defer && m.release(a, 1) == 2);
+            check(m.fast(b, 1, false, paired) == defer);
+            check(!m.whileIdle(b, paired, []() noexcept { return true; }));
+            check(!m.release(b, 3));
+            check(m.fast(a, 2, false, paired) == success && m.fast(a, 2, true, paired) == success);
+        }
+        // A simultaneous probe cannot see a partially updated entry.
+        check(m.whileIdle(a, true, [&]() noexcept { return m.fast(a, 0, false, true) == defer; }));
+        std::atomic<unsigned> inside{}, errors{}, count{};
+        auto                  task = [&](unsigned id) {
+            for (unsigned i = 0; i < 3000; ++i) {
+                while (m.fast(a, id, false, true) != success) std::this_thread::yield();
+                if (inside.fetch_add(1) != 0) ++errors;
+                ++count;
+                --inside;
+                while (m.fast(a, id, true, true) != success) std::this_thread::yield();
+            }
+        };
+        {
+            std::jthread t1(task, 1), t2(task, 2);
+            task(3);
+        }
+        check(!inside && !errors && count == 9000);
+    }
+
+    void ndkWeakLock(bool counted) {
+        // Peer: LDAXR; BR X9; STLXR; end: SVC #1. Owner: SVC; RET to end.
+        std::array<guest::Slot, queryNames.size() + 1> slots{};
+        Test  t{0xc85ffc25, 0xd61f0120, 0xc806fc27, stop};
+        auto* cpu = t.cpu.get();
+        t.bridge = {queryBase, slots.size(), slots.data(), nullptr, nullptr};
+        slots.back().op = guest::Operation::ndk_weak_lock;
+        check(!nl_dyn_map(cpu, queryBase, page, 5, 0));
+        std::array<uint32_t, 2> stub{svc, 0xd65f03c0};
+        t.transfer(weakLockPc, stub, true);
+        nl_dyn_count_imports(cpu, counted);
+#ifdef NL_COUNTED_TRACES
+        TraceRequest request{weakLockPc, 0, 0};
+        PrimeStats   prime{};
+        check(!nl_dyn_prime(cpu, &request, 1, &prime) && prime.compiled == 1);
+#endif
+        auto* peer = nl_dyn_peer(cpu);
+        check(peer && !nl_dyn_map(cpu, data, page, 3, 0));
+        auto promote = [&](Addr addr, int event, Addr result) {
+            t.state.pc    = weakLockPc;
+            t.state.x[0]  = addr;
+            t.state.x[30] = code + 12;
+            check(t.run() == event && t.state.x[0] == result && t.state.x[30] == code + 12);
+            if (event == 1) check(t.state.pc == weakLockPc + 4);
+        };
+        Addr count{};
+        auto verify = [&](Addr expected) {
+            t.transfer(data + 8, count, false);
+            check(count == expected);
+        };
+        // Same address with no binding must remain a regular SVC.
+        slots.back().op = guest::Operation::fallback;
+        promote(data, 1, data);
+        verify(0);
+        slots.back().op = guest::Operation::ndk_weak_lock;
+        promote(data, 2, data); // zero represents one live owner
+        verify(1);
+        check(slots.back().calls == unsigned(counted));
+        promote(data + 1, 1, data + 1);
+        promote(0, 1, 0);
+        promote(data + page - 8, 1, data + page - 8);
+        promote(UINT64_MAX - 7, 1, UINT64_MAX - 7);
+        verify(1);
+        for (Addr before : {Addr(INT64_MAX), UINT64_MAX - 1, UINT64_MAX}) {
+            t.transfer(data + 8, before, true);
+            if (before == UINT64_MAX) promote(data, 2, 0);
+            else promote(data, 1, data);
+            verify(before);
+        }
+        // A promotion followed by restoring the old bits must break ST(L)XR.
+        count = 3;
+        t.transfer(data + 8, count, true);
+        State bg{};
+        bg.pc           = code;
+        bg.x[1]         = data + 8;
+        bg.x[7]         = 99;
+        bg.x[9]         = code + 8;
+        uint64_t budget = 2;
+        check(!nl_dyn_run(peer, &bg, &budget, true) && !budget && bg.pc == code + 8);
+        promote(data, 2, data);
+        verify(4);
+        count = 3;
+        t.transfer(data + 8, count, true);
+        budget = 100;
+        check(nl_dyn_run(peer, &bg, &budget, false) == 2 && bg.x[6] == 1);
+        verify(3);
+
+        // Race promotion against the last release. The decremented count
+        // and the peer's observed old count must agree with the return value.
+        // LDAXR X2,[X1]; SUB X3,X2,#1; STLXR W5,X3,[X1]; CBNZ W5,retry; BR X9.
+        std::array<uint32_t, 5> release{0xc85ffc22, 0xd1000443, 0xc805fc23, 0x35ffffa5, 0xd61f0120};
+        t.transfer(code + 32, release, true);
+        apk::GuestWorker worker(peer);
+        using Clock = std::chrono::steady_clock;
+        Clock::duration overlap{};
+        for (unsigned i = 0; i < 256; ++i) {
+            count = 0;
+            t.transfer(data + 8, count, true);
+            bg.pc         = code + 32;
+            bg.x[9]       = code + 12;
+            t.state.pc    = weakLockPc;
+            t.state.x[0]  = data;
+            t.state.x[30] = code + 12;
+            budget        = 10000;
+            worker.start(bg, budget, true);
+            auto start = Clock::now();
+            int  event = t.run();
+            check(worker.finish(budget, start, Clock::now(), overlap) == 2);
+            if (event == 1) {
+                // Contention may defer without writing. A retry after the
+                // release must see an expired object.
+                check(t.state.x[0] == data && !bg.x[2]);
+                promote(data, 2, 0);
+            } else check(event == 2);
+            check(bg.x[2] <= 1 && t.state.x[0] == (bg.x[2] ? data : 0));
+            verify(bg.x[2] ? 0 : UINT64_MAX);
+        }
+        count = 3;
+        t.transfer(data + 8, count, true);
+        check(!nl_dyn_map(cpu, data, page, 1, 2));
+        promote(data, 1, data);
+        verify(3);
+    }
+
+    void ndkReaders() {
+        using Reader = apk::NdkReaders;
+        Test  t{svc, stop};
+        auto* cpu = t.cpu.get();
+        check(!nl_dyn_map(cpu, data, page, 3, 0));
+        t.slots[0].reserved = 1;
+        nl_dyn_set_fast_call(cpu, cpu, [](void* raw, uint32_t, const Addr* x, Addr* out) noexcept {
+            if (!Reader::adjust(static_cast<Cpu*>(raw), x[0], x[1] != 0)) return FastResult::defer;
+            *out = 0;
+            return FastResult::handled;
+        });
+        auto test = [&](uint32_t before, bool release, bool handled, uint32_t expected) {
+            t.transfer(data + Reader::stateOffset, before, true);
+            t.state.pc   = code;
+            t.state.x[0] = data;
+            t.state.x[1] = release;
+            check(t.run() == (handled ? 2 : 1) && t.state.x[0] == (handled ? 0 : data));
+            uint32_t after{};
+            t.transfer(data + Reader::stateOffset, after, false);
+            check(after == expected);
+        };
+        test(0, false, true, 1);
+        test(2, true, true, 1);
+        test(0, true, false, 0);
+        test(Reader::maxReaders - 1, false, true, Reader::maxReaders);
+        for (uint32_t v : {Reader::maxReaders, 0x80000000u, 0x80000001u}) {
+            test(v, true, false, v);
+            test(v, false, false, v);
+        }
+        check(!nl_dyn_map(cpu, data, page, 1, 2));
+        test(1, false, false, 1);
+    }
     void pairedCallbacks() {
         Test  t{svc, 0xd65f03c0, stop};
         auto* root = t.cpu.get();
@@ -487,6 +831,305 @@ namespace {
             check(t.slots[0].calls == expectedCalls);
         }
     }
+    void hotspotBudget() {
+        Test          t{0xf1000400, 0x54ffffe1, stop}; // subs; b.ne; svc #1
+        apk::Hotspots profile;
+        t.state.x[0]    = 500000;
+        uint64_t budget = 1100000;
+        check(profile.run(t.cpu.get(), t.state, budget, true) == 2);
+        check(budget == 99999 && !t.state.x[0] && !profile.dropped && profile.pcs.size() > 16);
+        for (auto pc : profile.pcs) check(pc == code);
+        Test trap{svc, stop};
+        budget = 1000;
+        check(profile.run(trap.cpu.get(), trap.state, budget, true) == 1 && budget == 999 && trap.state.pc == code + 4);
+        check(profile.run(trap.cpu.get(), trap.state, budget, false) == 2 && budget == 998);
+    }
+
+    void atomicAddMatcher() {
+        // mov x16,x0; ldaxr x0,[x1]; add x17,x0,x16; stlxr w15,x17,[x1]; cbnz w15,-12
+        std::array<std::optional<uint32_t>, 5> words{0xaa0003f0, 0xc85ffc20, 0x8b100011, 0xc80ffc31, 0x35ffffaf};
+        auto                                   op = AtomicAdd::match(words, 5);
+        check(op && op->wide && op->saveAddend && op->oldValue == 0 && op->address == 1 && op->status == 15);
+        auto retry = AtomicAdd::match(std::span(words).subspan(1), 4);
+        check(retry && !retry->saveAddend && retry->sum == 17 && retry->addend == 16);
+        check(!AtomicAdd::match(words, 4) && !AtomicAdd::match(words, 6));
+        for (size_t i = 0; i < words.size(); ++i) {
+            auto missing = words;
+            missing[i].reset();
+            check(!AtomicAdd::match(missing, 5));
+        }
+        for (auto [index, bits] : {std::pair{0, 1u}, {1, 31u}, {2, 1u << 10}, {3, 1u << 5}, {4, 1u << 5}, {4, 1u}}) {
+            auto changed     = words;
+            *changed[index] ^= bits;
+            check(!AtomicAdd::match(changed, 5));
+        }
+        words[2] = 0x8b100001; // The sum clobbers the base before the store.
+        words[3] = 0xc80ffc21;
+        check(!AtomicAdd::match(words, 5));
+    }
+
+    void atomicAdd(bool wide) {
+        // Exercise both ordering variants, carry out of W/X, the hot block's
+        // exit budget and the checked fallback at the same translated PC.
+        Test t{
+            wide ? 0xaa0003f0u : 0x2a0003f0u,
+            wide ? 0xc85ffc20u : 0x885f7c20u,
+            wide ? 0x8b100011u : 0x0b100011u,
+            wide ? 0xc80ffc31u : 0x880f7c31u,
+            0x35ffffaf,
+            stop
+        };
+        const Addr high = data + (1ull << 35);
+        auto*      cpu  = t.cpu.get();
+        check(!nl_dyn_map(cpu, data, page, 3, 0) && !nl_dyn_map(cpu, high, page, 3, 0));
+        auto run = [&](Addr address) {
+            Addr value = 0x76543210fffffffeull;
+            t.transfer(address, value, true);
+            t.state.pc     = code;
+            t.state.pstate = 0x60000000;
+            auto& x        = t.state.x;
+            x[0]           = 0x89abcdef00000005ull;
+            x[1]           = address;
+            x[15] = x[16] = x[17] = UINT64_MAX;
+            const Addr mask       = wide ? UINT64_MAX : UINT32_MAX;
+            const auto delta      = x[0] & mask;
+            const auto sum        = (value + delta) & mask;
+            uint64_t   budget     = 5;
+            check(nl_dyn_run(cpu, &t.state, &budget, true) == 0 && !budget && t.state.pc == code + 20);
+            check(x[0] == (value & mask) && x[1] == address && !x[15] && x[16] == delta && x[17] == sum);
+            check(t.state.pstate == 0x60000000);
+            Addr out{};
+            t.transfer(address, out, false);
+            check(out == ((value & ~mask) | sum));
+        };
+        std::array<uint64_t, 4> counters{};
+        auto                    limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; counters[3] < 32; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < limit);
+            run(data);
+            nl_dyn_counters(cpu, counters.data());
+        }
+        run(high);
+        check(!nl_dyn_map(cpu, data, page, 1, 2));
+        t.state.pc   = code;
+        t.state.x[1] = data;
+        check(t.run() < 0 && t.state.pc == code + 12);
+    }
+
+    void threadQueries() {
+        constexpr Addr             end = queryBase + 8 * queryNames.size();
+        std::array<guest::Slot, 4> slots{};
+        for (unsigned i = 0; i < slots.size(); ++i) slots[i].reserved = i + 1;
+        guest::Bridge                                   bridge{queryBase, slots.size(), slots.data(), nullptr, nullptr};
+        std::unique_ptr<Cpu, decltype(&nl_dyn_destroy)> owner(nl_dyn_create(&bridge, end, nullptr), nl_dyn_destroy);
+        auto*                                           cpu = owner.get();
+        check(cpu && !nl_dyn_map(cpu, queryBase, page, 5, 0));
+        constexpr uint32_t ret = 0xd65f03c0;
+        uint32_t           stubs[]{svc, ret, svc, ret, svc, ret, svc, ret, stop};
+        check(!nl_dyn_copy(cpu, queryBase, stubs, sizeof stubs, true));
+        auto* peer = nl_dyn_peer(cpu);
+        check(peer != nullptr);
+        uint64_t callbacks = 0;
+        auto     fallback  = [](void* context, uint32_t, const Addr*, Addr* out) noexcept {
+            ++*static_cast<uint64_t*>(context);
+            *out = 0xfeed;
+            return FastResult::handled;
+        };
+        nl_dyn_set_fast_call(cpu, &callbacks, fallback);
+        nl_dyn_set_fast_call(peer, &callbacks, fallback);
+        nl_dyn_count_imports(cpu, false);
+        State         first{}, second{};
+        ThreadQueries a{7, 0x42000}, b{19, 0x53000};
+        a.local.back() = 0xabc;
+        b.local.back() = 0xdef;
+        auto run       = [&](Cpu* lane, State& regs, unsigned index, Addr key = 63) {
+            regs.pc         = queryBase + 8 * index;
+            regs.x[0]       = key;
+            regs.x[30]      = end;
+            regs.tls        = 0x12345678;
+            uint64_t budget = 50;
+            check(nl_dyn_run(lane, &regs, &budget, true) == 2 && budget == 47 && regs.tls == 0x12345678);
+            return regs.x[0];
+        };
+        nl_dyn_bind_queries(cpu, &first, &a);
+        nl_dyn_bind_queries(peer, &second, &b);
+#ifdef NL_COUNTED_TRACES
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (unsigned slot = 0; slot < 4; ++slot) {
+            // The sentinel callback proves the optimized path actually ran.
+            while (run(cpu, first, slot) == 0xfeed) check(std::chrono::steady_clock::now() < until);
+            check(run(cpu, first, slot) == (slot == 1 ? a.local.back() : slot == 3 ? a.error : a.id));
+            check(run(peer, second, slot) == (slot == 1 ? b.local.back() : slot == 3 ? b.error : b.id));
+        }
+        a.local.back() = 0;
+        check(run(cpu, first, 1) == 0);
+        nl_dyn_bind_queries(cpu, &second, &b);
+        check(run(cpu, second, 1) == b.local.back());
+        check(run(cpu, first, 0) == 0xfeed); // stale binding for a different State
+#endif
+        check(run(peer, second, 1, 64) == 0xfeed && run(peer, second, 1, UINT64_MAX) == 0xfeed);
+        nl_dyn_bind_queries(peer, nullptr, nullptr);
+        check(run(peer, second, 0) == 0xfeed);
+        nl_dyn_bind_queries(cpu, &first, &a);
+        nl_dyn_count_imports(cpu, true);
+        check(run(cpu, first, 0) == 0xfeed && slots[0].calls == 1);
+    }
+
+    void atomicCasMatcher() {
+        std::array<std::optional<uint32_t>, 6>
+             words{0xaa0003f0, 0xc85ffc40, 0xeb10001f, 0x54000061, 0xc811fc41, 0x35ffff91};
+        auto op = AtomicCas::match(words, 4);
+        check(
+            op && op->wide && op->saveExpected && op->address == 2 && op->expected == 16 && op->desired == 1
+            && op->observed == 0 && op->status == 17
+        );
+        auto retry = AtomicCas::match(std::span(words).subspan(1), 3);
+        check(retry && !retry->saveExpected);
+        check(!AtomicCas::match(words, 3) && !AtomicCas::match(words, 5));
+        check(!AtomicCas::match(std::span(words).first(5), 4));
+        for (size_t i = 0; i < words.size(); ++i) {
+            auto altered = words;
+            altered[i].reset();
+            check(!AtomicCas::match(altered, 4));
+            altered      = words;
+            *altered[i] ^= 0x20;
+            check(!AtomicCas::match(altered, 4));
+        }
+        words[4] = 0xc811fc42; // desired value aliases the address
+        check(!AtomicCas::match(words, 4));
+        words[4] = 0xc811fc5f; // store zero requires separate handling
+        check(!AtomicCas::match(words, 4));
+    }
+
+    void atomicCas(bool wide) {
+        // mov r16,r0; ld[a]xr r0,[x2]; cmp r0,r16; b.ne done;
+        // st[l]xr w17,r1,[x2]; cbnz w17,retry; done: svc #1
+        Test t{
+            wide ? 0xaa0003f0u : 0x2a0003f0u,
+            wide ? 0xc85ffc40u : 0x885f7c40u,
+            wide ? 0xeb10001fu : 0x6b10001fu,
+            0x54000061,
+            wide ? 0xc811fc41u : 0x88117c41u,
+            0x35ffff91,
+            stop
+        };
+        auto*      cpu  = t.cpu.get();
+        auto*      peer = nl_dyn_peer(cpu);
+        const Addr high = data + (1ull << 35);
+        check(peer && !nl_dyn_map(cpu, data, page, 3, 0) && !nl_dyn_map(cpu, high, page, 3, 0));
+        const Addr mask     = wide ? UINT64_MAX : UINT32_MAX;
+        const Addr original = 0xabcdef1200000005ull, desired = 0x77123456abcd1234ull;
+        auto       prepare = [&](Addr address, bool equal) {
+            auto value = original;
+            t.transfer(address, value, true);
+            t.state.pc     = code;
+            t.state.pstate = 0x90000000;
+            auto& x        = t.state.x;
+            x[0]           = original + !equal;
+            x[1]           = desired;
+            x[2]           = address;
+            x[16] = x[17] = UINT64_MAX;
+        };
+        auto checkMemory = [&](Addr v) {
+            Addr out{};
+            t.transfer(t.state.x[2], out, false);
+            check(out == ((original & ~mask) | (v & mask)));
+        };
+        auto run = [&](Addr addr, bool equal) {
+            prepare(addr, equal);
+            // Leave enough budget to enter the fast path on a comparison
+            // miss. Its fallback executes the four-word prefix and stop SVC.
+            uint64_t   budget = 6;
+            const auto event  = nl_dyn_run(cpu, &t.state, &budget, true);
+            check(event == (equal ? 0 : 2) && budget == (equal ? 0u : 1u) && t.state.pc == code + 24);
+            const auto& x = t.state.x;
+            check(x[0] == (original & mask) && x[16] == ((original + !equal) & mask));
+            check(x[1] == desired && x[2] == addr && x[17] == (equal ? 0 : UINT64_MAX));
+            check(t.state.pstate == (equal ? 0x60000000u : 0x80000000u));
+            checkMemory(equal ? desired : original);
+        };
+        std::array<uint64_t, 4> stats{};
+        auto                    until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (unsigned i = 0; stats[3] < 100; ++i) {
+            if (i % 1024 == 0) check(std::chrono::steady_clock::now() < until);
+            run(data, i % 2 == 0);
+            nl_dyn_counters(cpu, stats.data());
+        }
+        run(data, true);
+        run(data, false);
+        run(high, true);
+
+        // A scheduling boundary after CMP/B.NE must not commit the store.
+        // A second lane storing even the same value breaks this reservation.
+        prepare(data, true);
+        uint64_t budget = 4;
+        check(!nl_dyn_run(cpu, &t.state, &budget, true) && !budget && t.state.pc == code + 16);
+        checkMemory(original);
+        State other = t.state;
+        other.pc    = code;
+        other.x[1]  = original;
+        budget      = 6;
+        check(!nl_dyn_run(peer, &other, &budget, true) && !budget && !other.x[17]);
+        budget = 2;
+        check(!nl_dyn_run(cpu, &t.state, &budget, false) && t.state.pc == code + 4 && t.state.x[17] == 1);
+        checkMemory(original);
+
+        // The same hot PC must use the checked store after permission changes.
+        prepare(data, true);
+        check(!nl_dyn_map(cpu, data, page, 1, 2));
+        check(t.run() < 0 && t.state.pc == code + 16);
+        checkMemory(original);
+        check(!nl_dyn_map(cpu, data, page, 3, 2));
+
+        // Only change the two-word continuation beyond the original block.
+        // The cached prefix must depend on the store's source register.
+        uint32_t replacement = wide ? 0xc811fc43u : 0x88117c43u;
+        t.transfer(code + 16, replacement, true);
+        prepare(data, true);
+        t.state.x[3] = 42;
+        auto event   = t.run();
+        if (event == 3) event = t.run();
+        check(event == 2);
+        checkMemory(42);
+    }
+
+    void atomicReservation() {
+        // Worker: LDAXR X5,[X1]; BR X9; STLXR W6,X7,[X1].
+        // Owner: a hot atomic add with a zero addend. A value-only CAS
+        // would incorrectly let the worker store after this intervening write.
+        Test  t{0xc85ffc22, 0x8b040043, 0xc805fc23, 0x35ffffa5, 0x14000004, 0xc85ffc25, 0xd61f0120, 0xc806fc27, stop};
+        auto* cpu  = t.cpu.get();
+        auto* peer = nl_dyn_peer(cpu);
+        check(peer && !nl_dyn_map(cpu, data, page, 3, 0));
+        std::array<uint64_t, 4> counters{};
+        auto                    until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        t.state.x[1]                  = data;
+        while (counters[3] < 128) {
+            check(std::chrono::steady_clock::now() < until);
+            t.state.pc = code;
+            check(t.run() == 2 && !t.state.x[5]);
+            nl_dyn_counters(cpu, counters.data());
+        }
+        for (bool interfere : {true, false}) {
+            State bg{};
+            bg.pc           = code + 20;
+            bg.x[1]         = data;
+            bg.x[7]         = 99;
+            bg.x[9]         = code + 28;
+            uint64_t budget = 2;
+            check(nl_dyn_run(peer, &bg, &budget, true) == 0 && !budget && bg.pc == code + 28);
+            if (interfere) {
+                t.state.pc = code;
+                check(t.run() == 2 && !t.state.x[5]);
+            }
+            budget = 100;
+            check(nl_dyn_run(peer, &bg, &budget, false) == 2 && bg.x[6] == unsigned(interfere));
+            Addr out{};
+            t.transfer(data, out, false);
+            check(out == (interfere ? 0u : 99u));
+        }
+    }
+
     void exclusiveFallbacks() {
         // Warm the same LDAXR/STLXR pair before switching to a high address
         // with identical low bits, then revoke write permission on the low page.
@@ -571,59 +1214,140 @@ namespace {
         state.x[0] = 1;
         check(nl_dyn_run(cpu, &state, &budget, true) == 2 && state.x[0] == 0);
     }
-    void pairedExecution() {
+    void parallelExecution(unsigned lanes) {
         // ldaxr x2,[x1]; add x2,x2,#1; stlxr w3,x2,[x1]; cbnz w3,retry
         // subs x0,x0,#1; b.ne retry; mrs x4,tpidr_el0; svc #1
         Test  t{0xc85ffc22, 0x91000442, 0xc803fc22, 0x35ffffa3, 0xf1000400, 0x54ffff61, 0xd53bd044, stop};
         auto* root = t.cpu.get();
-        auto* peer = nl_dyn_peer(root);
-        check(peer && peer == nl_dyn_peer(root) && !nl_dyn_peer(peer));
+        check(!nl_dyn_peer_at(root, 0) && !nl_dyn_peer_at(root, 2) && !nl_dyn_peer_at(root, maxLanes));
+        std::array<Cpu*, maxLanes>                            cpus{root, nl_dyn_peer(root)};
+        std::array<std::optional<apk::GuestWorker>, maxLanes> workers;
+        check(cpus[1] && cpus[1] == nl_dyn_peer_at(root, 1));
+        for (unsigned i = 1; i < lanes; ++i) {
+            cpus[i] = nl_dyn_peer_at(root, i);
+            check(cpus[i] && cpus[i] != cpus[i - 1] && cpus[i] == nl_dyn_peer_at(root, i));
+            check(!nl_dyn_peer(cpus[i]) && !nl_dyn_peer_at(cpus[i], 2));
+            workers[i].emplace(cpus[i]);
+        }
         check(!nl_dyn_map(root, data, page, 3, 0));
         nl_dyn_realtime(root);
-        apk::GuestWorker worker(peer);
         using Clock = std::chrono::steady_clock;
         Clock::duration overlap{};
-        State           secondary{};
-        for (unsigned i = 0; i < 32; i++) {
-            constexpr Addr count  = 500;
-            uint64_t       budget = 1000000, secondBudget = budget;
-            t.state.pc    = code;
-            t.state.tls   = 0x1000;
-            t.state.x[0]  = count;
-            t.state.x[1]  = data;
-            secondary     = t.state;
-            secondary.tls = 0x2000;
-            worker.start(secondary, secondBudget, true);
-            auto begin  = Clock::now();
-            int  result = nl_dyn_run(root, &t.state, &budget, true);
-            int  other  = worker.finish(secondBudget, begin, Clock::now(), overlap);
-            check(result == 2 && other == 2);
-            check(t.state.x[4] == 0x1000 && secondary.x[4] == 0x2000);
+        constexpr Addr  count = 500;
+        for (unsigned round = 0; round < 32; ++round) {
+            std::array<State, maxLanes>    states{};
+            std::array<uint64_t, maxLanes> budgets{};
+            std::array<int, maxLanes>      events{};
+            for (unsigned i = 0; i < lanes; ++i) {
+                budgets[i]     = 1000000;
+                states[i].pc   = code;
+                states[i].tls  = (i + 1) * 0x1000;
+                states[i].x[0] = count;
+                states[i].x[1] = data;
+                if (i) workers[i]->start(states[i], budgets[i], true);
+            }
+            auto begin = Clock::now();
+            events[0]  = nl_dyn_run(root, &states[0], &budgets[0], true);
+            for (unsigned i = 1; i < lanes; ++i)
+                events[i] = workers[i]->finish(budgets[i], begin, Clock::now(), overlap);
+            for (unsigned i = 0; i < lanes; ++i) check(events[i] == 2 && states[i].x[4] == (i + 1) * 0x1000);
             Addr total{};
             t.transfer(data, total, false);
-            check(total == 2 * count * (i + 1));
+            check(total == lanes * count * (round + 1));
         }
-        // A mapping removed by the owning lane must not survive in either TLB.
+        // Remapping and rewriting translated code must reach every lane.
         check(!nl_dyn_map(root, data, page, 0, 1));
         check(!nl_dyn_map(root, data, page, 3, 0));
-        Addr v = 11;
-        check(!nl_dyn_copy(peer, data, &v, sizeof v, false) && v == 0);
-        std::array<uint64_t, 4> totals{}, other{};
+        std::array<uint64_t, 4> totals{};
         nl_dyn_counters(root, totals.data());
-        nl_dyn_counters(peer, other.data());
-        check(other[0] >= 32 * 500 * 6 && totals[0] >= other[0] + 32 * 500 * 6);
-        // Replace hot guest instructions after both lanes are idle.
+        uint64_t secondary = 0;
+        for (unsigned i = 1; i < lanes; ++i) {
+            Addr v = 11;
+            check(!nl_dyn_copy(cpus[i], data, &v, sizeof v, false) && v == 0);
+            std::array<uint64_t, 4> other{};
+            nl_dyn_counters(cpus[i], other.data());
+            check(other[0] >= 32 * count * 6);
+            secondary += other[0];
+        }
+        check(totals[0] >= secondary + 32 * count * 6);
         uint32_t mov = 0xd2800544; // mov x4,#42
         t.transfer(code + 24, mov, true);
-        for (auto* lane : {root, peer}) {
+        for (unsigned i = 0; i < lanes; ++i) {
             State state{};
             state.pc        = code + 24;
             uint64_t budget = 1000;
-            int      event  = nl_dyn_run(lane, &state, &budget, true);
-            if (event == 3) event = nl_dyn_run(lane, &state, &budget, false);
+            int      event  = nl_dyn_run(cpus[i], &state, &budget, true);
+            if (event == 3) event = nl_dyn_run(cpus[i], &state, &budget, false);
             check(event == 2 && state.x[4] == 42);
         }
     }
+    void indirectBudget(bool prime) {
+        // BLR X2; ADD X0,X0,#1; BR X3; ADD X0,X0,#2; RET;
+        // RET X4; ADD X0,X0,#4; BR X3; SVC #1
+        Test  t{0xd63f0040, 0x91000400, 0xd61f0060, 0x91000800, 0xd65f03c0,
+                0xd65f0080, 0x91001000, 0xd61f0060, stop};
+        auto* cpu = t.cpu.get();
+#ifdef NL_COUNTED_TRACES
+        if (prime) {
+            std::vector<TraceRequest> requests;
+            for (uint32_t fp : {0u, 0x07c80000u})
+                for (unsigned offset : {0u, 4u, 12u, 20u, 24u, 32u}) requests.push_back({code + offset, fp});
+            PrimeStats stats{};
+            check(!nl_dyn_prime(cpu, requests.data(), requests.size(), &stats) && stats.compiled == requests.size());
+        }
+#else
+        (void)prime;
+#endif
+        auto* peer = nl_dyn_peer(cpu);
+        check(peer != nullptr);
+        auto run = [&](Cpu* lane, uint64_t ticks, int expected, Addr pc, Addr value) {
+            auto budget = ticks;
+            int  event  = nl_dyn_run(lane, &t.state, &budget, false);
+            if (event == 3) event = nl_dyn_run(lane, &t.state, &budget, false);
+            check(event == expected && !budget && t.state.pc == pc && t.state.x[0] == value);
+        };
+        for (auto* lane : {cpu, peer}) {
+            for (uint32_t fp : {0u, 0x07c80000u}) {
+                t.state       = {};
+                t.state.pc    = code;
+                t.state.fpcr  = fp;
+                t.state.x[2]  = code + 12;
+                t.state.x[3]  = code + 32;
+                t.state.x[4]  = (code + 24) | (0xabull << 56);
+                // Stop exactly on each edge. Neither the RSB nor a private
+                // dispatch hit may execute the next block on an empty slice.
+                run(lane, 1, 0, code + 12, 0);
+                check(t.state.x[30] == code + 4);
+                run(lane, 2, 0, code + 4, 2);
+                run(lane, 2, 0, code + 32, 3);
+                run(lane, 1, 2, code + 32, 3);
+                t.state.pc = code;
+                run(lane, 6, 2, code + 32, 6);
+                // Return to a tagged PC other than the predicted X30.
+                t.state.pc   = code;
+                t.state.x[2] = code + 20;
+                run(lane, 5, 2, code + 32, 10);
+                // Alternate targets at one unpredicted RET site. A private
+                // hint must not hide a target change, even with the same tag.
+                for (unsigned i = 0; i < 4; ++i) {
+                    t.state.pc   = code + 20;
+                    t.state.x[4] = (code + (i % 2 ? 24 : 32)) | (0xabull << 56);
+                    run(lane, i % 2 ? 4 : 2, 2, code + 32, 10 + 4 * ((i + 1) / 2));
+                }
+                check(t.state.fpcr == fp);
+            }
+        }
+        // The saved return cell belongs to an earlier code generation.
+        t.state      = {};
+        t.state.pc   = code;
+        t.state.x[2] = code + 12;
+        t.state.x[3] = code + 32;
+        run(cpu, 1, 0, code + 12, 0);
+        uint32_t add = 0x91002000; // ADD X0,X0,#8
+        t.transfer(code + 4, add, true);
+        run(cpu, 5, 2, code + 32, 10);
+    }
+
     void frames() {
         using namespace std::chrono_literals;
         apk::GameplayMeter live(2);
@@ -655,14 +1379,33 @@ namespace {
 } // namespace
 int main() {
     try {
+        guest::Bridge empty{};
+        for (unsigned n : {0u, 5u}) check(!nl_dyn_create_with_workers(&empty, code, nullptr, n));
+        hotspotBudget();
+        threadQueries();
+        indirectBudget(false);
+        indirectBudget(true);
+        atomicCasMatcher();
+        atomicCas(false);
+        atomicCas(true);
+        atomicAddMatcher();
+        atomicAdd(false);
+        atomicAdd(true);
+        atomicReservation();
         exclusiveFallbacks();
-        pairedExecution();
+        parallelExecution(2);
+        parallelExecution(3);
         corePools();
         boundedRendezvous();
         pairedCallbacks();
         frames();
         gameClock();
         mutexes();
+        pairedRelock();
+        fastMutexes();
+        ndkWeakLock(true);
+        ndkWeakLock(false);
+        ndkReaders();
         loopBudget(0x54ffffe1, 8); // b.ne
         loopBudget(0xb5ffffe0, 8); // cbnz x0
         loopBudget(0x3707ffe0, 2); // tbnz w0,#0
@@ -670,13 +1413,23 @@ int main() {
         transfers();
         callback();
         pageAccess();
+        scalarWidths();
         remap();
         nativeFloats();
+        parallelImports();
         guardChain();
         directContinuation();
         guardedCall();
         lastFlagWriter();
         guardedUnsupported();
+        trainDirection(false);
+        trainDirection(true);
+#ifdef NL_COUNTED_TRACES
+        primeBatch();
+        branchBudget(0xb4000060, true);
+        branchBudget(0x36000060, true);
+        branchBudget(0x54000060, true);
+#endif
         branchBudget(0xb4000060); // cbz x0,+12
         branchBudget(0x36000060); // tbz w0,#0,+12
         branchBudget(0x54000060); // b.eq +12

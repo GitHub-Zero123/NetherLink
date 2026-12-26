@@ -35,8 +35,9 @@ namespace apk {
         void                                scalar(Scalar op, const uint64_t* args);
         FrameMeter                          meter;
         bool                                measuring = false;
-        std::chrono::steady_clock::duration cpuTime{}, overlapTime{};
-        uint64_t                            pairedRuns{}, workerInsns{};
+        std::chrono::steady_clock::duration cpuTime{}, overlapTime{}, joinTime{};
+        uint64_t                            pairedRuns{}, workerInsns{}, pairedRelocks{};
+        uint64_t                            tripleRuns{}, thirdInsns{};
         bool                                capture;
         std::array<uint64_t, 4>             firstCounters{}, measuredCounters{};
         uint64_t                            firstRuns{}, measuredRuns{}, firstGuestNs{}, measuredGuestNs{};

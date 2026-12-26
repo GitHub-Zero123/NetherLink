@@ -2,7 +2,10 @@
 #include "apk.hpp"
 #include "game_clock.hpp"
 #include "guest_mutex.hpp"
+#include "ndk_mutex.hpp"
 #include "guest_worker.hpp"
+#include "hotspots.hpp"
+#include "trace_profile.hpp"
 #include <mutex>
 #include "storage.hpp"
 #include "input.hpp"
@@ -31,6 +34,11 @@ namespace apk {
     };
 
     class Host {
+        static string imageDigest(View data);
+        void          prepareTraces();
+        NdkReaders    readers;
+        Addr          guestWeakLock{};
+        const bool    nativeWeakLock;
         struct Sort {
             Addr base, count, size, fn, lr, index = 1, lo = 0, hi = 1;
         };
@@ -42,43 +50,64 @@ namespace apk {
             std::optional<PhdrWalk> walk;
             nldyn::State            state{};
             enum Wait { ready, parked, condition, mutex, sleeping, finished, ui, io, semaphore } wait = ready;
-            Addr                 key{}, relock{}, error{}, deadline{}, tm{};
+            Addr                 key{}, relock{}, deadline{}, tm{};
             std::optional<Sort>  sort;
             std::array<Addr, 3>  poll{};
             std::vector<Addr>    returns;
-            std::array<Addr, 64> local{};
+            nldyn::ThreadQueries queries{};
             std::map<Addr, Addr> extra;
             bool                 canPair() const { return wait == ready && !relock; }
             Addr                 specific(Addr index) const {
-                if (index < local.size()) return local[index];
+                if (index < queries.local.size()) return queries.local[index];
                 auto i = extra.find(index);
                 return i == extra.end() ? 0 : i->second;
             }
             void setSpecific(Addr index, Addr value) {
-                if (index < local.size()) local[index] = value;
+                if (index < queries.local.size()) queries.local[index] = value;
                 else if (value) extra[index] = value;
                 else extra.erase(index);
             }
         };
-        bool                         dualRequested{};
+        const unsigned laneLimit;
+        struct Lane {
+            Host&       host;
+            GuestWorker executor;
+            size_t      tid{};
+            Lane(Host& owner, nldyn::Cpu* cpu, const PerformancePool& pool) : host(owner), executor(cpu, pool) {}
+        };
+        struct Slice {
+            size_t   tid{};
+            uint64_t budget{};
+            int      event{};
+        };
         std::mutex                   callbackMutex, heapMutex;
         std::unique_lock<std::mutex> lockWhilePaired(std::mutex& mutex);
-        size_t                       pairedThread{};
-        void                         enableWorker();
+        int                          runPrimary(nldyn::State& regs, uint64_t& budget, bool switched) noexcept;
+        void                         enableWorkers();
         void                         dispatchTrap();
-        size_t                       partner() const;
-        int                          runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched);
-        nldyn::Cpu* activeCpu() const { return pairedThread && worker->executingHere() ? worker->cpu : cpu.get(); }
+        bool                         parallelGameplay() const;
+        bool                         resumeForPair(size_t id);
+        size_t                       partner(bool allowRelock);
+        size_t                       backgroundPartner(size_t skip, bool allowRelock);
+        void                         completeSlice(Lane& lane, Slice& slice);
+        int                          runParallel(uint64_t& budget, Slice& second, Slice& third, bool switched);
+        nldyn::Cpu*                  activeCpu() const {
+            if (worker && worker->tid) {
+                if (worker->executor.executingHere()) return worker->executor.cpu;
+                if (extra && extra->tid && extra->executor.executingHere()) return extra->executor.cpu;
+            }
+            return cpu.get();
+        }
         static nldyn::FastResult workerImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         nldyn::FastResult        invokeFast(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
-        nldyn::FastResult        invokeShared(size_t, uint32_t, const uint64_t*, uint64_t*) noexcept;
+        nldyn::FastResult        invokeShared(uint32_t, const uint64_t*, uint64_t*) noexcept;
         uint64_t                 runs{};
         std::exception_ptr       fastError;
         static nldyn::FastResult fastImport(void*, uint32_t, const uint64_t*, uint64_t*) noexcept;
         std::vector<guest::Slot> slots;
         guest::Bridge            bridge;
         std::unique_ptr<nldyn::Cpu, decltype(&nldyn::nl_dyn_destroy)> cpu;
-        std::optional<GuestWorker>       worker; // joined before its borrowed CPU is destroyed
+        std::optional<Lane>              worker, extra; // joined before their borrowed CPUs are destroyed
         Symbols                          trapsByName, classes;
         std::deque<string>               names;
         std::map<Addr, string>           objects, strings;
@@ -192,10 +221,19 @@ namespace apk {
         void              run();
 
     public:
-        explicit Host(Source& source, const wchar_t* cache = nullptr, bool parallel = false);
+        explicit Host(
+            Source& source, const wchar_t* cache = nullptr, unsigned lanes = 1, unsigned workers = 1,
+            bool weakLock = false
+        );
         Host(const Host&)                                                         = delete;
         Host&                                              operator=(const Host&) = delete;
+        std::unique_ptr<Hotspots>                          hotspots;
+        std::unique_ptr<PgoSession>                        pgo;
+        void                                               saveTraining();
+        void                                               reportHotspots() const;
         PerformancePool                                    performancePool;
+        bool                                               pairRelock{};
+        std::chrono::steady_clock::time_point              launchTime = std::chrono::steady_clock::now();
         Source&                                            source;
         Symbols                                            dataSymbols;
         std::map<std::tuple<string, string, string>, Addr> natives;
@@ -223,10 +261,16 @@ namespace apk {
         Addr    trap(const string& name);
         Addr    call(Addr address, std::initializer_list<Addr> args = {}, std::initializer_list<float> floats = {});
         void    registerImage(const string& name, Addr base, View bytes);
-        Symbols load(const string& name);
+        Symbols load(const string& name, bool nativeReaders = false);
         bool    isProbe() const { return probing; }
-        void    engine(bool initActivity, Graphics* gl = nullptr, unsigned target = 0, string goal = "");
-        void    render();
+        void    engine(
+            bool      initActivity,
+            Graphics* gl            = nullptr,
+            unsigned  target        = 0,
+            string    goal          = "",
+            bool      nativeReaders = false
+        );
+        void                    render();
         std::array<uint64_t, 6> stats();
     };
 } // namespace apk

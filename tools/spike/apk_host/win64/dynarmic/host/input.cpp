@@ -38,7 +38,7 @@ namespace apk {
     void Host::setGameplay(bool active) {
         if (active && editor.visible) editing(false);
         if (controls.inGame == active) return;
-        controls.inGame = active;
+        controls.gameplay(active);
         if (graphics && graphics->nativeWindow()) graphics->nativeWindow()->gameplay(active);
     }
 
@@ -155,6 +155,7 @@ namespace apk {
         if (event.kind == Input::key) {
             if (event.down && !controls.keys.emplace(event.code, GameInput::Press{event.scan, controls.when}).second)
                 return;
+            if (event.down) controls.beginKey(event.code, graphics->swaps);
             auto it = controls.keys.find(event.code);
             if (it == controls.keys.end()) return;
             controls.downTime = it->second.time;

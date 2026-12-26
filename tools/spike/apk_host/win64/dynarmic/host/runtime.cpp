@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread>
 #include <format>
+#include <iostream>
 
 namespace apk {
     namespace {
@@ -20,6 +21,13 @@ namespace apk {
             {"strlen", Operation::length},
             {"strcmp", Operation::strings},
             {"strncmp", Operation::prefix},
+            {"strcpy", Operation::string_copy},
+            {"strncpy", Operation::padded_copy},
+            {"strrchr", Operation::last_char},
+            {"atof", Operation::parse_double},
+            {"fmod", Operation::remainder_double},
+            {"expf", Operation::exp_float},
+            {"exp2f", Operation::exp2_float},
             {"__strlen_chk", Operation::checked_length},
             {"__memcpy_chk", Operation::checked_copy},
             {"__memmove_chk", Operation::checked_copy},
@@ -44,6 +52,7 @@ namespace apk {
             tryLock,
             ndkTryLock,
             duplicateString,
+            alignedAllocation,
             semWait,
             semPost,
             getEnv,
@@ -63,6 +72,8 @@ namespace apk {
             caret,
             timeSeconds,
             findChar,
+            readLock,
+            readUnlock,
         };
         const std::unordered_map<string, Native> nativeImports{
             {"gettid", Native::self},
@@ -72,6 +83,7 @@ namespace apk {
             {"pthread_mutex_unlock", Native::unlock},
             {"pthread_mutex_trylock", Native::tryLock},
             {"strdup", Native::duplicateString},
+            {"posix_memalign", Native::alignedAllocation},
             {"sem_post", Native::semPost},
             {"vm:6", Native::getEnv},
             {"jni:15", Native::jniZero},
@@ -83,6 +95,8 @@ namespace apk {
             {"sem_wait", Native::semWait},
             {"sem_trywait", Native::semWait},
             {"ndk:try_lock", Native::ndkTryLock},
+            {"ndk:read_lock", Native::readLock},
+            {"ndk:read_unlock", Native::readUnlock},
             {"ndk:steady_clock", Native::steadyClock},
             {"ndk:system_clock", Native::systemClock},
             {"malloc", Native::allocate},
@@ -111,14 +125,16 @@ namespace apk {
             return (std::max<size_t>(size, 1) + step - 1) & ~(step - 1);
         }
     } // namespace
-    Host::Host(Source& apk, const wchar_t* cache, bool parallel)
-    : dualRequested(parallel),
+    Host::Host(Source& apk, const wchar_t* cache, unsigned lanes, unsigned workers, bool weakLock)
+    : nativeWeakLock(weakLock),
+      laneLimit(lanes),
       slots((stop - traps) / 8),
       bridge{traps, slots.size(), slots.data(), nullptr, nullptr},
-      cpu(nldyn::nl_dyn_create(&bridge, stop, cache), nldyn::nl_dyn_destroy),
+      cpu(nldyn::nl_dyn_create_with_workers(&bridge, stop, cache, workers), nldyn::nl_dyn_destroy),
       source(apk),
       caching(cache != nullptr) {
         if (!cpu) throw std::runtime_error("cannot create ARM64 CPU");
+        if (!lanes || lanes > nldyn::maxLanes) throw std::runtime_error("invalid guest lane count");
         // The native host never reads per-import counts. Keeping the slot
         // table read-only avoids bouncing its cache lines between JIT lanes.
         nl_dyn_count_imports(cpu.get(), false);
@@ -130,19 +146,26 @@ namespace apk {
         profiler = alloc(page);
         map(traps, stop - traps + page, 5);
         put<uint32_t>(stop, 0xd4000021);
+        static_assert(traps == nldyn::queryBase);
+        for (size_t i = 0; i < nldyn::queryNames.size(); ++i)
+            if (trap(nldyn::queryNames[i]) != traps + 8 * i)
+                throw std::runtime_error("invalid thread query stub layout");
+        if (nativeWeakLock && trap("ndk:weak_lock") != nldyn::weakLockPc)
+            throw std::runtime_error("invalid weak promotion stub layout");
         threads.emplace_back();
         map(0x1000000, 8 << 20, 3);
-        state().tls         = alloc(page);
-        thread().error      = alloc(4);
-        vm                  = table("vm:", 8);
-        env                 = table("jni:", 233);
-        activity            = object(string(activityClass));
-        assets              = object("android/content/res/AssetManager");
-        config              = object("android/content/res/Configuration");
-        classLoader         = object("java/lang/ClassLoader");
-        window              = alloc(8);
-        auto standard       = alloc(page);
-        dataSymbols["__sF"] = standard;
+        state().tls            = alloc(page);
+        thread().queries.id    = 1;
+        thread().queries.error = alloc(4);
+        vm                     = table("vm:", 8);
+        env                    = table("jni:", 233);
+        activity               = object(string(activityClass));
+        assets                 = object("android/content/res/AssetManager");
+        config                 = object("android/content/res/Configuration");
+        classLoader            = object("java/lang/ClassLoader");
+        window                 = alloc(8);
+        auto standard          = alloc(page);
+        dataSymbols["__sF"]    = standard;
         for (auto [key, p] : std::initializer_list<std::pair<string, Addr>>{
                  {"stdin", standard},
                  {"stdout", standard + 152},
@@ -232,19 +255,54 @@ namespace apk {
         // No EGL context is current on this thread. Dispatch such calls at
         // the rendezvous, never from a secondary CPU callback.
         if (code >= uint32_t(GLScalar::texture)) return nldyn::FastResult::defer;
-        auto& host = *static_cast<Host*>(context);
-        return host.invokeFast(host.pairedThread, code, args, out);
+        auto& lane = *static_cast<Lane*>(context);
+        return lane.host.invokeFast(lane.tid, code, args, out);
     }
-    void Host::enableWorker() {
-        auto lane = nldyn::nl_dyn_peer(cpu.get());
-        if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
-        nldyn::nl_dyn_set_fast_call(lane, this, workerImport);
-        worker.emplace(lane, performancePool);
+    void Host::enableWorkers() {
+        auto attach = [&](unsigned index) {
+            auto* lane = nldyn::nl_dyn_peer_at(cpu.get(), index);
+            if (!lane) throw std::runtime_error(std::string("cannot attach worker: ") + nl_dyn_error(cpu.get()));
+            return lane;
+        };
+        auto* second = attach(1);
+        // Give the occasional third lane the unpartitioned pool before
+        // splitting the persistent foreground/background pair.
+        if (laneLimit == 3) {
+            extra.emplace(*this, attach(2), PerformancePool{});
+            nldyn::nl_dyn_set_fast_call(extra->executor.cpu, &*extra, workerImport);
+        }
+        worker.emplace(*this, second, performancePool);
+        nldyn::nl_dyn_set_fast_call(second, &*worker, workerImport);
     }
     nldyn::FastResult Host::invokeFast(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
-        // Thread IDs, TLS keys, errno slots and clock anchors cannot change
-        // during a paired slice. These reads need no callback serialization.
+        // Mutex operations synchronize per address slot. Thread identity,
+        // TLS keys, errno slots and clock anchors are immutable during Run.
         switch (Native(code)) {
+        case Native::lock:
+        case Native::tryLock:
+        case Native::ndkTryLock:
+        case Native::unlock: {
+            using Result  = GuestMutexes::Result;
+            const auto op = Native(code);
+            // tid is published before either guest runs and cleared only
+            // after all workers finish. Never use a transient busy() here.
+            const auto rc = locks.fast(args[0], unsigned(tid), op == Native::unlock, worker && worker->tid);
+            if (rc == Result::defer || (rc == Result::busy && op == Native::lock)) return nldyn::FastResult::defer;
+            if (op == Native::ndkTryLock) *out = rc == Result::success;
+            else *out = rc == Result::busy ? 16 : 0;
+            break;
+        }
+        case Native::readLock:
+        case Native::readUnlock: {
+            const bool release = Native(code) == Native::readUnlock;
+            const Addr address = args[0];
+            if (!readers.lock || !locks.whileIdle(address, worker && worker->tid, [&]() noexcept {
+                    return NdkReaders::adjust(activeCpu(), address, release);
+                }))
+                return nldyn::FastResult::defer;
+            *out = 0;
+            break;
+        }
         case Native::caret: {
             // Only the read-only GameActivity query can bypass general JNI.
             auto i = ids.find(args[2]);
@@ -265,7 +323,7 @@ namespace apk {
             *out = threads[tid].specific(args[0]);
             break;
         case Native::errLocation:
-            *out = threads[tid].error;
+            *out = threads[tid].queries.error;
             break;
         case Native::steadyClock:
             *out = gameTime.read();
@@ -274,14 +332,15 @@ namespace apk {
             *out = (gameTime.read() + epoch) / 1000;
             break;
         default:
-            return invokeShared(tid, code, args, out);
+            return invokeShared(code, args, out);
         }
         return nldyn::FastResult::handled;
     }
     std::unique_lock<std::mutex> Host::lockWhilePaired(std::mutex& mutex) {
         // Only the foreground submits work. After observing idle (acquire),
         // no new callback can start until it submits the next slice.
-        if (!pairedThread || !worker->busy()) return {};
+        if (!worker || !worker->tid) return {};
+        if (!worker->executor.busy() && (!extra || !extra->executor.busy())) return {};
         std::unique_lock lock(mutex, std::defer_lock);
         for (int i = 0; i < 16; ++i) {
             if (lock.try_lock()) return lock;
@@ -291,7 +350,7 @@ namespace apk {
         return lock;
     }
 
-    nldyn::FastResult Host::invokeShared(size_t tid, uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
+    nldyn::FastResult Host::invokeShared(uint32_t code, const uint64_t* args, uint64_t* out) noexcept {
         using Result    = nldyn::FastResult;
         auto&      host = *this;
         const Addr a    = args[0];
@@ -315,6 +374,7 @@ namespace apk {
             std::unique_lock<std::mutex> lock;
             switch (op) {
             case Native::allocate:
+            case Native::alignedAllocation:
             case Native::duplicateString:
             case Native::release:
                 lock = lockWhilePaired(heapMutex);
@@ -333,16 +393,6 @@ namespace apk {
                 break;
             }
             switch (op) {
-            case Native::lock:
-            case Native::tryLock:
-                if (!locks.acquire(a, unsigned(tid))) {
-                    if (op == Native::lock) return Result::defer;
-                    *out = 16;
-                }
-                break;
-            case Native::ndkTryLock:
-                *out = locks.acquire(a, unsigned(tid)); // libc++ returns bool, not pthread's errno.
-                break;
             case Native::findChar:
             case Native::duplicateString: {
                 // Heap expansion belongs to the scheduler, not the JIT callback.
@@ -383,10 +433,18 @@ namespace apk {
                 --it->second;
                 break;
             }
-            case Native::unlock:
-                host.unlock(a, tid);
-                if (host.yield) return Result::reschedule;
+            case Native::alignedAllocation: {
+                // A stack result and an already mapped heap need no scheduler
+                // handoff. Defer before allocation if either could trigger a remap.
+                const auto alignment = args[1], size = args[2];
+                if (a < 0x1000000 || a > heapBase - sizeof(Addr) || alignment < sizeof(Addr)
+                    || !std::has_single_bit(alignment) || alignment > (1u << 30) || size > imageLimit
+                    || capacity(size) + std::max<Addr>(alignment, 16) > host.end - host.top)
+                    return Result::defer;
+                host.put(a, host.allocate(size, alignment));
+                *out = 0;
                 break;
+            }
             case Native::allocate:
                 // Heap growth maps new pages and must happen outside Run().
                 if (a > imageLimit || capacity(a) + 16 > host.end - host.top) return Result::defer;
@@ -449,7 +507,7 @@ namespace apk {
         return addr;
     }
 
-    void Host::registerImage(const string& name, Addr base, View data) {
+    string Host::imageDigest(View data) {
         unsigned char digest[32];
         if (BCryptHash(
                 BCRYPT_SHA256_ALG_HANDLE,
@@ -462,10 +520,64 @@ namespace apk {
             )
             < 0)
             throw std::runtime_error("cache identity unavailable");
-        string key = std::format("native:{}:{:x}:", name, base);
-        for (auto v : digest) key += std::format("{:02x}", v);
+        string hex;
+        for (auto v : digest) hex += std::format("{:02x}", v);
+        return hex;
+    }
+    void Host::registerImage(const string& name, Addr base, View data) {
+        string key = std::format("native:{}:{:x}:{}", name, base, imageDigest(data));
+        if (pgo) {
+            pgo->profile.images.push_back({base, data.size(), std::move(key)});
+            return;
+        }
         check(nl_dyn_register(cpu.get(), key.c_str(), base, data.size()));
     }
+    void Host::prepareTraces() {
+        auto&  profile = pgo->profile;
+        string manifest;
+        for (const auto& r : profile.images) manifest += r.key + "\n";
+        profile.identity = imageDigest({reinterpret_cast<const uint8_t*>(manifest.data()), manifest.size()});
+        string suffix;
+        if (!pgo->sampler) {
+            if (!profile.load(pgo->file))
+                throw std::runtime_error("PGO profile missing, damaged or for another image; run --pgo train");
+            suffix = (pgo->mode == PgoMode::use ? ":guided:" : ":warm:") + imageDigest(profile.bytes());
+        }
+        // Wait for the full manifest before registering a profile-specific
+        // identity. A different layout must not reuse an ordinary trace.
+        for (const auto& r : profile.images)
+            check(nl_dyn_register(cpu.get(), (r.key + suffix).c_str(), r.base, r.size));
+        if (pgo->sampler) return;
+        std::vector<nldyn::TraceRequest> requests;
+        for (const auto& s : profile.seeds)
+            requests.push_back({s.pc, s.fpcr, pgo->mode == PgoMode::use && s.preferTaken() ? s.branch : 0});
+        nldyn::PrimeStats result{};
+        const auto        begin = std::chrono::steady_clock::now();
+        check(nl_dyn_prime(cpu.get(), requests.data(), requests.size(), &result));
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        std::cout << std::format(
+            "pgo={} seeds={} submitted={} compiled={} restored={} guided={} pending={} prepare_ms={:.2f}",
+            pgo->mode == PgoMode::use ? "use" : "warm",
+            requests.size(),
+            result.submitted,
+            result.compiled,
+            result.restored,
+            result.guided,
+            result.pending,
+            ms
+        ) << std::endl;
+    }
+
+    void Host::saveTraining() {
+        auto& profile = pgo->profile;
+        pgo->sampler->collect(profile, [&](Addr pc) { return get<uint32_t>(pc); });
+        if (!profile.save(pgo->file)) throw std::runtime_error("could not save PGO profile or no usable samples");
+        auto preferred =
+            std::count_if(profile.seeds.begin(), profile.seeds.end(), [](const auto& s) { return s.preferTaken(); });
+        std::cout << "pgo=train samples=" << pgo->sampler->size() << " seeds=" << profile.seeds.size()
+                  << " preferred=" << preferred << " (instrumented run; not a performance baseline)" << std::endl;
+    }
+
     std::array<uint64_t, 6> Host::stats() {
         std::array<uint64_t, 6> out{};
         check(nl_dyn_stats(cpu.get(), out.data()));
@@ -477,12 +589,13 @@ namespace apk {
         auto& t     = threads.emplace_back();
         Addr  stack = 0x20000000 + threads.size() * 0x800000;
         map(stack, 4 << 20, 3);
-        t.state.sp    = stack + (4 << 20) - 256;
-        t.state.pc    = entry;
-        t.state.x[30] = stop;
-        t.state.tls   = alloc(page);
-        t.state.x[0]  = arg;
-        t.error       = alloc(4);
+        t.state.sp      = stack + (4 << 20) - 256;
+        t.state.pc      = entry;
+        t.state.x[30]   = stop;
+        t.state.tls     = alloc(page);
+        t.state.x[0]    = arg;
+        t.queries.id    = threads.size();
+        t.queries.error = alloc(4);
     }
 
     bool Host::lock(Addr id, bool queue) { return locks.acquire(id, unsigned(current), queue); }
@@ -490,7 +603,8 @@ namespace apk {
         t.wait = Thread::ready;
         // Re-enter schedule() promptly when a blocked game thread wakes, or
         // a solo foreground slice can now be paired with a ready worker.
-        if (&t == &threads[0] || (worker && !pairedThread && (current == 1 || &t == &threads[1]))) yield = true;
+        if (&t == &threads[0] || (worker && !worker->tid && (current == 1 || &t == &threads[1]) && parallelGameplay()))
+            yield = true;
     }
     void Host::unlock(Addr id, size_t owner) {
         if (auto waiter = locks.release(id, unsigned(owner))) wake(threads[*waiter]);
@@ -546,13 +660,10 @@ namespace apk {
                 auto&  t = threads[j];
                 if (t.wait != Thread::ready) continue;
                 current = j;
-                if (t.relock) {
-                    if (!lock(t.relock, true)) {
-                        t.wait = Thread::mutex;
-                        t.key  = t.relock;
-                        continue;
-                    }
-                    t.relock = 0;
+                if (!locks.reacquire(t.relock, unsigned(j), true)) {
+                    t.wait = Thread::mutex;
+                    t.key  = t.relock;
+                    continue;
                 }
                 return;
             }
@@ -586,37 +697,117 @@ namespace apk {
             );
         }
     }
-    // Thread zero owns UI calls; thread one owns EGL. Respect the scheduler's
-    // turn even when it picked a worker first. A ready mutex waiter must still
-    // reacquire its lock through schedule() before it can join a pair.
-    size_t Host::partner() const {
-        if (!worker || !current || uiCaller || !threads[1].canPair()) return 0;
-        if (current > 1) return current;
-        for (size_t i = 2; i < threads.size(); i++)
-            if (threads[i].canPair()) return i;
+    // Use the same policy for pairing, wakeups and solo scheduling. Simply
+    // stopping the auxiliary CPUs leaves their short quanta and wakeups active.
+    bool Host::parallelGameplay() const {
+        return worker && !uiCaller && !pendingUi && !editor.visible && controls.canPair(graphics->swaps)
+            && (screen == "hud_screen" || screen == "in_game_play_screen");
+    }
+
+    // All lanes are stopped. Only take a lock for a thread we are about
+    // to dispatch; a failed attempt leaves the scheduler's queue unchanged.
+    bool Host::resumeForPair(size_t id) {
+        auto& t = threads[id];
+        if (t.wait != Thread::ready || !t.relock || !locks.reacquire(t.relock, unsigned(id), false)) return false;
+        if (graphics->measuring) ++graphics->pairedRelocks;
+        return true;
+    }
+
+    size_t Host::backgroundPartner(size_t skip, bool allowRelock) {
+        // Preserve the existing order for already runnable work.
+        for (size_t i = 2; i < threads.size(); ++i)
+            if (i != skip && threads[i].canPair()) return i;
+        if (allowRelock) {
+            for (size_t i = 2; i < threads.size(); ++i)
+                if (i != skip && resumeForPair(i)) return i;
+        }
         return 0;
     }
 
-    int Host::runPair(size_t other, uint64_t& budget, uint64_t& workerBudget, bool switched) {
-        auto&      foreground = state();
-        auto&      bg         = threads[other];
-        const auto initial    = workerBudget;
-        const bool measure    = graphics->measuring;
-        const auto before     = FrameMeter::Clock::now();
-        pairedThread          = other;
+    // Thread zero owns UI calls; thread one owns EGL. Respect the scheduler's
+    // turn even when it picked a worker first.
+    size_t Host::partner(bool allowRelock) {
+        if (!current || !parallelGameplay() || !threads[current].canPair()) return 0;
+        if (current == 1) return backgroundPartner(0, allowRelock);
+        return threads[1].canPair() || (allowRelock && resumeForPair(1)) ? current : 0;
+    }
+
+    void Host::completeSlice(Lane& lane, Slice& slice) {
+        auto& bg = threads[slice.tid];
+        if (slice.event < 0) throw std::runtime_error(nl_dyn_error(lane.executor.cpu));
+        if (bg.state.pc == stop) bg.wait = Thread::finished;
+        else if (slice.event == 1) {
+            current = slice.tid;
+            dispatchTrap();
+            if (bg.wait != Thread::ready) slice.budget = 0;
+            current = 1;
+        } else if (slice.event == nldyn::rescheduleEvent) slice.budget = 0;
+        else if (slice.event != 0 && slice.event != 3) throw std::runtime_error("unexpected worker event");
+    }
+
+    int Host::runPrimary(nldyn::State& regs, uint64_t& budget, bool switched) noexcept {
+        if (pgo && pgo->sampler && current == 1 && graphics->measuring)
+            return pgo->sampler->run(cpu.get(), regs, budget, switched);
+        if (hotspots && current == 1 && graphics->measuring) return hotspots->run(cpu.get(), regs, budget, switched);
+        return nl_dyn_run(cpu.get(), &regs, &budget, switched);
+    }
+
+    void Host::reportHotspots() const {
+        std::cout << "profile=jit primary_samples=" << hotspots->pcs.size() << " dropped=" << hotspots->dropped
+                  << " (instrumented run; not a performance baseline)\n";
+        using Hit = std::pair<uint64_t, Addr>;
+        std::vector<Hit> hits;
+        auto             print = [&](std::string_view label, bool imports) {
+            const auto n = std::min<size_t>(hits.size(), 16);
+            std::partial_sort(hits.begin(), hits.begin() + n, hits.end(), std::greater<Hit>{});
+            for (size_t i = 0; i < n; ++i) {
+                const auto [count, at] = hits[i];
+                if (imports) std::cout << label << '=' << names.at(at) << " calls=" << count << '\n';
+                else std::cout << std::format("{}={:#x} samples={}\n", label, at, count);
+            }
+            hits.clear();
+        };
+        for (Addr mask : {~Addr(0), ~(page - 1)}) {
+            std::unordered_map<Addr, uint64_t> counts;
+            for (Addr pc : hotspots->pcs) ++counts[pc & mask];
+            for (auto [pc, count] : counts) hits.emplace_back(count, pc);
+            print(mask == ~Addr(0) ? "guest_pc" : "guest_page", false);
+        }
+        for (size_t i = 0; i < names.size(); ++i)
+            if (slots[i].calls) hits.emplace_back(slots[i].calls, i);
+        print("fast_import", true);
+    }
+
+    int Host::runParallel(uint64_t& budget, Slice& second, Slice& third, bool switched) {
+        auto&      foreground   = state();
+        auto&      primary      = worker->executor;
+        const bool triple       = third.tid && third.budget && threads[third.tid].canPair();
+        const auto initial      = second.budget;
+        const auto initialThird = third.budget;
+        const bool measure      = graphics->measuring;
+        const auto before       = FrameMeter::Clock::now();
+        // Publish both identities before either callback can see the team.
+        // Keep them stable until *all* register banks have been returned.
+        worker->tid = second.tid;
+        if (triple) extra->tid = third.tid;
         ++runs;
-        worker->start(bg.state, workerBudget, switched);
+        primary.start(threads[second.tid].state, second.budget, switched);
+        if (triple) {
+            ++runs;
+            extra->executor.start(threads[third.tid].state, third.budget, switched);
+        }
         // Only register-only GL calls may continue while the peer runs.
         // Never enter general host dispatch or mutate mappings until it stops.
         const auto begin = FrameMeter::Clock::now();
-        int        event = nl_dyn_run(cpu.get(), &foreground, &budget, switched);
+        int        event = runPrimary(foreground, budget, switched);
         try {
-            while (event == 1 && budget && worker->busy() && foreground.pc >= traps + 4 && foreground.pc <= stop) {
+            while (event == 1 && budget && (primary.busy() || (triple && extra->executor.busy()))
+                   && foreground.pc >= traps + 4 && foreground.pc <= stop) {
                 const auto& name = names.at((foreground.pc - traps - 4) / 8);
                 if (!graphics->registerCommand(name, foreground)) break;
                 foreground.x[0] = 0;
                 ++runs;
-                event = nl_dyn_run(cpu.get(), &foreground, &budget, false);
+                event = runPrimary(foreground, budget, false);
             }
         } catch (...) {
             // Publish the exception, but still join before unwinding the host.
@@ -625,25 +816,30 @@ namespace apk {
         }
         const auto                  mainEnd = FrameMeter::Clock::now();
         FrameMeter::Clock::duration overlap{};
-        int                         secondary = worker->finish(workerBudget, begin, mainEnd, overlap, true);
-        pairedThread                          = 0;
+        if (triple) extra->executor.requestYield();
+        second.event = primary.finish(second.budget, begin, mainEnd, overlap, true);
+        if (triple) {
+            FrameMeter::Clock::duration ignored{};
+            third.event = extra->executor.finish(third.budget, begin, mainEnd, ignored, true);
+            extra->tid  = 0;
+        }
+        worker->tid = 0;
         if (measure) {
-            graphics->cpuTime     += FrameMeter::Clock::now() - before;
+            const auto joined      = FrameMeter::Clock::now();
+            graphics->cpuTime     += joined - before;
+            graphics->joinTime    += joined - mainEnd;
             graphics->overlapTime += overlap;
             ++graphics->pairedRuns;
-            graphics->workerInsns += initial - workerBudget;
+            graphics->workerInsns += initial - second.budget;
+            if (triple) {
+                ++graphics->tripleRuns;
+                graphics->thirdInsns += initialThird - third.budget;
+            }
         }
         if (fastError) std::rethrow_exception(fastError);
         check(event);
-        if (secondary < 0) throw std::runtime_error(nl_dyn_error(worker->cpu));
-        if (bg.state.pc == stop) bg.wait = Thread::finished;
-        else if (secondary == 1) {
-            current = other;
-            dispatchTrap();
-            if (bg.wait != Thread::ready) workerBudget = 0;
-            current = 1;
-        } else if (secondary == nldyn::rescheduleEvent) workerBudget = 0;
-        else if (secondary != 0 && secondary != 3) throw std::runtime_error("unexpected worker event");
+        completeSlice(*worker, second);
+        if (triple) completeSlice(*extra, third);
         return event;
     }
 
@@ -652,27 +848,42 @@ namespace apk {
         for (unsigned slice = 0; slice < 32768; ++slice) {
             if (graphics) graphics->checkWindow();
             const auto scheduled = current;
-            const auto other     = partner();
+            const bool warmed    = graphics && graphics->warmSwap && graphics->swaps >= graphics->warmSwap;
+            const auto other     = partner(pairRelock && warmed);
             if (other) current = 1;
-            // Use idle foreground time up to a full slice, but request a
-            // yield at the next safe block edge whenever the foreground stops.
-            uint64_t workerBudget = 500000;
-            uint64_t budget       = 500000;
+            // Extend the quantum only for paired gameplay. UI, loading and
+            // solo slices keep their original scheduling deadlines. All lanes
+            // can still stop at a trap or on a foreground yield.
+            // The guest reports hud_screen before the hotbar and inventory
+            // are usable. Don't change world-entry scheduling during warm-up.
+            const bool playing = other && warmed;
+            uint64_t   budget  = playing ? 1'000'000 : 500'000;
+            Slice      second{other, budget};
+            Slice      third{playing && extra ? backgroundPartner(other, pairRelock) : 0, budget};
+            // A guest thread may migrate between executors at every turn.
+            // Publish the immutable views before waking either worker.
+            auto bind = [&](nldyn::Cpu* lane, size_t id) {
+                auto& t = threads[id];
+                nldyn::nl_dyn_bind_queries(lane, &t.state, &t.queries);
+            };
+            bind(cpu.get(), current);
+            if (other) bind(worker->executor.cpu, other);
+            if (third.tid) bind(extra->executor.cpu, third.tid);
             // If a worker is running alone, revisit foreground deadlines
             // promptly in play. Preserve long bulk-load slices at startup.
-            if (current > 1 && ticks >= 180) budget = worker ? 120000 : 8000000;
+            if (current > 1 && ticks >= 180) budget = parallelGameplay() ? 120000 : 8000000;
             gameTime.slice();
             yield         = false;
             bool switched = true;
             while (budget && !yield && thread().wait == Thread::ready) {
                 ++runs;
                 int event;
-                if (other && workerBudget && threads[other].canPair()) {
-                    event = runPair(other, budget, workerBudget, switched);
+                if (other && second.budget && threads[other].canPair() && parallelGameplay()) {
+                    event = runParallel(budget, second, third, switched);
                 } else {
                     const bool measure = graphics && graphics->measuring;
                     auto       before  = measure ? FrameMeter::Clock::now() : FrameMeter::Clock::time_point{};
-                    event              = nl_dyn_run(cpu.get(), &state(), &budget, switched);
+                    event              = runPrimary(state(), budget, switched);
                     if (measure) graphics->cpuTime += FrameMeter::Clock::now() - before;
                 }
                 switched = false;
@@ -820,6 +1031,19 @@ namespace apk {
             return graphics->dispatch(*this, n);
         }
         if (n.starts_with("jni:") || n.starts_with("vm:")) return java(n);
+        if (n == "ndk:weak_lock" && guestWeakLock) {
+            state().pc = guestWeakLock;
+            return a;
+        }
+        if (n == "ndk:read_lock" || n == "ndk:read_unlock") {
+            // The fast path did not change the state. Tail-call the original
+            // implementation with its incoming LR, stack and this pointer.
+            const Addr target = n == "ndk:read_lock" ? readers.lock : readers.unlock;
+            if (!target) throw std::runtime_error("unbound NDK reader adapter");
+            state().pc = target;
+            return a;
+        }
+        if (n == "ndk:try_lock") return lock(a, false); // libc++ returns a bool, not pthread's errno.
         if (n.starts_with("pthread_") || n == "gettid") return pthreadCall(n);
         if (n == "memalign") return allocate(b, a);
         if (n == "malloc") return allocate(a);
@@ -913,7 +1137,7 @@ namespace apk {
             return 0;
         }
         if (n == "dlerror") return std::exchange(linkError, 0);
-        if (n == "__errno") return thread().error;
+        if (n == "__errno") return thread().queries.error;
         if (n == "clock_gettime") {
             Addr stamp = gameTime.read() + (a ? 0 : epoch);
             put<Addr>(b, stamp / 1000000000);

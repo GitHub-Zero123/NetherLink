@@ -1,5 +1,6 @@
 #include "storage.hpp"
 #include "program_cache.hpp"
+#include "trace_profile.hpp"
 #include "silent_packs.hpp"
 #include "mappings.hpp"
 #include "window.hpp"
@@ -12,6 +13,32 @@
 namespace {
     void check(bool valid) {
         if (!valid) throw std::runtime_error("native APK host regression");
+    }
+
+    void traceProfile() {
+        using namespace apk;
+        const std::filesystem::path file = "nl-trace-test.bin";
+        TraceProfile                profile;
+        profile.identity = "image1";
+        profile.images.push_back({0x10000, 256, "fixture"});
+        profile.seeds.push_back({0x10000, 0, 20, 1, 18, 2});
+        check(profile.valid() && profile.seeds[0].preferTaken());
+        check(profile.save(file));
+        profile.seeds.clear();
+        check(profile.load(file) && profile.seeds.size() == 1 && profile.seeds[0].taken == 18);
+        profile.seeds[0].taken = 17;
+        check(!profile.seeds[0].preferTaken());
+        profile.seeds[0].pc += 2;
+        check(!profile.valid());
+        profile.seeds[0].pc = 0x10100;
+        check(!profile.valid());
+        profile.identity = "other";
+        check(!profile.load(file) && profile.seeds.empty());
+        profile.identity = "image1";
+        std::ofstream(file, std::ios::binary) << "corrupt";
+        check(!profile.load(file));
+        check(TraceProfile::forward(0xb4000060) == 3 && TraceProfile::forward(0x36000060) == 3);
+        check(!TraceProfile::forward(0x54ffffe1) && !TraceProfile::forward(0x5400006e));
     }
 
     void programCache() {
@@ -109,6 +136,21 @@ namespace {
             && Window::keyCode('D') == 32
         );
         check(Window::keyCode(VK_ESCAPE) == 111 && Window::keyCode(VK_SPACE) == 62 && Window::keyCode(VK_SHIFT) == 59);
+        GameInput controls;
+        controls.gameplay(true);
+        controls.beginKey(Window::keyCode('W'), 42);
+        check(controls.canPair(42));
+        for (unsigned key : {unsigned('E'), unsigned('T'), unsigned(VK_OEM_2), unsigned(VK_ESCAPE)}) {
+            controls.beginKey(Window::keyCode(key), 42);
+            check(!controls.canPair(42) && !controls.canPair(161) && controls.canPair(162));
+            controls.beginKey(Window::keyCode(key), 200);
+            controls.gameplay(false);
+            check(!controls.canPair(400));
+            controls.gameplay(true);
+            check(controls.canPair(201));
+        }
+        controls.beginKey(Window::keyCode('E'), UINT_MAX - 20);
+        check(!controls.canPair(0) && controls.canPair(99));
         InputQueue queue;
         queue.push({Input::move, 0, 0, false, true, 3, -9});
         queue.push({Input::move, 0, 0, false, true, 5, 4});
@@ -280,6 +322,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 1);
+        traceProfile();
         programCache();
         gameControls();
         textBox();

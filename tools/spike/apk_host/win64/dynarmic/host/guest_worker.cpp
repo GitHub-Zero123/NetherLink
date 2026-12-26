@@ -54,6 +54,13 @@ namespace apk {
         phase.notify_one();
     }
 
+    // Signal all active workers before waiting for any one of them.
+    void GuestWorker::requestYield() {
+        if (!requested && allowEarlyReturn && busy()) {
+            nldyn::nl_dyn_slice_yield(cpu, true);
+            requested = true;
+        }
+    }
     int GuestWorker::finish(
         uint64_t&         budget,
         Clock::time_point mainStart,
@@ -63,14 +70,16 @@ namespace apk {
     ) {
         // The foreground can hit a host trap before the worker uses its
         // budget. Stop only at a JIT boundary, without cancelling the guest.
-        const bool requested = rendezvous && allowEarlyReturn && busy();
-        if (requested) nldyn::nl_dyn_slice_yield(cpu, true);
+        if (rendezvous) requestYield();
         for (unsigned i = 0; i < spinLimit && phase.load(std::memory_order_acquire) == Phase::run; ++i)
             YieldProcessor();
         phase.wait(Phase::run, std::memory_order_acquire);
         // A late request can land after Run exchanged its halt bits. Do not
         // let it leak into the next job or clear any other halt reason.
-        if (requested) nldyn::nl_dyn_slice_yield(cpu, false);
+        if (requested) {
+            nldyn::nl_dyn_slice_yield(cpu, false);
+            requested = false;
+        }
         const auto unused = remaining + withheld;
         // Even a yield posted before Run starts must count as a missed turn.
         allowEarlyReturn  = !rendezvous || event != 0 || unused < budget;

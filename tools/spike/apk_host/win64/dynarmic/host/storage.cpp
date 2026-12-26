@@ -5,7 +5,7 @@ namespace apk {
         storage = std::move(volume);
     }
     Addr Host::error(int nr, Addr value) {
-        put<int>(thread().error, nr);
+        put<int>(thread().queries.error, nr);
         return value;
     }
 

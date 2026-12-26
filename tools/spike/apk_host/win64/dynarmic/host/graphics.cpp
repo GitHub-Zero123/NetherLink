@@ -15,6 +15,20 @@
 
 namespace apk {
     namespace {
+        // Sample only at the two benchmark boundaries. Wall time includes
+        // preemption and waits; charge CPU time only to the EGL owner.
+        struct MainWork {
+            uint64_t instructions{}, cycles{}, cpu100ns{};
+            static MainWork read(nldyn::Cpu* cpu) {
+                MainWork stamp{nl_dyn_lane_ticks(cpu)};
+                FILETIME creation{}, exit{}, kernel{}, user{};
+                if (GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user))
+                    stamp.cpu100ns = std::bit_cast<uint64_t>(kernel) + std::bit_cast<uint64_t>(user);
+                QueryThreadCycleTime(GetCurrentThread(), &stamp.cycles);
+                return stamp;
+            }
+        };
+
         struct Module {
             HMODULE handle;
             // All callers supply literal export names. Keep pointers local to this DLL lifetime.
@@ -114,6 +128,7 @@ namespace apk {
         unsigned                      lastSwap{};
         GameplayMeter                 gameplay;
         FrameMeter::Clock::duration   swapTime{};
+        MainWork                      firstWork{}, lastWork{};
         std::map<Addr, void*>         handles{{0, nullptr}};
         EGLDisplay                    display{};
         Symbols                       strings;
@@ -197,12 +212,23 @@ namespace apk {
     void Graphics::report() const {
         auto summary = meter.summary();
         auto tail    = meter.summary(meter.target() / 2);
+        const auto& first = driver->firstWork;
+        const auto& last  = driver->lastWork;
+        const auto  mainInsns = last.instructions - first.instructions;
+        const auto  cyclesPerInsn = first.cycles && last.cycles >= first.cycles && mainInsns
+                                      ? double(last.cycles - first.cycles) / mainInsns
+                                      : -1.0;
+        const auto  mainMs = first.cpu100ns && last.cpu100ns >= first.cpu100ns
+                               ? double(last.cpu100ns - first.cpu100ns) / 10000 / meter.target()
+                               : -1.0;
         std::cout << std::format(
             "frames={} fps={:.2f} p50_ms={:.2f} p95_ms={:.2f} p99_ms={:.2f} worst_ms={:.2f} draws={} "
             "exits_per_frame={} insns_per_frame={} compiled={} hot_samples={} shared_hits={} jit_ms={:.2f} "
             "pairs_per_frame={:.1f} worker_insns_per_frame={} overlap_ms={:.2f} "
-            "swap_ms={:.3f} within_60hz_pct={:.1f} within_80hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
-            "last_half_80hz_pct={:.1f} guest_ms={:.2f} wall_ms={:.2f} surface={} interval={}\n",
+            "triples_per_frame={:.2f} third_insns_per_frame={} swap_ms={:.3f} within_60hz_pct={:.1f} "
+            "within_80hz_pct={:.1f} last_half_fps={:.2f} last_half_p95_ms={:.2f} "
+            "last_half_80hz_pct={:.1f} guest_ms={:.2f} wall_ms={:.2f} surface={} interval={} "
+            "main_insns_per_frame={} main_cpu_ms={:.3f} main_cycles_per_insn={:.3f} join_ms={:.3f} paired_relocks={}\n",
             meter.target(),
             summary.fps,
             summary.p50,
@@ -219,6 +245,8 @@ namespace apk {
             double(pairedRuns) / meter.target(),
             workerInsns / meter.target(),
             std::chrono::duration<double, std::milli>(overlapTime).count() / meter.target(),
+            double(tripleRuns) / meter.target(),
+            thirdInsns / meter.target(),
             std::chrono::duration<double, std::milli>(driver->swapTime).count() / meter.target(),
             summary.onBudgetPercent,
             summary.within80Percent,
@@ -228,7 +256,12 @@ namespace apk {
             measuredGuestNs / 1e6,
             1000.0 * meter.target() / summary.fps,
             driver->window ? "window" : "pbuffer",
-            driver->forcedInterval >= 0 ? driver->forcedInterval : driver->requestedInterval
+            driver->forcedInterval >= 0 ? driver->forcedInterval : driver->requestedInterval,
+            mainInsns / meter.target(),
+            mainMs,
+            cyclesPerInsn,
+            std::chrono::duration<double, std::milli>(joinTime).count() / meter.target(),
+            pairedRelocks
         );
     }
     Graphics::~Graphics() = default;
@@ -463,17 +496,21 @@ namespace apk {
                 if (swaps == warmSwap || swaps == warmSwap + meter.target()) GL(glFinish)();
                 auto stamp = FrameMeter::Clock::now();
                 if (swaps == warmSwap) {
+                    driver->firstWork = MainWork::read(h.cpu.get());
                     nl_dyn_counters(h.cpu.get(), firstCounters.data());
                     firstGuestNs = h.gameTime.read();
                     firstRuns    = h.runs;
                     firstDraw    = draws;
-                    measuring    = true;
+                    if (h.hotspots) nl_dyn_count_imports(h.cpu.get(), true);
+                    measuring = true;
                     meter.start(stamp);
                 } else {
                     meter.sample(stamp);
                     if (swaps == warmSwap + meter.target()) {
+                        if (h.hotspots) nl_dyn_count_imports(h.cpu.get(), false);
                         measuring       = false;
                         measuredGuestNs = h.gameTime.read() - firstGuestNs;
+                        driver->lastWork = MainWork::read(h.cpu.get());
                         nl_dyn_counters(h.cpu.get(), measuredCounters.data());
                         for (size_t i = 0; i < measuredCounters.size(); ++i) measuredCounters[i] -= firstCounters[i];
                     }

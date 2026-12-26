@@ -30,7 +30,15 @@ namespace guest {
         acos_float,
         tan_float,
         atan_float,
-        pow_float
+        pow_float,
+        exp_float,
+        exp2_float,
+        remainder_double,
+        parse_double,
+        string_copy,
+        padded_copy,
+        last_char,
+        ndk_weak_lock
     };
 
     struct Slot {

@@ -54,6 +54,8 @@ endif()
 add_library(nl_guest_dynarmic SHARED cpu.cpp)
 if(NL_COUNTED_TRACES)
     target_compile_definitions(nl_guest_dynarmic PRIVATE NL_COUNTED_TRACES)
+    target_include_directories(nl_guest_dynarmic BEFORE PRIVATE "${overlay}")
+    set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${overlay}/dynarmic/backend/x64/a64_shared_code_cache.h")
 endif()
 target_compile_features(nl_guest_dynarmic PRIVATE cxx_std_20)
 target_link_libraries(nl_guest_dynarmic PRIVATE dynarmic)
@@ -97,11 +99,19 @@ target_compile_definitions(nl_cpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_features(nl_cpu_tests PRIVATE cxx_std_20)
 target_compile_options(nl_cpu_tests PRIVATE /W4 /EHsc)
 target_link_libraries(nl_cpu_tests PRIVATE nl_guest_dynarmic)
+if(NL_COUNTED_TRACES)
+    target_compile_definitions(nl_cpu_tests PRIVATE NL_COUNTED_TRACES)
+endif()
 add_test(NAME apk_cpu COMMAND nl_cpu_tests)
 set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/atomic_add.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/atomic_cas.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/hotspots.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/ndk_mutex.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/timing.hpp")
 
 # On localized MSVC installs Ninja can miss /showIncludes lines if the developer
@@ -109,7 +119,10 @@ set_property(SOURCE host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
 get_target_property(host_sources nl_apk_host SOURCES)
 set_property(SOURCE ${host_sources} APPEND PROPERTY OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host/game_clock.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/hotspots.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_mutex.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/ndk_mutex.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/runtime.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/guest_worker.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
@@ -127,11 +140,14 @@ set_property(SOURCE host/program_cache.cpp host/graphics.cpp host/test.cpp APPEN
     "${CMAKE_CURRENT_SOURCE_DIR}/host/program_cache.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/host/apk.hpp")
 set_property(SOURCE host/main.cpp host/test.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/silent_packs.hpp")
 set_property(SOURCE host/test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/host/trace_profile.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/mappings.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/window.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/input.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host/presentation.hpp")
 set_property(SOURCE ${host_sources} cpu.cpp host/cpu_test.cpp APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/thread_queries.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../guest_ops.hpp")
 set_property(SOURCE cpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cpu_api.hpp")
 set_property(SOURCE host/offline.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/launch.hpp")
