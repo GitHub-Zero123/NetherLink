@@ -1305,8 +1305,8 @@ namespace apk {
         }
         if (n == "AAssetManager_fromJava" && b == assets) return assets;
         if (n == "ANativeWindow_getFormat" && a == window) return 1;
-        if (n == "ANativeWindow_getWidth" && a == window) return probing ? graphics->layout.width : smokeWidth;
-        if (n == "ANativeWindow_getHeight" && a == window) return probing ? graphics->layout.height : smokeHeight;
+        if (n == "ANativeWindow_getWidth" && a == window) return probing ? Presentation::canvasWidth : smokeWidth;
+        if (n == "ANativeWindow_getHeight" && a == window) return probing ? Presentation::canvasHeight : smokeHeight;
         if (n == "ANativeWindow_lock" && a == window && !locked && !c) {
             if (!pixels) pixels = alloc(smokeWidth * smokeHeight * 4);
             std::array<uint32_t, 4> meta{smokeWidth, smokeHeight, smokeWidth, 1};

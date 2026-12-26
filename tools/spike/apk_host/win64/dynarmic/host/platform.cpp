@@ -274,9 +274,9 @@ namespace apk {
             };
             if (sig == "()Ljava/lang/String;" && paths.contains(n)) return makeString(paths.at(n));
             if (sig == "()I" && (n == "getDisplayWidth" || n == "getScreenWidth"))
-                return graphics ? graphics->layout.width : 1280;
+                return Presentation::canvasWidth;
             if (sig == "()I" && (n == "getDisplayHeight" || n == "getScreenHeight"))
-                return graphics ? graphics->layout.height : 720;
+                return Presentation::canvasHeight;
             if (slot == 62 && n == "setTextBoxBackend" && sig == "(Ljava/lang/String;)V") {
                 auto value = argument(va);
                 editor.set(value ? utf16(strings.at(value)) : std::wstring{});
@@ -441,7 +441,7 @@ namespace apk {
         call(event("onSurfaceCreatedNative", "(JLandroid/view/Surface;)V"), {env, activity, handle, window});
         call(
             event("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V"),
-            {env, activity, handle, window, 1, Addr(graphics->layout.width), Addr(graphics->layout.height)}
+            {env, activity, handle, window, 1, Addr(Presentation::canvasWidth), Addr(Presentation::canvasHeight)}
         );
         call(event("onWindowFocusChangedNative", "(JZ)V"), {env, activity, handle, 1});
     }

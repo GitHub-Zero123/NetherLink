@@ -130,6 +130,7 @@ namespace apk {
             releaseMouse(h);
             return;
         }
+        rect = {content.left, content.top, content.left + content.drawWidth, content.top + content.drawHeight};
         MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&rect), 2);
         if (!ClipCursor(&rect)) releaseMouse(h);
     }
@@ -258,6 +259,11 @@ namespace apk {
         POINT pos{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         if (msg == WM_MOUSEWHEEL) ScreenToClient(h, &pos);
         Input e{Input::move, 0, 0, false, captured, float(pos.x), float(pos.y)};
+        // Transform before queuing: a subsequent WM_SIZE must not move a
+        // click already in flight. Always let an outstanding button go up.
+        if (!captured && !content.pointer(e.x, e.y)
+            && msg != WM_LBUTTONUP && msg != WM_RBUTTONUP && msg != WM_MBUTTONUP)
+            return;
         if (msg == WM_MOUSEMOVE) {
             if (captured) {
                 if (rawMouse) return;
@@ -298,7 +304,12 @@ namespace apk {
             SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(info->lpCreateParams));
         }
         auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(h, GWLP_USERDATA));
-        if (!self) return DefWindowProcW(h, msg, w, l);
+        // The presentation child has no Window pointer. Its parent owns
+        // focus, mouse input, caption and lifetime.
+        if (!self) {
+            if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+            return DefWindowProcW(h, msg, w, l);
+        }
         switch (msg) {
         case setEditing:
             if (self->editing != bool(w)) {
@@ -347,7 +358,16 @@ namespace apk {
                 self->releaseMouse(h);
                 break;
             }
-            if (LOWORD(l) && HIWORD(l)) self->input.push({Input::resize, LOWORD(l), HIWORD(l)});
+            if (LOWORD(l) && HIWORD(l)) {
+                auto& view = self->content;
+                view.resize(LOWORD(l), HIWORD(l));
+                if (self->surface) {
+                    SetWindowPos(self->surface, nullptr, view.left, view.top, view.drawWidth, view.drawHeight,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                    InvalidateRect(h, nullptr, TRUE);
+                }
+                self->input.push({Input::resize, LOWORD(l), HIWORD(l)});
+            }
             if (self->captured) self->clip(h);
             break;
         case WM_MOVE:
@@ -446,8 +466,13 @@ namespace apk {
             SetWindowTextW(h, title);
             return 0;
         }
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            // WS_CLIPCHILDREN keeps this fill out of the EGL surface.
+            RECT client{};
+            GetClientRect(h, &client);
+            FillRect(reinterpret_cast<HDC>(w), &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             return 1;
+        }
         }
         return DefWindowProcW(h, msg, w, l);
     }
@@ -463,7 +488,7 @@ namespace apk {
             return;
         }
         constexpr DWORD style = normalStyle;
-        RECT            rect{0, 0, 1280, 720};
+        RECT            rect{0, 0, Presentation::canvasWidth, Presentation::canvasHeight};
         HWND            h = nullptr;
         if (AdjustWindowRectExForDpi(&rect, style, FALSE, 0, GetDpiForSystem())) {
             h = CreateWindowExW(
@@ -490,10 +515,22 @@ namespace apk {
                 nullptr,
                 0,
                 0,
-                outer.right - outer.left + 1280 - client.right,
-                outer.bottom - outer.top + 720 - client.bottom,
+                outer.right - outer.left + Presentation::canvasWidth - client.right,
+                outer.bottom - outer.top + Presentation::canvasHeight - client.bottom,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
             );
+            GetClientRect(h, &client);
+            content.resize(client.right, client.bottom);
+            surface = CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY, className, L"", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS,
+                content.left, content.top, content.drawWidth, content.drawHeight, h, nullptr, cls.hInstance, nullptr
+            );
+            if (!surface) {
+                DestroyWindow(h);
+                h = nullptr;
+            }
+        }
+        if (h) {
             RAWINPUTDEVICE device{1, 2, 0, h};
             rawMouse = RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
             ImmAssociateContext(h, nullptr);

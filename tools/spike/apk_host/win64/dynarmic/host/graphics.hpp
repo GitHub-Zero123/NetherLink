@@ -46,7 +46,8 @@ namespace apk {
         void                                report() const;
         void                                checkWindow() const;
         Window*                             nativeWindow() const;
-        Presentation                        layout;
+        int                                 clientWidth = Presentation::canvasWidth;
+        int                                 clientHeight = Presentation::canvasHeight;
         int                                 capturedWidth{}, capturedHeight{};
         ~Graphics();
         unsigned swaps{}, draws{};

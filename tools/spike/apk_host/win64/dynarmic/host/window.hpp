@@ -1,5 +1,6 @@
 #pragma once
 #include "input.hpp"
+#include "presentation.hpp"
 #include <windows.h>
 #include <atomic>
 #include <future>
@@ -12,6 +13,7 @@ namespace apk {
         Window();
         ~Window();
         HWND       handle() const { return hwnd; }
+        HWND       surfaceHandle() const { return surface; }
         bool       closed() const { return closing.load(); }
         InputQueue input;
         void       gameplay(bool active);
@@ -32,7 +34,8 @@ namespace apk {
         std::atomic<bool>       closing{};
         bool                    editing{}, composing{};
         bool                    resumeOnHud{};
-        HWND                    hwnd{};
+        HWND                    hwnd{}, surface{};
+        Presentation            content;
         std::thread             ui;
     };
 } // namespace apk

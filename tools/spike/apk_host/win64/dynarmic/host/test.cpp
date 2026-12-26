@@ -169,21 +169,32 @@ namespace {
 
         Presentation screen;
         screen.resize(2880, 1659);
-        check(screen.drawWidth == 2880 && screen.drawHeight == 1620 && screen.bottom == 19);
+        check(screen.drawWidth == 2880 && screen.drawHeight == 1620 && screen.top == 20);
         float x = 1440, y = 830;
         check(screen.pointer(x, y) && x == 640 && y == 360);
         x = 100;
         y = 5;
         check(!screen.pointer(x, y));
-        check(screen.glX(1280) == 2880 && screen.glY(720) == 1639);
         screen.resize(0, 0);
-        check(screen.width == 2880 && screen.height == 1659);
-        screen.viewport(0, 0, 1280, 720);
-        check(screen.scaled());
-        screen.viewport(0, 0, 2880, 1659);
-        check(!screen.scaled());
-        screen.resize(1920, 720);
-        check(screen.left > 0 && screen.bottom == 0);
+        check(screen.drawWidth == 2880 && screen.drawHeight == 1620);
+        for (auto [w, h] : {std::pair{1281, 720}, {1920, 720}, {640, 480}, {2879, 1659}, {721, 993}, {1280, 720}}) {
+            screen.resize(w, h);
+            check(screen.left >= 0 && screen.top >= 0 && screen.left + screen.drawWidth <= w
+                  && screen.top + screen.drawHeight <= h);
+            check(std::abs(screen.drawWidth * 9 - screen.drawHeight * 16) <= 8);
+            x = screen.left + screen.drawWidth / 2.f;
+            y = screen.top + screen.drawHeight / 2.f;
+            check(screen.pointer(x, y) && x == 640 && y == 360);
+            x = float(screen.left);
+            y = float(screen.top);
+            check(screen.pointer(x, y) && x == 0 && y == 0);
+            x = float(screen.left + screen.drawWidth);
+            y = float(screen.top);
+            check(!screen.pointer(x, y));
+            x = float(screen.left);
+            y = float(screen.top + screen.drawHeight);
+            check(!screen.pointer(x, y));
+        }
     }
     // Requires an interactive desktop. Only run on explicit --window.
     void windowLifecycle() {
@@ -195,11 +206,36 @@ namespace {
             RECT client{};
             check(IsWindowVisible(handle) && GetClientRect(handle, &client));
             check(client.right == 1280 && client.bottom == 720);
+            const auto child = window.surfaceHandle();
+            auto verifySurface = [&]() {
+                check(IsWindowVisible(child) && GetParent(child) == handle && !IsWindowEnabled(child));
+                RECT area{}, rect{};
+                check(GetClientRect(handle, &area) && GetWindowRect(child, &rect));
+                MapWindowPoints(nullptr, handle, reinterpret_cast<POINT*>(&rect), 2);
+                apk::Presentation fit;
+                fit.resize(area.right, area.bottom);
+                check(rect.left == fit.left && rect.top == fit.top && rect.right == fit.left + fit.drawWidth
+                      && rect.bottom == fit.top + fit.drawHeight);
+            };
+            verifySurface();
+            RECT outer{};
+            check(GetWindowRect(handle, &outer));
+            const int frameWidth  = outer.right - outer.left - client.right;
+            const int frameHeight = outer.bottom - outer.top - client.bottom;
+            // Start with the one-pixel drag that previously lost the D3D device.
+            for (auto [w, h] : {std::pair{1281, 720}, {701, 873}, {1400, 600}, {1280, 720}}) {
+                check(SetWindowPos(handle, nullptr, 0, 0, w + frameWidth, h + frameHeight,
+                                   SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+                check(GetClientRect(handle, &client) && client.right == w && client.bottom == h);
+                verifySurface();
+                check(ChildWindowFromPointEx(handle, {w / 2, h / 2}, CWP_SKIPDISABLED) == handle);
+            }
             auto style = GetWindowLongPtrW(handle, GWL_STYLE);
             check((style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME));
             window.input.take();
             check(SendMessageTimeoutW(handle, WM_SYSCOMMAND, SC_MAXIMIZE, 0, SMTO_ABORTIFHUNG, 3000, nullptr) != 0);
             check(IsZoomed(handle));
+            verifySurface();
             check(GetClientRect(handle, &client));
             auto events = window.input.take();
             check(std::any_of(events.begin(), events.end(), [&](auto e) {
@@ -214,6 +250,7 @@ namespace {
             MONITORINFO display{sizeof(MONITORINFO)};
             check(GetMonitorInfoW(monitor, &display));
             toggle();
+            verifySurface();
             toggle(1ll << 30); // auto-repeat must not immediately leave fullscreen
             check(!(GetWindowLongPtrW(handle, GWL_STYLE) & WS_CAPTION));
             check(
@@ -223,6 +260,7 @@ namespace {
             toggle();
             check((GetWindowLongPtrW(handle, GWL_STYLE) & WS_CAPTION) != 0);
             check(GetClientRect(handle, &client) && client.right == 1280 && client.bottom == 720);
+            verifySurface();
             // Exercise live changes without writing to the user's registry.
             BOOL initial = FALSE;
             if (SUCCEEDED(DwmGetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, &initial, sizeof(initial)))) {

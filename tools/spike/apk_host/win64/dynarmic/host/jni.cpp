@@ -142,8 +142,8 @@ namespace apk {
             const auto& f = ids.at(c);
             if (b != config || f.signature != "I") break;
             if (f.name == "densityDpi") return 160;
-            if (f.name == "screenWidthDp") return graphics ? graphics->layout.width : 1280;
-            if (f.name == "screenHeightDp") return graphics ? graphics->layout.height : 720;
+            if (f.name == "screenWidthDp") return Presentation::canvasWidth;
+            if (f.name == "screenHeightDp") return Presentation::canvasHeight;
             if (f.name == "orientation") return 2;
             return 0;
         }

@@ -120,17 +120,10 @@ namespace apk {
             return;
         }
         if (event.kind == Input::resize) {
-            if (event.code == graphics->layout.width && event.scan == graphics->layout.height) return;
-            graphics->layout.resize(event.code, event.scan);
-            call(
-                entry("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V"),
-                {env, activity, handle, window, 1, Addr(event.code), Addr(event.scan)}
-            );
-            call(
-                entry("onContentRectChangedNative", "(JIIII)V"),
-                {env, activity, handle, 0, 0, Addr(event.code), Addr(event.scan)}
-            );
-            std::cout << "surface resized " << event.code << "x" << event.scan << std::endl;
+            // Only the host presentation rectangle changed. The game
+            // surface and its Android input space are still 1280 x 720.
+            graphics->clientWidth  = event.code;
+            graphics->clientHeight = event.scan;
             return;
         }
         if (event.kind == Input::key && event.down && editor.visible) {
@@ -222,9 +215,6 @@ namespace apk {
             throw std::runtime_error("guest UI thread is busy");
         for (auto e : batch) {
             if (e.kind != Input::resize && stage != Stage::frame && stage != Stage::done) continue;
-            if ((e.kind == Input::move || e.kind == Input::button || e.kind == Input::wheel) && !e.relative
-                && !graphics->layout.pointer(e.x, e.y) && !(e.kind == Input::button && !e.down))
-                continue;
             sendInput(handle, e);
         }
     }
